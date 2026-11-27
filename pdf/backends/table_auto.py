@@ -499,8 +499,14 @@ class AutoTableExtractor:
 
         if is_raster:
             ocr_rec = self._get_ocr(ocr_backend, device, ocr_lang=ocr_lang)
+            is_rapid_table = getattr(tatr, "name", "") in ("unitable", "slanet_plus")
+            eff_dpi = min(dpi, 144) if is_rapid_table else dpi
             for box in table_boxes_pt:
-                crop, crop_box = crop_page_region(page, box, dpi)
+                crop, crop_box = (
+                    crop_page_region(page, box, eff_dpi, pad_pt=0.0)
+                    if is_rapid_table
+                    else crop_page_region(page, box, eff_dpi)
+                )
                 box_tokens = ocr_crop_tokens(ocr_rec, crop, crop_box)
                 if not box_tokens:
                     warnings.append({
@@ -511,9 +517,10 @@ class AutoTableExtractor:
                         "fallback": "tatr_structure_only",
                     })
                 tbl = tatr.extract(crop, crop_box, box_tokens)
-                refined_tokens = _split_unspaced_multicell_ocr(ocr_rec, crop, crop_box, box_tokens, tbl)
-                if refined_tokens is not None:
-                    tbl = tatr.extract(crop, crop_box, refined_tokens)
+                if not is_rapid_table:
+                    refined_tokens = _split_unspaced_multicell_ocr(ocr_rec, crop, crop_box, box_tokens, tbl)
+                    if refined_tokens is not None:
+                        tbl = tatr.extract(crop, crop_box, refined_tokens)
                 out.append(replace(tbl, source=self._ml_source()))
         else:
             plumber = self._get_plumber()

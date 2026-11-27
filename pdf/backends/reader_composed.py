@@ -770,7 +770,11 @@ class ComposedReader:
         clusters = postprocess_layout(raw_items, (float(iw), float(ih)), keep_empty_clusters=True)
         ocr_lines = self.ocr.recognize(image)
 
-        if enable_table_tiling and _should_tile_for_tables(clusters, ocr_lines, ih):
+        if (
+            enable_table_tiling
+            and not getattr(self.detector, "full_page_table_coverage", False)
+            and _should_tile_for_tables(clusters, ocr_lines, ih)
+        ):
             tiled_tables = self._discover_tiled_tables(image, clusters)
             if tiled_tables:
                 special_labels = ("picture", "table", "document_index", "form", "key_value_region")

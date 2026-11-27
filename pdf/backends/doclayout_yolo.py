@@ -81,6 +81,8 @@ def _resolve_model_file(model_path: str | Path | None, repo_id: str, filename: s
 
 
 class DocLayoutYoloDetector:
+    full_page_table_coverage = True
+
     def __init__(
         self,
         *,

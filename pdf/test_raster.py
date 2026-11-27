@@ -943,6 +943,11 @@ def test_table_tiling_portrait_landscape_square_seam_merge_and_filtering():
         ComposedReader(sq_det_40, _Ocr(), dpi=72, high_dpi=72, enable_table_tiling=True).read(sq_pdf, [1])
         assert len(sq_det_40.calls) == 5
 
+        full_cov_det = _SquareDet(40)
+        full_cov_det.full_page_table_coverage = True
+        ComposedReader(full_cov_det, _Ocr(), dpi=72, high_dpi=72, enable_table_tiling=True).read(sq_pdf, [1])
+        assert len(full_cov_det.calls) == 1
+
 
 def test_dynamic_scale_and_rapidocr_medium_registry():
     import rapidocr

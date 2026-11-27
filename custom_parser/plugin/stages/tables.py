@@ -19,8 +19,14 @@ def _round_bbox(bbox: BBox) -> list[float]:
     return [v + 0.0 for v in round_bbox(bbox)]
 
 
-def crop_page_region(page: Any, bbox_pt: BBox, dpi: int = DEFAULT_TABLE_DPI) -> tuple[Image.Image, BBox]:
-    return crop_page_rgb_with_bbox(page, bbox_pt, dpi, pad_pt=_CROP_PAD_PT)
+def crop_page_region(
+    page: Any,
+    bbox_pt: BBox,
+    dpi: int = DEFAULT_TABLE_DPI,
+    *,
+    pad_pt: float = _CROP_PAD_PT,
+) -> tuple[Image.Image, BBox]:
+    return crop_page_rgb_with_bbox(page, bbox_pt, dpi, pad_pt=pad_pt)
 
 
 def tokens_in_box(tokens: Sequence[tuple[str, BBox]], box: BBox) -> list[tuple[str, BBox]]:
