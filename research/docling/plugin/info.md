@@ -59,12 +59,13 @@
 | Tập dữ liệu — Hệ thống | Layout `mAP` | OCR `Sim` | RO `Tau` | Table `TEDS All` | `Avg s/trang` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **EN** — `default_docling` | 26.68% | 56.76% | 0.9387 | 47.10% | 6.55s |
-| **EN** — `plugged_docling` | **36.57%** | 75.52% | 0.9433 | 63.11% | **4.68s** |
-| **EN** — `custom_parser` | 33.14% | **76.95%** | **0.9724** | **63.60%** | 33.26s |
+| **EN** — `plugged_docling` | **36.57%** | 75.52% | 0.9433 | 63.11% | 4.68s |
+| **EN** — `custom_parser` | 33.99% | **76.42%** | **0.9702** | **63.27%** | **3.62s** |
 | **JASyn** — `default_docling` | 12.29% | 9.97% | 0.7865\* | 10.98% | **1.91s** |
-| **JASyn** — `plugged_docling` | **35.45%** | **65.24%** | 0.6446 | **77.16%** | 3.07s |
-| **JASyn** — `custom_parser` | 21.57% | 55.14% | **0.7227** | 55.22% | 30.73s |
+| **JASyn** — `plugged_docling` | 35.45% | 65.24% | 0.6446 | **77.16%** | 3.07s |
+| **JASyn** — `custom_parser` | **36.97%** | **67.79%** | **0.6888** | 75.56% | 4.76s\*\* |
 
-*\*`default_docling` trên JASyn chỉ khớp được `17.47%` khối text đáp án (`plugged_docling`: `81.46%`).*
+*\*`default_docling` trên JASyn chỉ khớp được `17.47%` khối text đáp án (`plugged_docling`: `81.46%`, `custom_parser`: `80.60%`).*
+*\*\*`custom_parser` trên JASyn chạy với `doclayout-yolo` + `composed-dynamic` + `rapidocr-onnx-medium` (`ocr_lang="ja"`) + `table="auto"` (`TATR ONNX`) trên Colab `1× T4`.*
 
-* **Kết luận tổng thể:** **`plugged_docling`** vượt xa `default_docling` trên cả 2 ngôn ngữ, cân bằng chất lượng tốt nhất giữa tiếng Anh và tiếng Nhật (vượt trội `custom_parser` trên JASyn), đồng thời **nhanh hơn `custom_parser` `7×–10×`**.
+* **Kết luận tổng thể:** Trên **JASyn**, `custom_parser` vượt `plugged_docling` về Layout (`mAP` `36.97%` vs `35.45%`), OCR (`Sim` `67.79%` vs `65.24%`), Reading Order (`Tau` `0.6888` vs `0.6446`) và `TEDS-Struct All` (`86.34%` vs `85.93%`), bám sát `TEDS All` (`75.56%` vs `77.16%`). **`plugged_docling`** vẫn nhỉnh hơn về `TEDS All` bảng tiếng Nhật (`77.16%`), tốc độ chạy 1-GPU trên tiếng Nhật (`3.07s` vs `4.76s/trang`) và VRAM nhẹ hơn (`10.5` vs `14.9 GB`), còn trên **tiếng Anh** `custom_parser` dẫn đầu cả chất lượng lẫn tốc độ (`3.62s/trang`).
