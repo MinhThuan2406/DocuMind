@@ -250,6 +250,49 @@ def test_postprocess_table_vs_document_index_priority():
     assert [c.label for c in kept_toc] == ["document_index"]
 
 
+def test_doclayout_yolo_detector_label_mapping_and_registry():
+    from pdf.backends import registered
+    from pdf.backends.doclayout_yolo import DocLayoutYoloDetector
+
+    assert "doclayout-yolo" in registered("detector")
+    assert "doclayout-yolo" in registered("layout")
+
+    class _FakeBoxes:
+        def __init__(self):
+            class _Arr:
+                def __init__(self, data):
+                    self._data = data
+
+                def cpu(self):
+                    return self
+
+                def tolist(self):
+                    return self._data
+
+            self.xyxy = _Arr([[10.0, 20.0, 200.0, 60.0], [20.0, 80.0, 400.0, 300.0], [0.0, 0.0, 50.0, 20.0]])
+            self.cls = _Arr([0, 1, 2])
+            self.conf = _Arr([0.85, 0.91, 0.95])
+
+    class _FakeResult:
+        names = {0: "plain text", 1: "table", 2: "abandon"}
+        boxes = _FakeBoxes()
+
+    class _FakeModel:
+        names = {0: "plain text", 1: "table", 2: "abandon"}
+
+        def predict(self, img, **_kw):
+            return [_FakeResult()]
+
+    det = DocLayoutYoloDetector(device="cpu", model_path="fake.pt")
+    det._model = _FakeModel()
+    det._resolved_device = "cpu"
+    items = det.detect(Image.new("RGB", (600, 400), (255, 255, 255)))
+    assert [(it.label, it.bbox) for it in items] == [
+        ("text", (10.0, 20.0, 200.0, 60.0)),
+        ("table", (20.0, 80.0, 400.0, 300.0)),
+    ]
+
+
 def main():
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     failed = 0

@@ -29,6 +29,9 @@ from .rss import peak_rss_mb
 
 DEFAULT_RASTER_DPI = 150
 DEFAULT_HIGH_DPI = 275
+_DYNAMIC_TARGET_SHORT_PX = 1800
+_DYNAMIC_MAX_LONG_PX = 3200
+_DYNAMIC_MAX_SCALE = 5.0
 _PASS1_MAX_PIXELS = 8_000_000
 _PASS2_MAX_PIXELS = 16_000_000
 _PASS2_BATCH_MIN_CLUSTERS = 4
@@ -59,6 +62,26 @@ _SECTION_HEADING_RE = re.compile(
 
 def _capped_render_scale(page_w_pt: float, page_h_pt: float, dpi: int, max_pixels: int) -> float:
     scale = dpi / 72.0
+    if max_pixels > 0 and page_w_pt > 0.0 and page_h_pt > 0.0:
+        est_pixels = (page_w_pt * scale) * (page_h_pt * scale)
+        if est_pixels > max_pixels:
+            scale *= math.sqrt(max_pixels / est_pixels)
+    return scale
+
+
+def _dynamic_pass1_scale(
+    page_w_pt: float,
+    page_h_pt: float,
+    base_dpi: int,
+    max_pixels: int,
+    target_short_px: int = _DYNAMIC_TARGET_SHORT_PX,
+    max_long_px: int = _DYNAMIC_MAX_LONG_PX,
+) -> float:
+    short_pt = max(min(page_w_pt, page_h_pt), 1.0)
+    long_pt = max(page_w_pt, page_h_pt, 1.0)
+    min_scale = max(1.5, base_dpi / 72.0)
+    raw_scale = min(target_short_px / short_pt, max_long_px / long_pt)
+    scale = max(min_scale, min(_DYNAMIC_MAX_SCALE, raw_scale))
     if max_pixels > 0 and page_w_pt > 0.0 and page_h_pt > 0.0:
         est_pixels = (page_w_pt * scale) * (page_h_pt * scale)
         if est_pixels > max_pixels:
@@ -509,12 +532,18 @@ class ComposedReader:
         dpi: int = DEFAULT_RASTER_DPI,
         high_dpi: int = DEFAULT_HIGH_DPI,
         enable_table_tiling: bool = False,
+        dynamic_scale: bool = False,
+        target_ocr_short_px: int = _DYNAMIC_TARGET_SHORT_PX,
+        max_ocr_long_px: int = _DYNAMIC_MAX_LONG_PX,
     ) -> None:
         self.detector = detector
         self.ocr = ocr
         self.dpi = dpi
         self.high_dpi = high_dpi
         self.enable_table_tiling = bool(enable_table_tiling)
+        self.dynamic_scale = bool(dynamic_scale)
+        self.target_ocr_short_px = int(target_ocr_short_px)
+        self.max_ocr_long_px = int(max_ocr_long_px)
         self.last_stats: RunStats | None = None
 
     def _discover_tiled_tables(
@@ -719,7 +748,18 @@ class ComposedReader:
         target_box = page_box if page_box is not None else pdfium_page_box(pdf_page)
         page_w_pt, page_h_pt = pdf_page.get_size()
         page_w_pt, page_h_pt = float(page_w_pt), float(page_h_pt)
-        zoom = _capped_render_scale(page_w_pt, page_h_pt, self.dpi, _PASS1_MAX_PIXELS)
+        if self.dynamic_scale:
+            zoom = _dynamic_pass1_scale(
+                page_w_pt,
+                page_h_pt,
+                self.dpi,
+                _PASS1_MAX_PIXELS,
+                target_short_px=self.target_ocr_short_px,
+                max_long_px=self.max_ocr_long_px,
+            )
+        else:
+            zoom = _capped_render_scale(page_w_pt, page_h_pt, self.dpi, _PASS1_MAX_PIXELS)
+        effective_pass1_dpi = zoom * 72.0
         image = pdf_page.render(scale=zoom).to_pil().convert("RGB")
 
         iw, ih = image.size
@@ -775,7 +815,7 @@ class ComposedReader:
             pass1_text = _join_ocr_lines(cluster_lines) if cluster_lines else ""
             pass1_conf = (sum(ln.confidence for ln in cluster_lines) / len(cluster_lines)) if cluster_lines else 0.0
             needs_pass2 = (
-                self.high_dpi > self.dpi
+                self.high_dpi > effective_pass1_dpi + 1.0
                 and (not pass1_text or pass1_conf < _PASS2_CONF_THRESHOLD)
                 and not (enable_table_tiling and c.label == "table")
             )

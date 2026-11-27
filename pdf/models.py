@@ -8,7 +8,16 @@ PageKind = Literal["native", "raster", "hybrid"]
 TextSource = Literal["text_layer", "ocr", "ocr_high_dpi"]
 FigureKind = Literal["figure", "table"]
 FigureSource = Literal["layout_picture", "v1_group", "vector_only", "layout_table", "v2_vector_vision"]
-TableSource = Literal["pdfplumber", "tatr_onnx", "auto", "auto_refined", "auto_tatr"]
+TableSource = Literal[
+    "pdfplumber",
+    "tatr_onnx",
+    "unitable",
+    "slanet_plus",
+    "auto",
+    "auto_refined",
+    "auto_tatr",
+    "auto_unitable",
+]
 DiagramSource = Literal["vector_graph"]
 
 FIGURE_MIN_AREA = 0.015

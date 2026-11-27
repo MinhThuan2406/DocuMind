@@ -2222,6 +2222,61 @@ def test_g5_collapse_multiline_rows_rule_and_content_guards():
     assert n_cat == 2
 
 
+def test_rapid_table_unitable_conversion_and_registry():
+    import numpy as np
+    from pdf.backends import registered
+    from pdf.backends.table_rapid import rapid_output_to_table
+
+    assert "unitable" in registered("table")
+    assert "auto-unitable" in registered("table")
+
+    cell_bboxes = np.asarray(
+        [
+            [0.0, 0.0, 100.0, 50.0],
+            [100.0, 0.0, 300.0, 50.0],
+            [0.0, 50.0, 100.0, 150.0],
+            [100.0, 50.0, 200.0, 100.0],
+            [200.0, 50.0, 300.0, 100.0],
+            [100.0, 100.0, 200.0, 150.0],
+            [200.0, 100.0, 300.0, 150.0],
+        ],
+        dtype=np.float32,
+    )
+    logic_points = np.asarray(
+        [
+            [0, 0, 0, 0],
+            [0, 0, 1, 2],
+            [1, 2, 0, 0],
+            [1, 1, 1, 1],
+            [1, 1, 2, 2],
+            [2, 2, 1, 1],
+            [2, 2, 2, 2],
+        ],
+        dtype=np.int64,
+    )
+    tokens = [
+        ("項目", (20.0, 10.0, 60.0, 30.0)),
+        ("数値", (160.0, 10.0, 220.0, 30.0)),
+        ("A", (20.0, 90.0, 50.0, 110.0)),
+        ("1", (130.0, 65.0, 150.0, 85.0)),
+        ("2", (230.0, 65.0, 250.0, 85.0)),
+    ]
+    tbl = rapid_output_to_table(
+        cell_bboxes,
+        logic_points,
+        (300, 150),
+        (0.0, 0.0, 300.0, 150.0),
+        tokens,
+        ["fallback0", "f1", "f2", "f3", "f4", "3", "4"],
+        source="unitable",
+    )
+    assert tbl.num_rows == 3 and tbl.num_cols == 3
+    by_rc = {(c.row, c.col): c for c in tbl.cells}
+    assert by_rc[(0, 1)].colspan == 2 and by_rc[(0, 1)].text == "数値"
+    assert by_rc[(1, 0)].rowspan == 2 and by_rc[(1, 0)].text == "A"
+    assert by_rc[(2, 1)].text == "3"
+
+
 def main():
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     failed = 0

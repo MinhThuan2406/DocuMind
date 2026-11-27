@@ -429,15 +429,20 @@ class AutoTableExtractor:
         self,
         *,
         device: str = "auto",
+        ml_backend: str = "tatr-onnx",
         pdfplumber_extractor: Any | None = None,
         tatr_extractor: Any | None = None,
         ocr_recognizer: Any | None = None,
     ) -> None:
         self.device_name = device
+        self.ml_backend = ml_backend
         self._pdfplumber = pdfplumber_extractor
         self._tatr = tatr_extractor
         self._ocr = ocr_recognizer
         self.last_stats: RunStats | None = None
+
+    def _ml_source(self) -> str:
+        return "auto_unitable" if "unitable" in self.ml_backend else "auto_tatr"
 
     def _get_plumber(self) -> Any:
         return self._pdfplumber if self._pdfplumber is not None else get_backend("table", "pdfplumber")
@@ -446,7 +451,7 @@ class AutoTableExtractor:
         if self._tatr is not None:
             return self._tatr
         eff_device = self.device_name if device is None else device
-        return get_backend("table", "tatr-onnx", device=eff_device)
+        return get_backend("table", self.ml_backend, device=eff_device)
 
     def _get_ocr(self, ocr_backend: str, device: str | None = None, ocr_lang: str | None = None) -> Any:
         if self._ocr is not None:
@@ -509,7 +514,7 @@ class AutoTableExtractor:
                 refined_tokens = _split_unspaced_multicell_ocr(ocr_rec, crop, crop_box, box_tokens, tbl)
                 if refined_tokens is not None:
                     tbl = tatr.extract(crop, crop_box, refined_tokens)
-                out.append(replace(tbl, source="auto_tatr"))
+                out.append(replace(tbl, source=self._ml_source()))
         else:
             plumber = self._get_plumber()
             pl_tables = plumber.extract_from_page(page, table_boxes_pt)
@@ -542,13 +547,13 @@ class AutoTableExtractor:
                 if pl_tbl.num_rows == 0 or pl_tbl.num_cols == 0:
                     crop, crop_box = crop_page_region(page, box, dpi)
                     box_tokens = tokens_in_box(get_native_tokens(), crop_box)
-                    out.append(replace(tatr.extract(crop, crop_box, box_tokens), source="auto_tatr"))
+                    out.append(replace(tatr.extract(crop, crop_box, box_tokens), source=self._ml_source()))
                 elif pl_tbl.num_rows == 1 and pl_tbl.num_cols == 1:
                     crop, crop_box = crop_page_region(page, box, dpi)
                     crop_tokens = tokens_in_box(get_native_tokens(), crop_box)
                     tatr_tbl = tatr.extract(crop, crop_box, crop_tokens)
                     if tatr_tbl.num_rows * tatr_tbl.num_cols >= 2:
-                        out.append(replace(tatr_tbl, source="auto_tatr"))
+                        out.append(replace(tatr_tbl, source=self._ml_source()))
                     elif (
                         _has_valid_grid(pl_tbl)
                         and bbox_iou(pl_tbl.bbox, box) >= 0.50
@@ -565,7 +570,7 @@ class AutoTableExtractor:
                         )
                     else:
                         callout_cells = tuple(replace(c, is_header=False) for c in tatr_tbl.cells)
-                        out.append(replace(tatr_tbl, cells=callout_cells, source="auto_tatr"))
+                        out.append(replace(tatr_tbl, cells=callout_cells, source=self._ml_source()))
                 else:
                     box_tokens = tokens_in_box(get_native_tokens(), box)
                     if (
@@ -575,14 +580,16 @@ class AutoTableExtractor:
                     ):
                         crop, crop_box = crop_page_region(page, box, dpi)
                         crop_tokens = tokens_in_box(get_native_tokens(), crop_box)
-                        out.append(replace(tatr.extract(crop, crop_box, crop_tokens), source="auto_tatr"))
+                        out.append(replace(tatr.extract(crop, crop_box, crop_tokens), source=self._ml_source()))
+                    elif not hasattr(tatr, "detect_objects"):
+                        out.append(replace(pl_tbl, source="auto_refined"))
                     elif (pl_tbl.num_cols == 1 or pl_tbl.num_rows == 1) and pl_tbl.num_rows * pl_tbl.num_cols >= 2:
                         crop, crop_box = crop_page_region(page, box, dpi)
                         crop_tokens = tokens_in_box(get_native_tokens(), crop_box)
                         objects = tatr.detect_objects(crop)
                         tatr_tbl = objects_to_table(objects, crop.size, crop_box, crop_tokens, crop=crop)
                         if tatr_tbl.num_cols >= 2 and tatr_tbl.num_rows >= 2:
-                            out.append(replace(tatr_tbl, source="auto_tatr"))
+                            out.append(replace(tatr_tbl, source=self._ml_source()))
                         else:
                             row0_styled = _is_row0_styled(pl_tbl, get_native_words(), crop, crop_box)
                             out.append(refine_table_headers(pl_tbl, objects, crop.size, crop_box, row0_styled=row0_styled))
@@ -617,7 +624,7 @@ class AutoTableExtractor:
                                 if (overseg_candidate and tatr_cells < 0.75 * pl_cells) or _is_undersegmented_booktabs(
                                     pl_tbl, tatr_tbl, eval_tokens
                                 ):
-                                    out.append(replace(tatr_tbl, source="auto_tatr"))
+                                    out.append(replace(tatr_tbl, source=self._ml_source()))
                                     switched_to_tatr = True
                         if not switched_to_tatr:
                             row0_styled = _is_row0_styled(pl_tbl, get_native_words(), crop, crop_box)
@@ -654,4 +661,4 @@ class AutoTableExtractor:
             peak_rss_mb=peak_rss_mb(),
             in_process=True,
         )
-        return replace(tbl, source="auto_tatr")
+        return replace(tbl, source=self._ml_source())

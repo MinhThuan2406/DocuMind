@@ -23,13 +23,19 @@ def _ensure_builtins() -> None:
     _BUILTINS_LOADED = True
     _FACTORIES[("detector", "heron")] = _heron_detector_factory
     _FACTORIES[("detector", "heron-onnx")] = _heron_onnx_detector_factory
+    _FACTORIES[("detector", "doclayout-yolo")] = _doclayout_yolo_detector_factory
     _FACTORIES[("layout", "heron")] = _heron_layout_factory
     _FACTORIES[("layout", "heron-onnx")] = _heron_onnx_layout_factory
+    _FACTORIES[("layout", "doclayout-yolo")] = _doclayout_yolo_layout_factory
     _FACTORIES[("layout", "mineru-pipeline")] = _mineru_layout_factory
     _FACTORIES[("ocr", "rapidocr")] = _rapidocr_factory
     _FACTORIES[("ocr", "rapidocr-onnx")] = _rapidocr_onnx_factory
     _FACTORIES[("ocr", "rapidocr-torch")] = _rapidocr_torch_factory
+    _FACTORIES[("ocr", "rapidocr-medium")] = _rapidocr_medium_factory
+    _FACTORIES[("ocr", "rapidocr-onnx-medium")] = _rapidocr_onnx_medium_factory
+    _FACTORIES[("ocr", "rapidocr-torch-medium")] = _rapidocr_torch_medium_factory
     _FACTORIES[("reader", "composed")] = _composed_reader_factory
+    _FACTORIES[("reader", "composed-dynamic")] = _composed_dynamic_reader_factory
     _FACTORIES[("reader", "heron-onnx+rapidocr-onnx")] = _heron_onnx_rapidocr_onnx_factory
     _FACTORIES[("reader", "heron-onnx+rapidocr-torch")] = _heron_onnx_rapidocr_torch_factory
     _FACTORIES[("reader", "mineru-pipeline")] = _mineru_reader_factory
@@ -37,8 +43,12 @@ def _ensure_builtins() -> None:
     _FACTORIES[("grouper", "v2_vector_vision")] = _v2_vector_vision_factory
     _FACTORIES[("grouper", "raw_picture")] = _raw_picture_factory
     _FACTORIES[("table", "tatr-onnx")] = _tatr_onnx_factory
+    _FACTORIES[("table", "unitable")] = _unitable_factory
+    _FACTORIES[("table", "rapidtable-unitable")] = _unitable_factory
+    _FACTORIES[("table", "slanet_plus")] = _slanet_plus_factory
     _FACTORIES[("table", "pdfplumber")] = _pdfplumber_table_factory
     _FACTORIES[("table", "auto")] = _auto_table_factory
+    _FACTORIES[("table", "auto-unitable")] = _auto_unitable_factory
     _FACTORIES[("diagram", "vector_first")] = _vector_first_diagram_factory
     _FACTORIES[("formula", "unimernet-onnx")] = _unimernet_onnx_factory
     _FACTORIES[("formula", "rapid-latex-ocr")] = _rapid_latex_ocr_factory
@@ -55,6 +65,20 @@ def _heron_onnx_detector_factory(*, device: str = "auto", **_extra: Any) -> Any:
     from .heron_onnx import HeronOnnxDetector
 
     return HeronOnnxDetector(device=device)
+
+
+def _doclayout_yolo_detector_factory(*, device: str = "auto", **_extra: Any) -> Any:
+    from .doclayout_yolo import DocLayoutYoloDetector
+
+    return DocLayoutYoloDetector(device=device)
+
+
+def _doclayout_yolo_layout_factory(*, device: str = "auto", dpi: int = 150, **_extra: Any) -> Any:
+    from .doclayout_yolo import DOCLAYOUT_YOLO_REVISION
+    from .layout_image import ImageLayoutBackend
+
+    detector = get("detector", "doclayout-yolo", device=device)
+    return ImageLayoutBackend(detector=detector, name="doclayout-yolo", revision=DOCLAYOUT_YOLO_REVISION, dpi=dpi)
 
 
 def _heron_layout_factory(*, device: str = "auto", dpi: int = 150, **_extra: Any) -> Any:
@@ -79,10 +103,16 @@ def _mineru_layout_factory(*, device: str = "auto", python_exe: str | None = Non
     return MinerULayoutBackend(device=device, python_exe=python_exe)
 
 
-def _rapidocr_factory(*, text_score: float = 0.5, lang: str | None = None, **_extra: Any) -> Any:
+def _rapidocr_factory(
+    *,
+    text_score: float = 0.5,
+    lang: str | None = None,
+    model_size: str | None = None,
+    **_extra: Any,
+) -> Any:
     from .rapidocr import RapidOcrRecognizer
 
-    return RapidOcrRecognizer(text_score=text_score, engine="onnxruntime", device="cpu", lang=lang)
+    return RapidOcrRecognizer(text_score=text_score, engine="onnxruntime", device="cpu", lang=lang, model_size=model_size)
 
 
 def _rapidocr_onnx_factory(
@@ -90,11 +120,12 @@ def _rapidocr_onnx_factory(
     text_score: float = 0.5,
     device: str = "auto",
     lang: str | None = None,
+    model_size: str | None = None,
     **_extra: Any,
 ) -> Any:
     from .rapidocr import RapidOcrRecognizer
 
-    return RapidOcrRecognizer(text_score=text_score, engine="onnxruntime", device=device, lang=lang)
+    return RapidOcrRecognizer(text_score=text_score, engine="onnxruntime", device=device, lang=lang, model_size=model_size)
 
 
 def _rapidocr_torch_factory(
@@ -102,11 +133,36 @@ def _rapidocr_torch_factory(
     text_score: float = 0.5,
     device: str = "auto",
     lang: str | None = None,
+    model_size: str | None = None,
     **_extra: Any,
 ) -> Any:
     from .rapidocr import RapidOcrRecognizer
 
-    return RapidOcrRecognizer(text_score=text_score, engine="torch", device=device, lang=lang)
+    return RapidOcrRecognizer(text_score=text_score, engine="torch", device=device, lang=lang, model_size=model_size)
+
+
+def _rapidocr_medium_factory(*, text_score: float = 0.5, lang: str | None = None, **_extra: Any) -> Any:
+    return _rapidocr_factory(text_score=text_score, lang=lang, model_size="medium")
+
+
+def _rapidocr_onnx_medium_factory(
+    *,
+    text_score: float = 0.5,
+    device: str = "auto",
+    lang: str | None = None,
+    **_extra: Any,
+) -> Any:
+    return _rapidocr_onnx_factory(text_score=text_score, device=device, lang=lang, model_size="medium")
+
+
+def _rapidocr_torch_medium_factory(
+    *,
+    text_score: float = 0.5,
+    device: str = "auto",
+    lang: str | None = None,
+    **_extra: Any,
+) -> Any:
+    return _rapidocr_torch_factory(text_score=text_score, device=device, lang=lang, model_size="medium")
 
 
 def _composed_reader_factory(
@@ -116,13 +172,33 @@ def _composed_reader_factory(
     device: str = "auto",
     dpi: int = 150,
     ocr_lang: str | None = None,
+    dynamic_scale: bool = False,
     **_extra: Any,
 ) -> Any:
     from .reader_composed import ComposedReader
 
     detector = get("detector", layout, device=device)
     ocr = get("ocr", ocr_backend, device=device, **({"lang": ocr_lang} if ocr_lang is not None else {}))
-    return ComposedReader(detector=detector, ocr=ocr, dpi=dpi)
+    return ComposedReader(detector=detector, ocr=ocr, dpi=dpi, dynamic_scale=dynamic_scale)
+
+
+def _composed_dynamic_reader_factory(
+    *,
+    layout: str = "heron-onnx",
+    ocr_backend: str = "rapidocr-onnx",
+    device: str = "auto",
+    dpi: int = 150,
+    ocr_lang: str | None = None,
+    **_extra: Any,
+) -> Any:
+    return _composed_reader_factory(
+        layout=layout,
+        ocr_backend=ocr_backend,
+        device=device,
+        dpi=dpi,
+        ocr_lang=ocr_lang,
+        dynamic_scale=True,
+    )
 
 
 def _heron_onnx_rapidocr_onnx_factory(
@@ -189,10 +265,28 @@ def _pdfplumber_table_factory(**_extra: Any) -> Any:
     return PdfPlumberTableExtractor()
 
 
+def _unitable_factory(*, device: str = "auto", **_extra: Any) -> Any:
+    from .table_rapid import RapidTableExtractor
+
+    return RapidTableExtractor(model_type="unitable", device=device)
+
+
+def _slanet_plus_factory(*, device: str = "auto", **_extra: Any) -> Any:
+    from .table_rapid import RapidTableExtractor
+
+    return RapidTableExtractor(model_type="slanet_plus", device=device)
+
+
 def _auto_table_factory(*, device: str = "auto", **_extra: Any) -> Any:
     from .table_auto import AutoTableExtractor
 
     return AutoTableExtractor(device=device)
+
+
+def _auto_unitable_factory(*, device: str = "auto", **_extra: Any) -> Any:
+    from .table_auto import AutoTableExtractor
+
+    return AutoTableExtractor(device=device, ml_backend="unitable")
 
 
 def _vector_first_diagram_factory(**_extra: Any) -> Any:

@@ -32,6 +32,17 @@ def _normalize_ocr_lang(lang: str | None) -> str | None:
     return _LANG_ALIASES.get(norm, norm)
 
 
+def _normalize_model_size(model_size: str | None) -> str | None:
+    if model_size is None:
+        return None
+    norm = str(model_size).strip().lower()
+    if not norm:
+        return None
+    if norm not in ("tiny", "small", "medium", "mobile", "server"):
+        raise ValueError(f"unsupported RapidOCR model_size: {model_size!r}")
+    return norm
+
+
 class RapidOcrRecognizer:
     # Lazy wrapper around rapidocr.RapidOCR (ONNXRuntime CPU by default, optional Torch CUDA).
     def __init__(
@@ -41,17 +52,19 @@ class RapidOcrRecognizer:
         engine: str = "onnxruntime",
         device: str = "cpu",
         lang: str | None = None,
+        model_size: str | None = None,
     ) -> None:
         self.text_score = text_score
         self.engine = engine
         self.device = device
         self.lang = _normalize_ocr_lang(lang)
+        self.model_size = _normalize_model_size(model_size)
         self._reader: Any = None
 
     def ensure_loaded(self) -> bool:
         if self._reader is not None:
             return False
-        from rapidocr import EngineType, RapidOCR
+        from rapidocr import EngineType, ModelType, RapidOCR
 
         params: dict[str, Any] = {
             "Global.text_score": self.text_score,
@@ -59,6 +72,10 @@ class RapidOcrRecognizer:
         }
         if self.lang is not None:
             params["Rec.lang_type"] = self.lang
+        if self.model_size is not None:
+            model_type = ModelType(self.model_size)
+            params["Det.model_type"] = model_type
+            params["Rec.model_type"] = model_type
         use_gpu = self.device in ("auto", "cuda", "gpu")
         if self.engine == "torch":
             params["Det.engine_type"] = EngineType.TORCH

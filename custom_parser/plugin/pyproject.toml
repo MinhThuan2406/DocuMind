@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf-parser"
+version = "0.1.0"
+description = "Standalone hybrid PDF parser with ONNX layout, OCR, and table extraction backends."
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    # Core PDF parsing & rendering
+    "pdfplumber>=0.11.0",
+    "pypdfium2>=5.0.0",
+    # Default ONNX ML backends (CPU). On CUDA GPUs, install [gpu] and uninstall onnxruntime.
+    "onnxruntime>=1.18.0",
+    "rapidocr>=3.0.0",
+    "huggingface-hub>=1.0.0",
+    "opencv-python-headless>=4.10.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "scipy>=1.14.0",
+    "tokenizers>=0.20.0",
+    # Office document parsers (parsers/)
+    "python-pptx>=1.0.0",
+    "lxml>=5.0.0",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "onnxruntime-gpu>=1.18.0",
+]
+plugged = [
+    "onnxruntime-gpu>=1.18.0",
+    "rapid-table==3.0.2",
+    "doclayout-yolo @ git+https://github.com/opendatalab/DocLayout-YOLO.git@release-v2",
+]
+formula = [
+    "torch",
+    "transformers",
+    "rapid-latex-ocr",
+]
+
+[tool.setuptools]
+packages = [
+    "pdf_parser",
+    "pdf_parser.backends",
+    "pdf_parser.core",
+    "pdf_parser.stages",
+]
+
+[tool.setuptools.package-dir]
+pdf_parser = "."
+
+[tool.setuptools.package-data]
+pdf_parser = ["README.md", "core/NOTICE"]

@@ -944,6 +944,62 @@ def test_table_tiling_portrait_landscape_square_seam_merge_and_filtering():
         assert len(sq_det_40.calls) == 5
 
 
+def test_dynamic_scale_and_rapidocr_medium_registry():
+    import rapidocr
+    from pdf.backends import get, registered
+    from pdf.backends.rapidocr import RapidOcrRecognizer
+
+    assert "composed-dynamic" in registered("reader")
+    assert "rapidocr-onnx-medium" in registered("ocr")
+
+    captured = {}
+
+    class _FakeRapidOCR:
+        def __init__(self, params=None):
+            captured["params"] = dict(params or {})
+
+    orig_rapid = rapidocr.RapidOCR
+    rapidocr.RapidOCR = _FakeRapidOCR
+    try:
+        rec = get("ocr", "rapidocr-onnx-medium", device="cpu", lang="ja")
+        assert isinstance(rec, RapidOcrRecognizer)
+        assert rec.ensure_loaded() is True
+        assert captured["params"]["Rec.lang_type"] == "japan"
+        assert captured["params"]["Det.model_type"] == rapidocr.ModelType.MEDIUM
+        assert captured["params"]["Rec.model_type"] == rapidocr.ModelType.MEDIUM
+    finally:
+        rapidocr.RapidOCR = orig_rapid
+
+    class _DynamicDet:
+        def __init__(self):
+            self.sizes = []
+
+        def detect(self, image):
+            self.sizes.append(image.size)
+            w, h = float(image.width), float(image.height)
+            return [LayoutItem("text", (0.05 * w, 0.1 * h, 0.9 * w, 0.3 * h), 0.9)]
+
+    class _LowConfOnceOcr:
+        def __init__(self):
+            self.calls = 0
+
+        def recognize(self, image, regions=None):
+            self.calls += 1
+            w, h = float(image.width), float(image.height)
+            return [OcrLine("日本語テスト", (0.1 * w, 0.15 * h, 0.8 * w, 0.25 * h), 0.60)]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_path = Path(tmp) / "small_ja.pdf"
+        _make_raster_pdf(pdf_path, width=720, height=405)
+        det = _DynamicDet()
+        ocr = _LowConfOnceOcr()
+        rp = ComposedReader(det, ocr, dpi=150, high_dpi=275, dynamic_scale=True).read(pdf_path, [1])[1]
+        assert det.sizes[0] == (3200, 1800)
+        # Dynamic scale rendered at 320 DPI (> high_dpi 275), so Pass 2 is skipped.
+        assert ocr.calls == 1
+        assert rp.blocks[0].text == "日本語テスト"
+
+
 def main():
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     failed = 0
