@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -64,14 +65,27 @@ class RapidOcrRecognizer:
             params["Cls.engine_type"] = EngineType.TORCH
             params["Rec.engine_type"] = EngineType.TORCH
             params["EngineConfig.torch.use_cuda"] = use_gpu
-        elif self.engine == "onnxruntime" and use_gpu:
-            import onnxruntime as ort
+        elif self.engine == "onnxruntime":
+            if use_gpu:
+                import onnxruntime as ort
 
-            try:
-                ort.preload_dlls()
-            except Exception:
-                pass
-            params["EngineConfig.onnxruntime.use_cuda"] = True
+                try:
+                    ort.preload_dlls()
+                except Exception:
+                    pass
+                params["EngineConfig.onnxruntime.use_cuda"] = True
+                params["EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search"] = "DEFAULT"
+                params["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] = "kSameAsRequested"
+                params["Rec.rec_batch_num"] = 32
+            raw_threads = os.environ.get("DOCUMIND_ORT_THREADS", "").strip()
+            if raw_threads:
+                try:
+                    threads = int(raw_threads)
+                except ValueError:
+                    threads = 0
+                if threads > 0:
+                    params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
+                    params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
 
         self._reader = RapidOCR(params=params)
         return True

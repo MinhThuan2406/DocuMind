@@ -204,7 +204,12 @@ def test_unimernet_onnx_preprocessing_and_kv_decode():
             created_sessions.clear()
             gpu_backend = UnimernetOnnxBackend(device="cuda", model_path=tmp)
             gpu_backend.ensure_loaded()
-            assert all(provs == ["CUDAExecutionProvider", "CPUExecutionProvider"] for _, provs in created_sessions)
+            assert all(
+                len(provs) == 2
+                and (provs[0] == "CUDAExecutionProvider" or (isinstance(provs[0], tuple) and provs[0][0] == "CUDAExecutionProvider"))
+                and provs[1] == "CPUExecutionProvider"
+                for _, provs in created_sessions
+            )
     finally:
         ort.InferenceSession = orig_session  # type: ignore[assignment]
         Tokenizer.from_file = orig_from_file  # type: ignore[assignment]

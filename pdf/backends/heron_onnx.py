@@ -8,6 +8,7 @@ from PIL import Image
 
 from ..layout.detector import clamp_and_rescale
 from ..layout.types import LayoutItem
+from .base import onnx_providers, onnx_session_options
 
 HERON_ONNX_REPO_ID = "docling-project/docling-layout-heron-onnx"
 HERON_ONNX_REVISION = "40bde044036bb181c130ddf6c51792187268748f"
@@ -56,15 +57,11 @@ class HeronOnnxDetector:
         import onnxruntime as ort
 
         folder = _resolve_model_folder(self.model_path, self.repo_id, self.revision)
-        if self.device_name == "cpu":
-            providers = ["CPUExecutionProvider"]
-        else:
-            try:
-                ort.preload_dlls()
-            except Exception:
-                pass
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        self._session = ort.InferenceSession(str(folder / "model.onnx"), providers=providers)
+        self._session = ort.InferenceSession(
+            str(folder / "model.onnx"),
+            sess_options=onnx_session_options(),
+            providers=onnx_providers(self.device_name),
+        )
         self._id2label = _load_id2label(folder)
         return True
 

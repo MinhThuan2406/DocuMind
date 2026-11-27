@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from ..models import BBox, ExtractedTable, TableCell, Word
-from .base import RunStats
+from .base import RunStats, onnx_providers, onnx_session_options
 from .rss import peak_rss_mb
 
 TATR_ONNX_REPO_ID = "Xenova/table-transformer-structure-recognition-v1.1-all"
@@ -1774,15 +1774,11 @@ class TatrOnnxTableExtractor:
         import onnxruntime as ort
 
         folder = _resolve_model_folder(self.model_path, self.repo_id, self.revision)
-        if self.device_name == "cpu":
-            providers = ["CPUExecutionProvider"]
-        else:
-            try:
-                ort.preload_dlls()
-            except Exception:
-                pass
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        self._session = ort.InferenceSession(str(folder / "onnx" / "model.onnx"), providers=providers)
+        self._session = ort.InferenceSession(
+            str(folder / "onnx" / "model.onnx"),
+            sess_options=onnx_session_options(),
+            providers=onnx_providers(self.device_name),
+        )
         self._id2label = _load_id2label(folder)
         return True
 

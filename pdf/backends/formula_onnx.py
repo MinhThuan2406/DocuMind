@@ -7,7 +7,7 @@ from typing import Any
 
 from PIL import Image
 
-from .base import RunStats
+from .base import RunStats, onnx_providers, onnx_session_options
 
 UNIMERNET_ONNX_REPO_ID = "Cooper114/unimernet-onnx"
 UNIMERNET_DEFAULT_TIER = "small"
@@ -110,19 +110,23 @@ class UnimernetOnnxBackend:
         from tokenizers import Tokenizer
 
         model_dir = _resolve_unimernet_dir(self.model_path, self.repo_id, self.tier)
-        if self.device in ("cuda", "gpu"):
-            try:
-                ort.preload_dlls()
-            except Exception:
-                pass
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        else:
-            providers = ["CPUExecutionProvider"]
+        eff_device = "cuda" if self.device in ("cuda", "gpu") else "cpu"
+        providers = onnx_providers(eff_device)
+        sess_opts = onnx_session_options()
 
-        self._encoder = ort.InferenceSession(str(model_dir / "encoder_model_quantized.onnx"), providers=providers)
-        self._decoder = ort.InferenceSession(str(model_dir / "decoder_model_quantized.onnx"), providers=providers)
+        self._encoder = ort.InferenceSession(
+            str(model_dir / "encoder_model_quantized.onnx"),
+            sess_options=sess_opts,
+            providers=providers,
+        )
+        self._decoder = ort.InferenceSession(
+            str(model_dir / "decoder_model_quantized.onnx"),
+            sess_options=sess_opts,
+            providers=providers,
+        )
         self._decoder_with_past = ort.InferenceSession(
             str(model_dir / "decoder_with_past_model_quantized.onnx"),
+            sess_options=sess_opts,
             providers=providers,
         )
         self._tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))

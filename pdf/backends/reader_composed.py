@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections import defaultdict
@@ -28,6 +29,9 @@ from .rss import peak_rss_mb
 
 DEFAULT_RASTER_DPI = 150
 DEFAULT_HIGH_DPI = 275
+_PASS1_MAX_PIXELS = 8_000_000
+_PASS2_MAX_PIXELS = 16_000_000
+_PASS2_BATCH_MIN_CLUSTERS = 4
 _PASS2_CONF_THRESHOLD = 0.75
 _PASS2_PAD_PT = 4.0
 _TILE_MIN_CLUSTERS = 25
@@ -51,6 +55,15 @@ _SECTION_HEADING_RE = re.compile(
     r"^(?:\d{1,3}(?:\.\d+)+\.?\s+\S|(?:chapter|section|appendix|part)\s+(?:\d+|[A-Z]|[IVXLCDM]+)\b)",
     re.IGNORECASE,
 )
+
+
+def _capped_render_scale(page_w_pt: float, page_h_pt: float, dpi: int, max_pixels: int) -> float:
+    scale = dpi / 72.0
+    if max_pixels > 0 and page_w_pt > 0.0 and page_h_pt > 0.0:
+        est_pixels = (page_w_pt * scale) * (page_h_pt * scale)
+        if est_pixels > max_pixels:
+            scale *= math.sqrt(max_pixels / est_pixels)
+    return scale
 
 
 def _scale_box(box: BBox, sx: float, sy: float) -> BBox:
@@ -560,6 +573,24 @@ class ComposedReader:
             next_id += 1
         return added
 
+    def _ensure_hi_image(
+        self,
+        pdf_page: pdfium.PdfPage,
+        hi_state: dict[str, Any],
+        page_w_pt: float,
+        page_h_pt: float,
+    ) -> None:
+        if hi_state.get("image") is not None:
+            return
+        hi_zoom = _capped_render_scale(page_w_pt, page_h_pt, self.high_dpi, _PASS2_MAX_PIXELS)
+        hi_image = pdf_page.render(scale=hi_zoom).to_pil().convert("RGB")
+        hi_w, hi_h = hi_image.size
+        hi_state["image"] = hi_image
+        hi_state["w"] = hi_w
+        hi_state["h"] = hi_h
+        hi_state["sx"] = page_w_pt / hi_w
+        hi_state["sy"] = page_h_pt / hi_h
+
     def _refine_cluster_pass2(
         self,
         pdf_page: pdfium.PdfPage,
@@ -571,17 +602,8 @@ class ComposedReader:
         page_w_pt: float,
         page_h_pt: float,
     ) -> list[OcrLine] | None:
-        hi_image: Image.Image | None = hi_state.get("image")
-        if hi_image is None:
-            hi_zoom = self.high_dpi / 72.0
-            hi_image = pdf_page.render(scale=hi_zoom).to_pil().convert("RGB")
-            hi_w, hi_h = hi_image.size
-            hi_state["image"] = hi_image
-            hi_state["w"] = hi_w
-            hi_state["h"] = hi_h
-            hi_state["sx"] = page_w_pt / hi_w
-            hi_state["sy"] = page_h_pt / hi_h
-
+        self._ensure_hi_image(pdf_page, hi_state, page_w_pt, page_h_pt)
+        hi_image: Image.Image = hi_state["image"]
         hi_w = int(hi_state["w"])
         hi_h = int(hi_state["h"])
         hi_sx = float(hi_state["sx"])
@@ -627,6 +649,65 @@ class ComposedReader:
             return pass2_lines_pt
         return None
 
+    def _refine_clusters_pass2_batch(
+        self,
+        pdf_page: pdfium.PdfPage,
+        hi_state: dict[str, Any],
+        candidates: Sequence[tuple[int, BBox, str, float]],
+        page_w_pt: float,
+        page_h_pt: float,
+    ) -> dict[int, list[OcrLine]]:
+        if not candidates:
+            return {}
+        self._ensure_hi_image(pdf_page, hi_state, page_w_pt, page_h_pt)
+        hi_image: Image.Image = hi_state["image"]
+        hi_w = int(hi_state["w"])
+        hi_h = int(hi_state["h"])
+        hi_sx = float(hi_state["sx"])
+        hi_sy = float(hi_state["sy"])
+
+        px0 = max(0.0, min(cbox[0] for _, cbox, _, _ in candidates) - _PASS2_PAD_PT)
+        py0 = max(0.0, min(cbox[1] for _, cbox, _, _ in candidates) - _PASS2_PAD_PT)
+        px1 = min(page_w_pt, max(cbox[2] for _, cbox, _, _ in candidates) + _PASS2_PAD_PT)
+        py1 = min(page_h_pt, max(cbox[3] for _, cbox, _, _ in candidates) + _PASS2_PAD_PT)
+
+        hx0 = max(0, min(hi_w, int(round(px0 / hi_sx))))
+        hy0 = max(0, min(hi_h, int(round(py0 / hi_sy))))
+        hx1 = max(0, min(hi_w, int(round(px1 / hi_sx))))
+        hy1 = max(0, min(hi_h, int(round(py1 / hi_sy))))
+        if hx1 <= hx0 or hy1 <= hy0:
+            return {}
+
+        crop = hi_image.crop((hx0, hy0, hx1, hy1))
+        crop_lines = self.ocr.recognize(crop)
+        if not crop_lines:
+            return {}
+
+        page_lines_pt: list[OcrLine] = []
+        for ln in crop_lines:
+            if not ln.text or not ln.text.strip():
+                continue
+            line_pt = (
+                round((ln.bbox[0] + hx0) * hi_sx, 3),
+                round((ln.bbox[1] + hy0) * hi_sy, 3),
+                round((ln.bbox[2] + hx0) * hi_sx, 3),
+                round((ln.bbox[3] + hy0) * hi_sy, 3),
+            )
+            page_lines_pt.append(OcrLine(ln.text, line_pt, ln.confidence))
+
+        refined_by_idx: dict[int, list[OcrLine]] = {}
+        for idx, cluster_pt, pass1_text, pass1_conf in candidates:
+            matched = [ln for ln in page_lines_pt if _line_matches_cluster_pt(ln.bbox, cluster_pt)]
+            if not matched:
+                continue
+            pass2_text = _join_ocr_lines(matched)
+            if not pass2_text:
+                continue
+            pass2_conf = sum(ln.confidence for ln in matched) / len(matched)
+            if not pass1_text or pass2_conf > pass1_conf:
+                refined_by_idx[idx] = matched
+        return refined_by_idx
+
     def _read_single_page(
         self,
         pdf_page: pdfium.PdfPage,
@@ -638,7 +719,7 @@ class ComposedReader:
         target_box = page_box if page_box is not None else pdfium_page_box(pdf_page)
         page_w_pt, page_h_pt = pdf_page.get_size()
         page_w_pt, page_h_pt = float(page_w_pt), float(page_h_pt)
-        zoom = self.dpi / 72.0
+        zoom = _capped_render_scale(page_w_pt, page_h_pt, self.dpi, _PASS1_MAX_PIXELS)
         image = pdf_page.render(scale=zoom).to_pil().convert("RGB")
 
         iw, ih = image.size
@@ -666,6 +747,8 @@ class ComposedReader:
         blocks: list[TextBlock] = []
         figures: list[FigureBox] = []
         hi_state: dict[str, Any] = {}
+        cluster_entries: list[tuple[Cluster, list[OcrLine], BBox, str, float, bool]] = []
+        pass2_candidates: list[tuple[int, BBox, str, float]] = []
 
         for c in clusters:
             if c.label == "picture":
@@ -678,10 +761,11 @@ class ComposedReader:
                     )
                 )
                 continue
+            cluster_pt = _scale_box(c.bbox, sx, sy)
             if c.label == "table":
                 figures.append(
                     FigureBox(
-                        bbox=_scale_box(c.bbox, sx, sy),
+                        bbox=cluster_pt,
                         kind="table",
                         source="layout_table",
                         confidence=round(float(c.confidence), 4),
@@ -690,20 +774,37 @@ class ComposedReader:
             cluster_lines = by_cluster.get(c.id, [])
             pass1_text = _join_ocr_lines(cluster_lines) if cluster_lines else ""
             pass1_conf = (sum(ln.confidence for ln in cluster_lines) / len(cluster_lines)) if cluster_lines else 0.0
+            needs_pass2 = (
+                self.high_dpi > self.dpi
+                and (not pass1_text or pass1_conf < _PASS2_CONF_THRESHOLD)
+                and not (enable_table_tiling and c.label == "table")
+            )
+            entry_idx = len(cluster_entries)
+            cluster_entries.append((c, cluster_lines, cluster_pt, pass1_text, pass1_conf, needs_pass2))
+            if needs_pass2:
+                pass2_candidates.append((entry_idx, cluster_pt, pass1_text, pass1_conf))
 
-            used_pass2 = False
-            if self.high_dpi > self.dpi and (not pass1_text or pass1_conf < _PASS2_CONF_THRESHOLD):
-                cluster_pt = _scale_box(c.bbox, sx, sy)
+        refined_by_idx: dict[int, list[OcrLine]] = {}
+        if len(pass2_candidates) >= _PASS2_BATCH_MIN_CLUSTERS:
+            refined_by_idx = self._refine_clusters_pass2_batch(
+                pdf_page, hi_state, pass2_candidates, page_w_pt, page_h_pt
+            )
+        else:
+            for entry_idx, cluster_pt, pass1_text, pass1_conf in pass2_candidates:
+                c, cluster_lines, _, _, _, _ = cluster_entries[entry_idx]
                 refined = self._refine_cluster_pass2(
                     pdf_page, hi_state, cluster_pt, cluster_lines, pass1_text, pass1_conf, page_w_pt, page_h_pt
                 )
                 if refined is not None:
-                    blk = _lines_to_block(refined, 1.0, 1.0, label=c.label, source="ocr_high_dpi")
-                    if blk is not None:
-                        blocks.append(blk)
-                    used_pass2 = True
+                    refined_by_idx[entry_idx] = refined
 
-            if not used_pass2 and cluster_lines:
+        for entry_idx, (c, cluster_lines, _, _, _, _) in enumerate(cluster_entries):
+            refined = refined_by_idx.get(entry_idx)
+            if refined is not None:
+                blk = _lines_to_block(refined, 1.0, 1.0, label=c.label, source="ocr_high_dpi")
+                if blk is not None:
+                    blocks.append(blk)
+            elif cluster_lines:
                 blk = _lines_to_block(cluster_lines, sx, sy, label=c.label, source="ocr")
                 if blk is not None:
                     blocks.append(blk)
@@ -813,7 +914,6 @@ class ComposedReader:
         owns_doc = pdfium_doc is None
         doc_pdf = pdfium.PdfDocument(str(pdf_path)) if owns_doc else pdfium_doc
         out: dict[int, list[TextBlock]] = {}
-        zoom = dpi / 72.0
         region_source: TextSource = "ocr_high_dpi" if dpi > DEFAULT_RASTER_DPI else "ocr"
         try:
             for pno, regions in regions_by_page.items():
@@ -828,6 +928,7 @@ class ComposedReader:
                 target_box = page_boxes[pno] if (page_boxes and pno in page_boxes) else pdfium_page_box(pdf_page)
                 page_w_pt, page_h_pt = pdf_page.get_size()
                 page_w_pt, page_h_pt = float(page_w_pt), float(page_h_pt)
+                zoom = _capped_render_scale(page_w_pt, page_h_pt, dpi, _PASS2_MAX_PIXELS)
                 image = pdf_page.render(scale=zoom).to_pil().convert("RGB")
                 iw, ih = image.size
                 sx = page_w_pt / iw
