@@ -244,6 +244,10 @@ outputs/
 cache/
 cache_*/
 
+# Frontend dependencies & build outputs
+node_modules/
+apps/web/dist/
+
 # Office lock files, OS & tool temporary artifacts
 ~$*
 *.tmp
