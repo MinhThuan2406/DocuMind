@@ -505,7 +505,6 @@ def validate_ir_contract(ir: UnifiedDocumentIR) -> UnifiedDocumentIR:
                     ir.doc_type == "pdf"
                     and isinstance(record, Diagram)
                     and source == "vector_graph"
-                    and anchor_source == "vlm_sangfor"
                 )
                 _require(
                     source is None or source == anchor_source or is_pdf_vector_graph,
