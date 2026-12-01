@@ -1,5 +1,6 @@
 from src.adapters.base import BaseDocumentAdapter
-from src.models.ir import (
+from src.models import (
+    ALLOWED_ELEMENT_TYPES,
     Diagram,
     DiagramEdge,
     DiagramNode,
@@ -12,9 +13,11 @@ from src.models.ir import (
     Table,
     TableCell,
     UnifiedDocumentIR,
+    validate_ir_contract,
 )
 
 __all__ = [
+    "ALLOWED_ELEMENT_TYPES",
     "BaseDocumentAdapter",
     "Diagram",
     "DiagramEdge",
@@ -28,4 +31,5 @@ __all__ = [
     "Table",
     "TableCell",
     "UnifiedDocumentIR",
+    "validate_ir_contract",
 ]
