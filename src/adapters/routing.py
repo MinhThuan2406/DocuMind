@@ -33,6 +33,36 @@ ROUTES = (
     "skipped",
 )
 VERTICAL_TEXT_PAGE_THRESHOLD = 0.20
+
+
+@dataclass(frozen=True)
+class RoutingThresholds:
+    pdf_vertical_text_ratio: float = VERTICAL_TEXT_PAGE_THRESHOLD
+    pdf_vertical_crop_aspect: float = 2.5
+    docx_image_min_width_pt: float = 120.0
+    docx_image_min_height_pt: float = 80.0
+    docx_image_min_area_ratio: float = 0.04
+    docx_connected_shapes_min: int = 3
+    docx_floating_textboxes_min: int = 15
+    docx_textbox_char_ratio_min: float = 0.30
+    xlsx_houganshi_max_col_width: float = 4.5
+    xlsx_houganshi_min_merges: int = 25
+    xlsx_merged_ratio_min: float = 0.50
+    xlsx_merged_ratio_min_merges: int = 30
+    xlsx_connectors_min: int = 3
+    xlsx_dense_shapes_min: int = 10
+    xlsx_shape_char_ratio_min: float = 0.25
+    xlsx_image_min_width_pt: float = 100.0
+    xlsx_image_min_height_pt: float = 80.0
+    pptx_scan_picture_cover_min: float = 0.70
+    pptx_scan_max_text_chars: int = 20
+    pptx_delegated_picture_cover_min: float = 0.10
+    pptx_vertical_text_shapes_min: int = 3
+    pptx_flowchart_shapes_min: int = 40
+    pptx_flowchart_connectors_min: int = 10
+
+
+DEFAULT_THRESHOLDS = RoutingThresholds()
 _NATIVE_PDF_WARNING_CODES = {
     "table_parse_empty": "table_parse_empty",
     "ocr_empty": "unreadable_page",
@@ -234,7 +264,7 @@ def select_adapter(
 
 def _is_cjk(text: str) -> bool:
     return bool(text) and any(
-        "\u3040" <= char <= "\u30ff"
+        "\u3001" <= char <= "\u30ff"
         or "\u3400" <= char <= "\u9fff"
         or "\uf900" <= char <= "\ufaff"
         or "\U00020000" <= char <= "\U000323af"
@@ -271,11 +301,17 @@ def vertical_text_ratio(chars: Iterable[Mapping[str, Any]]) -> float:
     return len(explicit | geometric) / count if count else 0.0
 
 
-def crop_is_vertical(text: str, width: float, height: float) -> bool:
-    return width > 0 and height / width >= 2.5 and _is_cjk(text)
+def crop_is_vertical(
+    text: str,
+    width: float,
+    height: float,
+    *,
+    min_aspect: float = DEFAULT_THRESHOLDS.pdf_vertical_crop_aspect,
+) -> bool:
+    return width > 0 and height / width >= min_aspect and _is_cjk(text)
 
 
-def _route_pdf(path: Path) -> RoutingPlan:
+def _route_pdf(path: Path, thresholds: RoutingThresholds) -> RoutingPlan:
     import pdfplumber
     from pdfminer.pdfdocument import PDFEncryptionError, PDFPasswordIncorrect
     from pdfminer.pdfexceptions import PDFException
@@ -330,7 +366,11 @@ def _route_pdf(path: Path) -> RoutingPlan:
                         if blank
                         else ("pdf_vlm_default", *profile.suspect_reasons)
                     )
-                    if preflight.vertical_text_risk:
+                    if (
+                        preflight.vertical_text_ratio is not None
+                        and preflight.vertical_text_ratio
+                        >= thresholds.pdf_vertical_text_ratio
+                    ):
                         reasons += ("vertical_text_risk",)
                     units.append(
                         RoutingUnit(
@@ -354,17 +394,23 @@ def _route_pdf(path: Path) -> RoutingPlan:
     return RoutingPlan("pdf", "page", tuple(units))
 
 
-def plan_routes(path: str | Path, *, vlm_enabled: bool = True) -> RoutingPlan:
+def plan_routes(
+    path: str | Path,
+    *,
+    vlm_enabled: bool = True,
+    thresholds: RoutingThresholds | None = None,
+) -> RoutingPlan:
     from src.adapters.office import route_office
 
+    active_thresholds = thresholds or DEFAULT_THRESHOLDS
     source = Path(path)
     doc_type = office_format(source)
     if doc_type == "pdf":
-        plan = _route_pdf(source)
+        plan = _route_pdf(source, active_thresholds)
     else:
         try:
             with ZipFile(source) as package:
-                plan = route_office(source, package, doc_type)
+                plan = route_office(source, package, doc_type, active_thresholds)
         except (DocumentEncryptedError, DocumentCorruptedError):
             raise
         except (BadZipFile, IndexError, KeyError, ValueError) as error:

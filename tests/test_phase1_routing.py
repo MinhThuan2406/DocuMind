@@ -19,6 +19,7 @@ from src import (
 )
 from src.adapters.ooxml import NS, DocumentCorruptedError, DocumentEncryptedError
 from src.adapters.routing import (
+    RoutingThresholds,
     crop_is_vertical,
     plan_routes,
     select_adapter,
@@ -127,6 +128,15 @@ def test_pdf_vertical_detection_uses_runs_and_writing_mode():
         return {"text": "文", "x0": x, "top": y, "size": 10, "upright": upright}
 
     assert vertical_text_ratio([char(21, 10 + i * 11) for i in range(4)]) == 1.0
+    assert (
+        vertical_text_ratio(
+            [
+                {"text": glyph, "x0": 21, "top": 10 + i * 11, "size": 10, "upright": True}
+                for i, glyph in enumerate(("「", "日", "本", "、", "語", "」"))
+            ]
+        )
+        == 1.0
+    )
     assert vertical_text_ratio([char(21, 10), char(21, 20), char(21, 30)]) == 0.0
     assert (
         vertical_text_ratio(
@@ -180,6 +190,22 @@ def test_docx_full_render_routing_and_track_changes_preservation(tmp_path):
     assert tracked.route == "xml_docling"
     assert tracked.route_reasons == ("track_changes_preserved",)
 
+    tracked_with_media = (
+        f"<w:ins>{content}</w:ins>"
+        "<w:p><w:r><w:drawing>"
+        '<wp:inline><wp:extent cx="1700000" cy="1200000"/><a:blip/></wp:inline>'
+        "</w:drawing></w:r></w:p>"
+    )
+    hybrid_tracked = plan_routes(
+        _docx(tmp_path / "tracked_media.docx", tracked_with_media)
+    ).units[0]
+    assert hybrid_tracked.route == "hybrid_xml_vlm"
+    assert hybrid_tracked.route_reasons == (
+        "delegated_office_media",
+        "track_changes_preserved",
+    )
+    assert hybrid_tracked.delegated_region_ids == ("picture:1",)
+
 
 @pytest.mark.parametrize("doc_type", ["docx", "xlsx", "pptx"])
 def test_hybrid_only_merges_delegated_visual_content(tmp_path, doc_type):
@@ -223,21 +249,29 @@ def test_hybrid_only_merges_delegated_visual_content(tmp_path, doc_type):
     ) == ["XML_ONLY_TOKEN", "IMG_ONLY_TOKEN"]
 
 
-def test_xlsx_houganshi_retains_formulas_and_cache_warnings(tmp_path):
+def test_xlsx_formulas_take_priority_over_houganshi_routing(tmp_path):
     workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Form"
-    sheet.column_dimensions["A"].width = 3
-    sheet.column_dimensions["B"].width = 3
-    sheet["A1"] = "=SUM(1,2)"
-    for row in range(1, 26):
-        sheet.merge_cells(start_row=row, end_row=row, start_column=1, end_column=2)
-    workbook.create_sheet("Data")["A1"] = "=2+2"
+    formula_sheet = workbook.active
+    formula_sheet.title = "Formula form"
+    plain_sheet = workbook.create_sheet("Plain form")
+    for sheet in (formula_sheet, plain_sheet):
+        sheet.column_dimensions["A"].width = 3
+        sheet.column_dimensions["B"].width = 3
+        for row in range(1, 26):
+            sheet.merge_cells(start_row=row, end_row=row, start_column=1, end_column=2)
+    formula_sheet["A1"] = "=SUM(1,2)"
+    plain_sheet["A1"] = "Form"
     workbook.save(tmp_path / "form.xlsx")
 
     plan = plan_routes(tmp_path / "form.xlsx")
-    visual, native = plan.units
-    assert visual.route == "vlm_sangfor" and native.route == "xml_native"
+    native, visual = plan.units
+    assert native.route == "xml_native"
+    assert native.route_reasons == ("preserve_excel_formulas",)
+    assert native.select_content(["XML formula"], visual=["VLM table"]) == [
+        "XML formula"
+    ]
+    assert visual.route == "vlm_sangfor"
+    assert visual.route_reasons == ("houganshi_grid",)
     assert visual.select_content(["XML duplicate"], visual=["VLM table"]) == [
         "VLM table"
     ]
@@ -250,6 +284,161 @@ def test_xlsx_houganshi_retains_formulas_and_cache_warnings(tmp_path):
         }
     ]
     assert [warning["code"] for warning in plan.warnings] == ["formula_cached_missing"]
+
+
+def test_mlit_youshiki_a_sheet_seven_preserves_formulas():
+    source = (
+        ROOT / "JP_data/xlsx/mlit_kensetsu_youshiki_a/mlit_kensetsu_youshiki_a.xlsx"
+    )
+    if not source.is_file():
+        pytest.skip("Local MLIT workbook is unavailable")
+
+    plan = plan_routes(source)
+    sheet = plan.units[6]
+    assert sheet.number == 7
+    assert sheet.signals["formula_count"] == 29
+    assert sheet.signals["avg_col_width_chars"] <= 4.5
+    assert sheet.signals["merged_range_count"] >= 25
+    assert sheet.route == "xml_native"
+    assert sheet.route_reasons == ("preserve_excel_formulas",)
+    assert all(
+        unit.route == "xml_native"
+        for unit in plan.units
+        if unit.signals["formula_count"]
+    )
+
+
+def test_xlsx_formula_with_image_chartsheet_and_custom_thresholds(tmp_path):
+    workbook = Workbook()
+    mixed = workbook.active
+    mixed.title = "FormulaWithImage"
+    mixed["A1"] = "=SUM(1,2)"
+    mixed.add_image(SheetImage(_png()), "C3")
+    narrow = workbook.create_sheet("NarrowGrid")
+    narrow.column_dimensions["A"].width = 4.0
+    narrow.column_dimensions["B"].width = 4.0
+    for row in range(1, 26):
+        narrow.merge_cells(start_row=row, end_row=row, start_column=1, end_column=2)
+    narrow["A1"] = "Cell"
+    path = tmp_path / "general.xlsx"
+    workbook.save(path)
+
+    plan = plan_routes(path)
+    formula_unit, grid_unit = plan.units
+    assert formula_unit.route == "hybrid_xml_vlm"
+    assert formula_unit.route_reasons == (
+        "preserve_excel_formulas",
+        "mixed_sheet_drawings",
+    )
+    assert formula_unit.delegated_region_ids == ("picture:1",)
+    assert formula_unit.signals["xml_formulas"][0]["formula"] == "=SUM(1,2)"
+    assert grid_unit.route == "vlm_sangfor"
+
+    relaxed = plan_routes(
+        path, thresholds=RoutingThresholds(xlsx_houganshi_min_merges=30)
+    )
+    assert relaxed.units[1].route == "xml_native"
+
+    chartsheet_path = tmp_path / "chartsheets.xlsx"
+    with ZipFile(chartsheet_path, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{NS["x"]}" xmlns:r="{NS["r"]}">'
+            "<sheets>"
+            '<sheet name="CachedChart" sheetId="1" r:id="rId1"/>'
+            '<sheet name="UncachedChart" sheetId="2" r:id="rId2"/>'
+            "</sheets></workbook>",
+        )
+        package.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{NS["pr"]}">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet2.xml"/>'
+            "</Relationships>",
+        )
+        for idx in (1, 2):
+            package.writestr(
+                f"xl/chartsheets/sheet{idx}.xml",
+                f'<chartsheet xmlns="{NS["x"]}" xmlns:r="{NS["r"]}"><drawing r:id="rId1"/></chartsheet>',
+            )
+            package.writestr(
+                f"xl/chartsheets/_rels/sheet{idx}.xml.rels",
+                f'<Relationships xmlns="{NS["pr"]}">'
+                f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing{idx}.xml"/>'
+                "</Relationships>",
+            )
+            package.writestr(
+                f"xl/drawings/drawing{idx}.xml",
+                f'<wsDr xmlns="{NS["xdr"]}" xmlns:c="{NS["c"]}" xmlns:r="{NS["r"]}">'
+                '<graphicFrame><c:chart r:id="rId1"/></graphicFrame></wsDr>',
+            )
+            package.writestr(
+                f"xl/drawings/_rels/drawing{idx}.xml.rels",
+                f'<Relationships xmlns="{NS["pr"]}">'
+                f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart{idx}.xml"/>'
+                "</Relationships>",
+            )
+        package.writestr(
+            "xl/charts/chart1.xml",
+            f'<chartSpace xmlns="{NS["c"]}"><chart><plotArea><barChart>'
+            "<ser><val><numRef><numCache><pt idx=\"0\"><v>42</v></pt></numCache></numRef></val></ser>"
+            "</barChart></plotArea></chart></chartSpace>",
+        )
+        package.writestr(
+            "xl/charts/chart2.xml",
+            f'<chartSpace xmlns="{NS["c"]}"><chart><plotArea><barChart>'
+            "<ser><val><numRef><f>Sheet1!A1</f></numRef></val></ser>"
+            "</barChart></plotArea></chart></chartSpace>",
+        )
+    chart_plan = plan_routes(chartsheet_path)
+    assert [(u.name, u.route, u.delegated_region_ids) for u in chart_plan.units] == [
+        ("CachedChart", "xml_native", ()),
+        ("UncachedChart", "hybrid_xml_vlm", ("chart:1",)),
+    ]
+
+
+def test_pptx_synthetic_smartart_and_dense_flowchart_routes(tmp_path):
+    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+
+    deck = Presentation()
+    flow = deck.slides.add_slide(deck.slide_layouts[6])
+    for index in range(30):
+        flow.shapes.add_shape(MSO_SHAPE.RECTANGLE, index * 10000, 0, 50000, 30000)
+    for index in range(10):
+        flow.shapes.add_connector(
+            MSO_CONNECTOR.STRAIGHT, index * 10000, 30000, index * 10000, 60000
+        )
+    smart = deck.slides.add_slide(deck.slide_layouts[6])
+    smart.shapes.add_textbox(0, 0, 100000, 50000).text = "Diagram"
+    file = tmp_path / "synthetic_complex.pptx"
+    deck.save(file)
+
+    with ZipFile(file, "r") as src:
+        slide2_xml = src.read("ppt/slides/slide2.xml").decode("utf-8")
+        patched = slide2_xml.replace(
+            "</p:spTree>",
+            "<p:graphicFrame>"
+            '<p:nvGraphicFramePr><p:cNvPr id="99" name="SmartArt 1"/>'
+            "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+            f'<a:graphic><a:graphicData><dgm:relIds xmlns:dgm="{NS["dgm"]}"/></a:graphicData></a:graphic>'
+            "</p:graphicFrame></p:spTree>",
+        )
+        patched_file = tmp_path / "synthetic_complex_patched.pptx"
+        with ZipFile(patched_file, "w") as dst:
+            for info in src.infolist():
+                dst.writestr(
+                    info,
+                    patched.encode("utf-8")
+                    if info.filename == "ppt/slides/slide2.xml"
+                    else src.read(info),
+                )
+
+    plan = plan_routes(patched_file)
+    assert [u.route for u in plan.units] == ["hybrid_xml_vlm", "hybrid_xml_vlm"]
+    assert plan.units[0].route_reasons == ("dense_flowchart_preview",)
+    assert plan.units[1].route_reasons == ("delegated_slide_media",)
+    assert plan.units[1].delegated_region_ids == ("smartart:1",)
 
 
 def test_pptx_full_page_picture_and_native_slide(tmp_path):

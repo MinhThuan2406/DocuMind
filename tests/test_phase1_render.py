@@ -151,19 +151,45 @@ def test_docx_render_retries_once_and_updates_page_metadata(tmp_path, monkeypatc
     assert all(unit.width_pt == 144 for unit in expanded.units)
 
 
+@pytest.mark.parametrize("doc_type", ["docx", "xlsx", "pptx"])
 def test_missing_soffice_routes_office_fallback_with_valid_warning_metadata(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, doc_type
 ):
-    workbook = Workbook()
-    workbook.active["A1"] = "Data"
-    workbook.active.column_dimensions["A"].width = 3
-    workbook.active.column_dimensions["B"].width = 3
-    for row in range(1, 26):
-        workbook.active.merge_cells(
-            start_row=row, end_row=row, start_column=1, end_column=2
+    if doc_type == "docx":
+        source = tmp_path / "fallback.docx"
+        with ZipFile(source, "w") as package:
+            package.writestr("[Content_Types].xml", "<Types/>")
+            package.writestr(
+                "word/document.xml",
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+                ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                '<w:body><w:p><w:r><w:t>XML fallback</w:t></w:r><w:drawing>'
+                '<a:stCxn id="1"/><a:endCxn id="2"/><a:stCxn id="3"/>'
+                "</w:drawing></w:p></w:body></w:document>",
+            )
+    elif doc_type == "xlsx":
+        workbook = Workbook()
+        workbook.active["A1"] = "Data"
+        workbook.active.column_dimensions["A"].width = 3
+        workbook.active.column_dimensions["B"].width = 3
+        for row in range(1, 26):
+            workbook.active.merge_cells(
+                start_row=row, end_row=row, start_column=1, end_column=2
+            )
+        source = tmp_path / "fallback.xlsx"
+        workbook.save(source)
+    else:
+        deck = Presentation()
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        image = io.BytesIO()
+        Image.new("RGB", (200, 150), "white").save(image, format="PNG")
+        image.seek(0)
+        slide.shapes.add_picture(
+            image, 0, 0, width=deck.slide_width, height=deck.slide_height
         )
-    source = tmp_path / "fallback.xlsx"
-    workbook.save(source)
+        source = tmp_path / "fallback.pptx"
+        deck.save(source)
+
     plan = plan_routes(source)
     monkeypatch.setattr(render, "find_soffice", lambda _: None)
 
@@ -178,7 +204,7 @@ def test_missing_soffice_routes_office_fallback_with_valid_warning_metadata(
     ) == ["XML fallback"]
     ir = UnifiedDocumentIR(
         doc_id=source.stem,
-        doc_type="xlsx",
+        doc_type=doc_type,
         source_file=source.name,
         metadata=DocumentMetadata(
             ir_schema_version="1.0", language="unknown", **fallback.metadata()

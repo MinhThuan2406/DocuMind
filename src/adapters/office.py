@@ -17,7 +17,12 @@ from src.adapters.ooxml import (
     xml_part,
     xpath,
 )
-from src.adapters.routing import RoutingPlan, RoutingUnit
+from src.adapters.routing import (
+    DEFAULT_THRESHOLDS,
+    RoutingPlan,
+    RoutingThresholds,
+    RoutingUnit,
+)
 
 DOCX_PART = "word/document.xml"
 XLSX_PART = "xl/workbook.xml"
@@ -99,7 +104,9 @@ def _really_broken_table(table: etree._Element) -> bool:
     return False
 
 
-def _docx_route(package: ZipFile) -> RoutingUnit:
+def _docx_route(
+    package: ZipFile, thresholds: RoutingThresholds = DEFAULT_THRESHOLDS
+) -> RoutingUnit:
     root = xml_part(package, DOCX_PART)
     select_alternate_content(root)
     page = next(iter(xpath(root, ".//w:sectPr/w:pgSz")), None)
@@ -123,7 +130,10 @@ def _docx_route(package: ZipFile) -> RoutingUnit:
                 )
             )
             width, height = float(sizes.get("width", 0)), float(sizes.get("height", 0))
-        if (width >= 120 and height >= 80) or width * height >= 0.04 * page_area:
+        if (
+            width >= thresholds.docx_image_min_width_pt
+            and height >= thresholds.docx_image_min_height_pt
+        ) or width * height >= thresholds.docx_image_min_area_ratio * page_area:
             regions.append(f"picture:{index}")
     regions.extend(
         f"smartart:{index}"
@@ -153,9 +163,14 @@ def _docx_route(package: ZipFile) -> RoutingUnit:
         reason
         for condition, reason in (
             (broken_grid, "nested_table_broken_grid"),
-            (len(connected_shapes) >= 3, "connected_drawingml_shapes"),
             (
-                len(textboxes) >= 15 and textbox_chars / max(1, chars) >= 0.30,
+                len(connected_shapes) >= thresholds.docx_connected_shapes_min,
+                "connected_drawingml_shapes",
+            ),
+            (
+                len(textboxes) >= thresholds.docx_floating_textboxes_min
+                and textbox_chars / max(1, chars)
+                >= thresholds.docx_textbox_char_ratio_min,
                 "dense_floating_textboxes",
             ),
         )
@@ -169,17 +184,22 @@ def _docx_route(package: ZipFile) -> RoutingUnit:
     }
     if full_reasons and not track_changes:
         return RoutingUnit(1, "vlm_sangfor", full_reasons, signals=signals)
-    if track_changes:
-        return RoutingUnit(
-            1, "xml_docling", ("track_changes_preserved",), signals=signals
-        )
     if regions:
+        reasons = (
+            ("delegated_office_media", "track_changes_preserved")
+            if track_changes
+            else ("delegated_office_media",)
+        )
         return RoutingUnit(
             1,
             "hybrid_xml_vlm",
-            ("delegated_office_media",),
+            reasons,
             delegated_region_ids=tuple(regions),
             signals=signals,
+        )
+    if track_changes:
+        return RoutingUnit(
+            1, "xml_docling", ("track_changes_preserved",), signals=signals
         )
     if not chars and not xpath(
         root, ".//w:tbl | .//w:drawing | .//w:pict | .//w:object"
@@ -207,6 +227,7 @@ def _sheet_regions(
     root: etree._Element,
     col_widths: dict[int, float],
     default_width: float,
+    thresholds: RoutingThresholds = DEFAULT_THRESHOLDS,
 ):
     relationships = related_parts(package, part)
     shapes = []
@@ -249,17 +270,48 @@ def _sheet_regions(
                         width += offset
                     else:
                         height += offset
-            if width >= 100 and height >= 80:
+            if (
+                width >= thresholds.xlsx_image_min_width_pt
+                and height >= thresholds.xlsx_image_min_height_pt
+            ):
                 large_images.append(f"picture:{image_count}")
     return shapes, image_count, large_images
 
 
+def _chartsheet_route(
+    package: ZipFile, part: str, name: str | None, number: int, hidden: bool
+) -> RoutingUnit:
+    relationships = related_parts(package, part)
+    uncached = []
+    for kind, target in relationships.values():
+        if kind == "drawing":
+            uncached.extend(_uncached_charts(package, target, xml_part(package, target)))
+    route = "hybrid_xml_vlm" if uncached else "xml_native"
+    reason = "chartsheet_uncached_chart" if uncached else "chartsheet_native"
+    return RoutingUnit(
+        number,
+        route,
+        (reason,),
+        name=name,
+        hidden=hidden,
+        delegated_region_ids=tuple(uncached),
+        signals={"chartsheet": True, "formula_count": 0},
+    )
+
+
 def _sheet_route(
-    package: ZipFile, part: str, node: etree._Element, number: int, strings: list[str]
+    package: ZipFile,
+    part: str,
+    node: etree._Element,
+    number: int,
+    strings: list[str],
+    thresholds: RoutingThresholds = DEFAULT_THRESHOLDS,
 ) -> RoutingUnit:
     root = xml_part(package, part)
     name = node.get("name")
     hidden = node.get("state") in {"hidden", "veryHidden"}
+    if root.tag == qname("x:chartsheet"):
+        return _chartsheet_route(package, part, name, number, hidden)
     used = []
     formula_count, cell_chars, cell_count = 0, 0, 0
     for cell in xpath(root, "./x:sheetData/x:row/x:c"):
@@ -308,7 +360,7 @@ def _sheet_route(
             1.0, merge_area / ((max(rows) - min(rows) + 1) * (last - first + 1))
         )
     shapes, image_count, regions = _sheet_regions(
-        package, part, root, widths, default_width
+        package, part, root, widths, default_width, thresholds
     )
     connectors = sum(shape.tag == qname("xdr:cxnSp") for shape in shapes)
     shape_chars = sum(
@@ -330,25 +382,38 @@ def _sheet_route(
         "cell_text_chars": cell_chars,
     }
     route = "xml_native"
-    reason = "native_sheet_structure"
+    reasons: tuple[str, ...] = ("native_sheet_structure",)
     if not cell_count and not shapes and not image_count:
-        route, reason = "skipped", "blank_sheet"
-    elif (avg_width <= 4.5 and len(merges) >= 25) or (
-        merged_ratio >= 0.50 and len(merges) >= 30 and not formula_count
-    ):
-        route, reason = "vlm_sangfor", "houganshi_grid"
-    elif connectors >= 3 or (
-        len(shapes) >= 10 and shape_chars / max(1, cell_chars + shape_chars) >= 0.25
-    ):
-        route, reason = "vlm_sangfor", "dense_sheet_drawings"
-    elif (cell_count and regions) or (0 < len(shapes) < 10 and shape_chars):
-        route, reason = "hybrid_xml_vlm", "mixed_sheet_drawings"
-    if route == "vlm_sangfor" and formula_count:
+        route, reasons = "skipped", ("blank_sheet",)
+    elif formula_count:
         signals["xml_formulas"] = _sheet_formulas(root)
+        if regions:
+            route = "hybrid_xml_vlm"
+            reasons = ("preserve_excel_formulas", "mixed_sheet_drawings")
+        else:
+            reasons = ("preserve_excel_formulas",)
+    elif (
+        avg_width <= thresholds.xlsx_houganshi_max_col_width
+        and len(merges) >= thresholds.xlsx_houganshi_min_merges
+    ) or (
+        merged_ratio >= thresholds.xlsx_merged_ratio_min
+        and len(merges) >= thresholds.xlsx_merged_ratio_min_merges
+    ):
+        route, reasons = "vlm_sangfor", ("houganshi_grid",)
+    elif connectors >= thresholds.xlsx_connectors_min or (
+        len(shapes) >= thresholds.xlsx_dense_shapes_min
+        and shape_chars / max(1, cell_chars + shape_chars)
+        >= thresholds.xlsx_shape_char_ratio_min
+    ):
+        route, reasons = "vlm_sangfor", ("dense_sheet_drawings",)
+    elif (cell_count and regions) or (
+        0 < len(shapes) < thresholds.xlsx_dense_shapes_min and shape_chars
+    ):
+        route, reasons = "hybrid_xml_vlm", ("mixed_sheet_drawings",)
     return RoutingUnit(
         number,
         route,
-        (reason,),
+        reasons,
         name=name,
         hidden=hidden,
         delegated_region_ids=tuple(regions) if route == "hybrid_xml_vlm" else (),
@@ -394,7 +459,9 @@ def _sheet_formulas(root: etree._Element) -> list[dict]:
     return result
 
 
-def _xlsx_routes(package: ZipFile) -> tuple[RoutingUnit, ...]:
+def _xlsx_routes(
+    package: ZipFile, thresholds: RoutingThresholds = DEFAULT_THRESHOLDS
+) -> tuple[RoutingUnit, ...]:
     parts = related_parts(package, XLSX_PART)
     strings = []
     for kind, path in parts.values():
@@ -405,14 +472,16 @@ def _xlsx_routes(package: ZipFile) -> tuple[RoutingUnit, ...]:
             ]
             break
     return tuple(
-        _sheet_route(package, path, node, index, strings)
+        _sheet_route(package, path, node, index, strings, thresholds)
         for index, (node, path) in enumerate(
             required_targets(package, XLSX_PART, "./x:sheets/x:sheet"), start=1
         )
     )
 
 
-def _pptx_routes(path: Path, package: ZipFile) -> tuple[RoutingUnit, ...]:
+def _pptx_routes(
+    path: Path, package: ZipFile, thresholds: RoutingThresholds = DEFAULT_THRESHOLDS
+) -> tuple[RoutingUnit, ...]:
     presentation = extract_presentation(path)
     parts = tuple(
         part for _, part in required_targets(package, PPTX_PART, "./p:sldIdLst/p:sldId")
@@ -444,13 +513,13 @@ def _pptx_routes(path: Path, package: ZipFile) -> tuple[RoutingUnit, ...]:
                     / (width * height)
                 )
                 picture_cover = max(picture_cover, cover)
-                if cover >= 0.10:
+                if cover >= thresholds.pptx_delegated_picture_cover_min:
                     refs.append(f"picture:{shape.z_order}")
         vertical = xpath(
             root,
             ".//p:sp[p:txBody/a:bodyPr[@vert='vert' or @vert='vert270' or @vert='eaVert' or @vert='wordArtVert'] and normalize-space(p:txBody//a:t)]",
         )
-        if len(vertical) >= 3:
+        if len(vertical) >= thresholds.pptx_vertical_text_shapes_min:
             refs.extend(
                 f"vertical_text:{index}" for index in range(1, len(vertical) + 1)
             )
@@ -461,11 +530,17 @@ def _pptx_routes(path: Path, package: ZipFile) -> tuple[RoutingUnit, ...]:
         route, reason = "xml_native", "native_slide_structure"
         if not slide.shapes and not notes:
             route, reason = "skipped", "blank_slide"
-        elif picture_cover >= 0.70 and text_chars < 20:
+        elif (
+            picture_cover >= thresholds.pptx_scan_picture_cover_min
+            and text_chars < thresholds.pptx_scan_max_text_chars
+        ):
             route, reason = "vlm_sangfor", "predominantly_scanned_slide"
         elif refs:
             route, reason = "hybrid_xml_vlm", "delegated_slide_media"
-        elif len(slide.shapes) >= 40 and connectors >= 10:
+        elif (
+            len(slide.shapes) >= thresholds.pptx_flowchart_shapes_min
+            and connectors >= thresholds.pptx_flowchart_connectors_min
+        ):
             route, reason = "hybrid_xml_vlm", "dense_flowchart_preview"
         signals = {
             "shape_count": len(slide.shapes),
@@ -490,11 +565,16 @@ def _pptx_routes(path: Path, package: ZipFile) -> tuple[RoutingUnit, ...]:
     return tuple(units)
 
 
-def route_office(path: Path, package: ZipFile, doc_type: str) -> RoutingPlan:
+def route_office(
+    path: Path,
+    package: ZipFile,
+    doc_type: str,
+    thresholds: RoutingThresholds = DEFAULT_THRESHOLDS,
+) -> RoutingPlan:
     if doc_type == "docx":
-        return RoutingPlan(doc_type, "document", (_docx_route(package),))
+        return RoutingPlan(doc_type, "document", (_docx_route(package, thresholds),))
     if doc_type == "xlsx":
-        units = _xlsx_routes(package)
+        units = _xlsx_routes(package, thresholds)
         warnings = tuple(
             {
                 "code": "formula_cached_missing",
@@ -508,4 +588,4 @@ def route_office(path: Path, package: ZipFile, doc_type: str) -> RoutingPlan:
             if formula["error"] is not None
         )
         return RoutingPlan(doc_type, "sheet", units, warnings)
-    return RoutingPlan(doc_type, "slide", _pptx_routes(path, package))
+    return RoutingPlan(doc_type, "slide", _pptx_routes(path, package, thresholds))
