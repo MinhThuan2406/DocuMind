@@ -70,6 +70,7 @@ class TableCell(BaseModel):
     is_merged: bool = False
     bbox: list[float] | None = None
     header_path: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class Table(BaseModel):

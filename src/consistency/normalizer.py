@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 
 from src.consistency.models import ExtractedFact
-from src.models.ir import FindingEvidence, NormalizedValue, Table, UnifiedDocumentIR
+from src.models.ir import (
+    FindingEvidence,
+    NormalizedValue,
+    Table,
+    TableCell,
+    UnifiedDocumentIR,
+)
 
 # Canonical unit conversion table -> (canonical_unit, multiplier)
 _UNIT_SCALE: dict[str, tuple[str, float]] = {
@@ -221,10 +226,14 @@ def extract_facts(ir: UnifiedDocumentIR) -> list[ExtractedFact]:
                     )
                 )
 
+    zero_based = ir.metadata.model_extra.get("ir_schema_version") == "1.0"
     for tbl in ir.tables:
-        facts.extend(_extract_table_facts(tbl, ir.doc_id, file_name))
+        if not tbl.metadata.get("deprecated"):
+            facts.extend(_extract_table_facts(tbl, ir.doc_id, file_name, zero_based))
 
     for diag in ir.diagrams:
+        if diag.metadata.get("deprecated"):
+            continue
         chart_series = diag.metadata.get("series")
         if not isinstance(chart_series, list):
             continue
@@ -258,19 +267,26 @@ def extract_facts(ir: UnifiedDocumentIR) -> list[ExtractedFact]:
     return facts
 
 
-def _extract_table_facts(tbl: Table, doc_id: str, file_name: str) -> list[ExtractedFact]:
+def _extract_table_facts(
+    tbl: Table, doc_id: str, file_name: str, zero_based: bool
+) -> list[ExtractedFact]:
     facts: list[ExtractedFact] = []
     if tbl.num_rows < 2 or tbl.num_cols < 2:
         return facts
 
-    min_r = min((c.row for c in tbl.cells), default=0)
-    min_c = min((c.col for c in tbl.cells), default=0)
-    grid: dict[tuple[int, int], Any] = {}
+    min_r = 0 if zero_based else min((c.row for c in tbl.cells), default=0)
+    min_c = 0 if zero_based else min((c.col for c in tbl.cells), default=0)
+    grid: dict[tuple[int, int], TableCell] = {}
     for cell in tbl.cells:
+        if cell.metadata.get("deprecated") or not (cell.text or "").strip():
+            continue
         r = cell.row - min_r
         c = cell.col - min_c
-        if (cell.text or "").strip():
-            grid[(r, c)] = cell
+        grid[(r, c)] = cell
+        # A merged row key also labels every row it spans.
+        if c == 0 and not cell.is_header:
+            for dr in range(1, cell.rowspan):
+                grid.setdefault((r + dr, 0), cell)
 
     col_headers: dict[int, str] = {}
     for c in range(tbl.num_cols):
@@ -279,8 +295,13 @@ def _extract_table_facts(tbl: Table, doc_id: str, file_name: str) -> list[Extrac
             col_headers[c] = normalize_key(hdr_cell.text)
 
     sheet_name = tbl.source_ref.sheet if tbl.source_ref else None
+    origin_row = tbl.metadata.get("origin_row", 1)
+    origin_col = tbl.metadata.get("origin_col", 1)
+    repeated_headers = set(tbl.metadata.get("repeated_header_rows") or ())
 
     for r in range(1, tbl.num_rows):
+        if r in repeated_headers:
+            continue
         row_key_cell = grid.get((r, 0))
         if not row_key_cell:
             continue
@@ -296,7 +317,7 @@ def _extract_table_facts(tbl: Table, doc_id: str, file_name: str) -> list[Extrac
             col_attr = col_headers.get(c, f"col_{c}")
             # Map generic value columns directly to row_entity so table rows align with text KV
             entity_key = row_entity if col_attr in _GENERIC_VALUE_COLS else f"{row_entity}.{col_attr}"
-            cell_coord = f"{_col_letter(c + 1)}{r + 1}" if sheet_name else None
+            cell_coord = f"{_col_letter(c + origin_col)}{r + origin_row}" if sheet_name else None
 
             ev = FindingEvidence(
                 file=file_name,

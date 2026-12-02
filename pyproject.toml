@@ -3,15 +3,37 @@ name = "documind"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "lxml>=5.0.0",
     "pydantic>=2.14.3",
+    "pyyaml>=6.0.0",
 ]
 
+[project.scripts]
+documind-markdown = "src.markdown:main"
+
 [dependency-groups]
+core = [
+    "openpyxl>=3.1.0",
+    "pdfplumber>=0.11.0",
+    "pillow>=10.0.0",
+    "pypdfium2>=5.0.0",
+    "python-pptx>=1.0.0",
+]
+docling = [
+    "docling-slim[format-office]>=2.155.0",
+]
+vlm = [
+    "httpx>=0.28.0",
+    "mineru-vl-utils==2.0.9",
+]
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.4",
 ]
+
+[tool.uv]
+default-groups = ["core", "dev"]
 
 [build-system]
 requires = ["hatchling"]
