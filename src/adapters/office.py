@@ -221,6 +221,23 @@ def _coordinates(reference: str) -> tuple[int, int]:
     return int(row), col
 
 
+def _sheet_cells(root: etree._Element):
+    from openpyxl.utils import get_column_letter
+
+    # Row and cell references are optional in OOXML; missing ones follow the previous position.
+    next_row = 1
+    for row in xpath(root, "./x:sheetData/x:row"):
+        row_number = int(row.get("r") or next_row)
+        next_row, next_col = row_number + 1, 1
+        for cell in xpath(row, "./x:c"):
+            reference = cell.get("r")
+            cell_row, col = (
+                _coordinates(reference) if reference else (row_number, next_col)
+            )
+            next_col = col + 1
+            yield cell, f"{get_column_letter(col)}{cell_row}", cell_row, col
+
+
 def _sheet_regions(
     package: ZipFile,
     part: str,
@@ -314,7 +331,7 @@ def _sheet_route(
         return _chartsheet_route(package, part, name, number, hidden)
     used = []
     formula_count, cell_chars, cell_count = 0, 0, 0
-    for cell in xpath(root, "./x:sheetData/x:row/x:c"):
+    for cell, _, cell_row, col in _sheet_cells(root):
         value = cell.findtext(qname("x:v"), "")
         formula = cell.find(qname("x:f"))
         if cell.get("t") == "s" and value:
@@ -326,7 +343,7 @@ def _sheet_route(
         formula_count += formula is not None
         cell_chars += len(value)
         cell_count += 1
-        used.append(_coordinates(cell.get("r", "")))
+        used.append((cell_row, col))
     merge_area = 0
     merges = xpath(root, "./x:mergeCells/x:mergeCell/@ref")
     for reference in merges:
@@ -424,17 +441,18 @@ def _sheet_route(
 def _sheet_formulas(root: etree._Element) -> list[dict]:
     from openpyxl.formula.translate import Translator
 
-    cells = xpath(root, "./x:sheetData/x:row/x:c[x:f]")
+    cells = [
+        (cell, address)
+        for cell, address, _, _ in _sheet_cells(root)
+        if cell.find(qname("x:f")) is not None
+    ]
     shared = {}
-    for cell in cells:
+    for cell, address in cells:
         formula = cell.find(qname("x:f"))
         if formula.get("t") == "shared" and formula.text:
-            shared[formula.get("si")] = Translator(
-                f"={formula.text}", origin=cell.get("r")
-            )
+            shared[formula.get("si")] = Translator(f"={formula.text}", origin=address)
     result = []
-    for cell in cells:
-        address = cell.get("r")
+    for cell, address in cells:
         formula = cell.find(qname("x:f"))
         if formula.text:
             expression = f"={formula.text}"

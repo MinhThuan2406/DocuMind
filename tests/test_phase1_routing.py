@@ -499,3 +499,31 @@ def test_pptx_fixture_and_flowchart_routes():
     for unit in plan_routes(path).units:
         if unit.signals["shape_count"] >= 40 and unit.signals["connector_count"] >= 10:
             assert unit.route == "hybrid_xml_vlm"
+
+
+def test_xlsx_cells_without_references_follow_ooxml_positions(tmp_path):
+    import re
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Item", "Value"])
+    sheet.append(["Total", "=SUM(1,2)"])
+    sheet.append(["Note", "=B2*2"])
+    referenced = tmp_path / "referenced.xlsx"
+    workbook.save(referenced)
+    implicit = tmp_path / "implicit.xlsx"
+    with ZipFile(referenced) as source, ZipFile(implicit, "w") as target:
+        for entry in source.infolist():
+            data = source.read(entry)
+            if entry.filename.startswith("xl/worksheets/sheet"):
+                data = re.sub(rb' r="[A-Z]*[0-9]+"', b"", data)
+                assert b' r="' not in data
+            target.writestr(entry, data)
+
+    expected = plan_routes(referenced).units[0]
+    actual = plan_routes(implicit).units[0]
+    assert actual == expected
+    assert [formula["cell"] for formula in actual.signals["xml_formulas"]] == [
+        "B2",
+        "B3",
+    ]

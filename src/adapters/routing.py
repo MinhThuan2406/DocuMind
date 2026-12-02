@@ -33,6 +33,7 @@ ROUTES = (
     "skipped",
 )
 VERTICAL_TEXT_PAGE_THRESHOLD = 0.20
+EMBEDDED_REGION_KINDS = frozenset({"picture"})
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,25 @@ class RoutingUnit:
     delegated_region_ids: tuple[str, ...] = ()
     profile: PdfPreflightProfile | None = None
     signals: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def embedded_region_ids(self) -> tuple[str, ...]:
+        return tuple(
+            region
+            for region in self.delegated_region_ids
+            if region.partition(":")[0] in EMBEDDED_REGION_KINDS
+        )
+
+    @property
+    def needs_render(self) -> bool:
+        if self.route == "vlm_sangfor":
+            return True
+        if self.route != "hybrid_xml_vlm":
+            return False
+        # A hybrid unit without delegated regions only asks for a full-unit preview.
+        return not self.delegated_region_ids or len(self.embedded_region_ids) < len(
+            self.delegated_region_ids
+        )
 
     def select_content[T](
         self,
@@ -206,6 +226,8 @@ class RoutingPlan:
         number: int,
         cause: Literal["office_render_unavailable", "vlm_timeout", "vlm_disabled"],
         message: str,
+        *,
+        keep_region_ids: tuple[str, ...] = (),
     ) -> RoutingPlan:
         unit = next((unit for unit in self.units if unit.number == number), None)
         if unit is None:
@@ -234,11 +256,20 @@ class RoutingPlan:
             }
             for code in codes
         )
+        kept = (
+            tuple(
+                region
+                for region in unit.delegated_region_ids
+                if region in keep_region_ids
+            )
+            if unit.route == "hybrid_xml_vlm"
+            else ()
+        )
         fallback = replace(
             unit,
-            route="native_fallback",
+            route="hybrid_xml_vlm" if kept else "native_fallback",
             route_reasons=(*unit.route_reasons, cause),
-            delegated_region_ids=(),
+            delegated_region_ids=kept,
         )
         return replace(
             self,

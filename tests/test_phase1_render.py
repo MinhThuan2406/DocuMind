@@ -14,7 +14,7 @@ from pptx import Presentation
 from pdf._test_pdf import TestPdfBuilder as PdfBuilder
 from src import DocumentMetadata, UnifiedDocumentIR, validate_ir_contract
 from src.adapters import env_check, render
-from src.adapters.ooxml import xml_part, xpath
+from src.adapters.ooxml import NS, xml_part, xpath
 from src.adapters.routing import RoutingPlan, RoutingUnit, plan_routes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -235,3 +235,80 @@ def test_real_libreoffice_hidden_slide_roundtrip(deck_with_hidden_middle):
         1,
         3,
     ]
+
+
+def test_requested_hidden_slide_is_unhidden_in_the_render_copy(
+    monkeypatch, deck_with_hidden_middle
+):
+    monkeypatch.setattr(render, "find_soffice", lambda _: "soffice")
+
+    def convert(command, *, cwd, **kwargs):
+        with ZipFile(command[-1]) as package:
+            presentation = xml_part(package, "ppt/presentation.xml")
+            assert len(xpath(presentation, "./p:sldIdLst/p:sldId")) == 1
+            slides = [
+                xml_part(package, name)
+                for name in package.namelist()
+                if name.startswith("ppt/slides/slide") and name.endswith(".xml")
+            ]
+            assert all(slide.get("show") is None for slide in slides)
+        return _converted_pdf(command, cwd=cwd, page_count=1)
+
+    monkeypatch.setattr(render.subprocess, "run", convert)
+    pages = render.render_office(deck_with_hidden_middle, slides=(2,))
+    assert [(page.slide, page.source_ref().page) for page in pages] == [(2, 2)]
+
+
+def _hybrid_docx(path, *, smartart):
+    namespaces = " ".join(
+        f'xmlns:{prefix}="{NS[prefix]}"' for prefix in ("w", "wp", "a", "dgm")
+    )
+    picture = (
+        '<w:drawing><wp:inline><wp:extent cx="1700000" cy="1200000"/>'
+        "<a:blip/></wp:inline></w:drawing>"
+    )
+    diagram = "<w:drawing><dgm:relIds/></w:drawing>" if smartart else ""
+    with ZipFile(path, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr(
+            "word/document.xml",
+            f"<w:document {namespaces}><w:body><w:p><w:r><w:t>XML</w:t>"
+            f"{picture}{diagram}</w:r></w:p></w:body></w:document>",
+        )
+    return path
+
+
+def test_embedded_pictures_do_not_depend_on_libreoffice(tmp_path, monkeypatch):
+    monkeypatch.setattr(render, "find_soffice", lambda _: None)
+
+    def no_render(*args, **kwargs):
+        raise AssertionError("Embedded pictures must not trigger rendering")
+
+    monkeypatch.setattr(render.subprocess, "run", no_render)
+    pictures = plan_routes(_hybrid_docx(tmp_path / "pictures.docx", smartart=False))
+    assert pictures.units[0].delegated_region_ids == ("picture:1",)
+    result = render.render_routed_office_unit(tmp_path / "pictures.docx", pictures, 1)
+    assert result == (pictures, ())
+
+    mixed_path = _hybrid_docx(tmp_path / "mixed.docx", smartart=True)
+    mixed = plan_routes(mixed_path)
+    assert mixed.units[0].delegated_region_ids == ("picture:1", "smartart:1")
+    fallback, pages = render.render_routed_office_unit(mixed_path, mixed, 1)
+    unit = fallback.units[0]
+    assert pages == ()
+    assert unit.route == "hybrid_xml_vlm"
+    assert unit.delegated_region_ids == ("picture:1",)
+    assert unit.route_reasons[-1] == "office_render_unavailable"
+    assert [warning["code"] for warning in fallback.warnings] == [
+        "office_render_unavailable",
+        "vlm_fallback_used",
+    ]
+    ir = UnifiedDocumentIR(
+        doc_id=mixed_path.stem,
+        doc_type="docx",
+        source_file=mixed_path.name,
+        metadata=DocumentMetadata(
+            ir_schema_version="1.0", language="unknown", **fallback.metadata()
+        ),
+    )
+    assert validate_ir_contract(ir) is ir

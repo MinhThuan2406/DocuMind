@@ -59,6 +59,7 @@ _WARNING_CODES = (
     "vertical_text_risk",
     "unmapped_glyph_pua",
     "formula_cached_missing",
+    "formula_parse_empty",
     "table_parse_empty",
     "duplicate_shape_id",
     "low_confidence",

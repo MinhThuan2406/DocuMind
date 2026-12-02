@@ -95,20 +95,28 @@ def _pptx_copy(
     )
     if not selection <= set(range(1, len(all_slides) + 1)):
         raise ValueError("Requested slide outside the presentation")
-    kept = tuple(
-        index
-        for index, (_, part) in enumerate(all_slides, start=1)
-        if index in selection
-        and xml_part(package, part).get("show") not in {"0", "false"}
-    )
+    replacements = {}
+    kept = []
+    for index, (_, part) in enumerate(all_slides, start=1):
+        if index not in selection:
+            continue
+        slide = xml_part(package, part)
+        if slide.get("show") in {"0", "false"}:
+            if selected is None:
+                continue
+            # Explicitly requested hidden slides are unhidden so LibreOffice prints them.
+            del slide.attrib["show"]
+            replacements[part] = slide
+        kept.append(index)
     if kept:
         presentation = xml_part(package, PPTX_PART)
         slide_ids = presentation.find(qname("p:sldIdLst"))
         for index, slide_id in enumerate(list(slide_ids), start=1):
             if index not in kept:
                 slide_ids.remove(slide_id)
-        rewrite_package(package, target, {PPTX_PART: presentation})
-    return kept
+        replacements[PPTX_PART] = presentation
+        rewrite_package(package, target, replacements)
+    return tuple(kept)
 
 
 def _xlsx_copy(package: ZipFile, target: Path, sheet: str) -> int:
@@ -321,7 +329,7 @@ def render_routed_office_unit(
     unit = next((unit for unit in plan.units if unit.number == number), None)
     if unit is None:
         raise ValueError(f"No {plan.unit_kind} unit {number}")
-    if unit.route not in {"vlm_sangfor", "hybrid_xml_vlm"}:
+    if not unit.needs_render:
         return plan, ()
     try:
         pages = render_office(
@@ -334,7 +342,13 @@ def render_routed_office_unit(
         if not pages:
             raise OfficeRenderError("The requested Office unit has no visible pages")
     except OfficeRenderError as error:
-        return plan.fallback(number, "office_render_unavailable", str(error)), ()
+        fallback = plan.fallback(
+            number,
+            "office_render_unavailable",
+            str(error),
+            keep_region_ids=unit.embedded_region_ids,
+        )
+        return fallback, ()
     if plan.doc_type == "docx" and unit.route == "vlm_sangfor":
         plan = expand_docx_pages(plan, pages)
     return plan, pages
