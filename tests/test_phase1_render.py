@@ -312,3 +312,59 @@ def test_embedded_pictures_do_not_depend_on_libreoffice(tmp_path, monkeypatch):
         ),
     )
     assert validate_ir_contract(ir) is ir
+
+
+def test_xlsx_small_xml_shapes_do_not_require_libreoffice_while_flowchart_preview_does(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "small_shapes.xlsx"
+    with ZipFile(source, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{NS["x"]}" xmlns:r="{NS["r"]}">'
+            '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>'
+            "</workbook>",
+        )
+        package.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{NS["pr"]}">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            "</Relationships>",
+        )
+        package.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{NS["x"]}" xmlns:r="{NS["r"]}">'
+            '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Data</t></is></c></row></sheetData>'
+            '<drawing r:id="rId1"/></worksheet>',
+        )
+        package.writestr(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            f'<Relationships xmlns="{NS["pr"]}">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+            "</Relationships>",
+        )
+        package.writestr(
+            "xl/drawings/drawing1.xml",
+            f'<wsDr xmlns="{NS["xdr"]}" xmlns:a="{NS["a"]}">'
+            "<twoCellAnchor><sp><txBody><a:p><a:r><a:t>Callout</a:t></a:r></a:p></txBody></sp></twoCellAnchor>"
+            "</wsDr>",
+        )
+
+    plan = plan_routes(source)
+    unit = plan.units[0]
+    assert unit.route == "hybrid_xml_vlm"
+    assert unit.route_reasons == ("mixed_sheet_drawings",)
+    assert unit.delegated_region_ids == ()
+    assert not unit.needs_render
+
+    monkeypatch.setattr(render, "find_soffice", lambda _: None)
+    assert render.render_routed_office_unit(source, plan, 1) == (plan, ())
+
+    flowchart = RoutingUnit(
+        1,
+        "hybrid_xml_vlm",
+        ("dense_flowchart_preview",),
+        delegated_region_ids=("preview:1",),
+    )
+    assert flowchart.needs_render

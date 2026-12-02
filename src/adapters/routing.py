@@ -122,10 +122,7 @@ class RoutingUnit:
     def needs_render(self) -> bool:
         if self.route == "vlm_sangfor":
             return True
-        if self.route != "hybrid_xml_vlm":
-            return False
-        # A hybrid unit without delegated regions only asks for a full-unit preview.
-        return not self.delegated_region_ids or len(self.embedded_region_ids) < len(
+        return self.route == "hybrid_xml_vlm" and len(self.embedded_region_ids) < len(
             self.delegated_region_ids
         )
 

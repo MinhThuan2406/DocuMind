@@ -560,6 +560,7 @@ def _pptx_routes(
             and connectors >= thresholds.pptx_flowchart_connectors_min
         ):
             route, reason = "hybrid_xml_vlm", "dense_flowchart_preview"
+            refs.append("preview:1")
         signals = {
             "shape_count": len(slide.shapes),
             "connector_count": connectors,

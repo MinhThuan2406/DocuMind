@@ -437,6 +437,7 @@ def test_pptx_synthetic_smartart_and_dense_flowchart_routes(tmp_path):
     plan = plan_routes(patched_file)
     assert [u.route for u in plan.units] == ["hybrid_xml_vlm", "hybrid_xml_vlm"]
     assert plan.units[0].route_reasons == ("dense_flowchart_preview",)
+    assert plan.units[0].delegated_region_ids == ("preview:1",)
     assert plan.units[1].route_reasons == ("delegated_slide_media",)
     assert plan.units[1].delegated_region_ids == ("smartart:1",)
 
