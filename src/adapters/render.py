@@ -132,8 +132,6 @@ def _xlsx_copy(package: ZipFile, target: Path, sheet: str) -> int:
     )
     part = parts[chosen]
     worksheet = xml_part(package, part)
-    if worksheet.tag != qname("x:worksheet"):
-        raise OfficeRenderError(f"Worksheet has no printable cell grid: {sheet!r}")
 
     # Keeping other sheets hidden preserves formula references and drawing parts.
     for index, node in enumerate(sheets):
@@ -141,6 +139,18 @@ def _xlsx_copy(package: ZipFile, target: Path, sheet: str) -> int:
     for view in xpath(workbook, "./x:bookViews/x:workbookView"):
         view.set("activeTab", str(chosen))
         view.set("firstSheet", str(chosen))
+    # LibreOffice still prints hidden sheets that define their own print area.
+    for name in xpath(workbook, "./x:definedNames/x:definedName"):
+        if name.get("name") == "_xlnm.Print_Area" and name.get("localSheetId") not in (
+            None,
+            str(chosen),
+        ):
+            name.getparent().remove(name)
+    if worksheet.tag == qname("x:chartsheet"):
+        rewrite_package(package, target, {XLSX_PART: workbook})
+        return len(sheets)
+    if worksheet.tag != qname("x:worksheet"):
+        raise OfficeRenderError(f"Sheet part is not printable: {sheet!r}")
     sheet_props = worksheet.find(qname("x:sheetPr"))
     if sheet_props is None:
         sheet_props = worksheet.makeelement(qname("x:sheetPr"))

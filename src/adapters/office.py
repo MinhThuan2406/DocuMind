@@ -594,17 +594,25 @@ def route_office(
         return RoutingPlan(doc_type, "document", (_docx_route(package, thresholds),))
     if doc_type == "xlsx":
         units = _xlsx_routes(package, thresholds)
-        warnings = tuple(
-            {
-                "code": "formula_cached_missing",
-                "severity": "warning",
-                "unit": f"sheet:{unit.name}",
-                "element_id": None,
-                "message": f"Excel formula {formula['cell']}: {formula['error']}",
-            }
-            for unit in units
-            for formula in unit.signals.get("xml_formulas", ())
-            if formula["error"] is not None
-        )
-        return RoutingPlan(doc_type, "sheet", units, warnings)
+        warnings = []
+        for unit in units:
+            failed = [
+                f"{formula['cell']} ({formula['error']})"
+                for formula in unit.signals.get("xml_formulas", ())
+                if formula["error"] is not None
+            ]
+            if failed:
+                listed = ", ".join(failed[:10])
+                more = f" and {len(failed) - 10} more" if len(failed) > 10 else ""
+                warnings.append(
+                    {
+                        "code": "formula_cached_missing",
+                        "severity": "warning",
+                        "unit": f"sheet:{unit.name}",
+                        "element_id": None,
+                        "message": f"{len(failed)} Excel formulas without a usable "
+                        f"cached value: {listed}{more}",
+                    }
+                )
+        return RoutingPlan(doc_type, "sheet", units, tuple(warnings))
     return RoutingPlan(doc_type, "slide", _pptx_routes(path, package, thresholds))

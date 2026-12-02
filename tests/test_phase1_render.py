@@ -7,6 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 from openpyxl import Workbook
+from openpyxl.chart import BarChart, Reference
 from openpyxl.drawing.image import Image as SheetImage
 from PIL import Image
 from pptx import Presentation
@@ -111,6 +112,35 @@ def test_xlsx_render_isolates_printed_sheet_preserving_drawings_and_source(
         ("対象", 1),
         ("対象", 2),
     ]
+
+
+def test_xlsx_chartsheet_render_keeps_chart_part_and_selects_the_sheet(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "Charts.xlsx"
+    workbook = Workbook()
+    workbook.active.title = "Data"
+    for row in range(1, 4):
+        workbook.active[f"A{row}"] = row
+    chart = BarChart()
+    chart.add_data(Reference(workbook.active, min_col=1, min_row=1, max_row=3))
+    workbook.create_chartsheet("グラフ").add_chart(chart)
+    workbook.save(source)
+    monkeypatch.setattr(render, "find_soffice", lambda _: "soffice")
+
+    def convert(command, *, cwd, timeout, **kwargs):
+        with ZipFile(command[-1]) as package:
+            settings = xml_part(package, "xl/workbook.xml")
+            assert xpath(settings, "./x:sheets/x:sheet[@state='visible']/@name") == [
+                "グラフ"
+            ]
+            assert xpath(settings, "./x:bookViews/x:workbookView/@activeTab") == ["1"]
+            assert any(name.startswith("xl/charts/") for name in package.namelist())
+        return _converted_pdf(command, cwd=cwd, page_count=1)
+
+    monkeypatch.setattr(render.subprocess, "run", convert)
+    pages = render.render_office(source, sheet="グラフ")
+    assert [(page.sheet, page.local_page) for page in pages] == [("グラフ", 1)]
 
 
 def _docx_package(path):
@@ -235,6 +265,38 @@ def test_real_libreoffice_hidden_slide_roundtrip(deck_with_hidden_middle):
         1,
         3,
     ]
+
+
+@pytest.fixture
+def workbook_with_print_areas(tmp_path):
+    source = tmp_path / "PrintAreas.xlsx"
+    workbook = Workbook()
+    for title in ("First", "Target", "Last"):
+        sheet = workbook.create_sheet(title)
+        sheet["A1"] = f"{title.upper()}_TOKEN"
+        sheet.print_area = "A1:B2"
+    workbook.remove(workbook["Sheet"])
+    workbook.save(source)
+    return source
+
+
+def test_xlsx_render_copy_keeps_only_the_selected_print_area(
+    workbook_with_print_areas, tmp_path
+):
+    target = tmp_path / "copy.xlsx"
+    with ZipFile(workbook_with_print_areas) as package:
+        render._xlsx_copy(package, target, "Target")
+    with ZipFile(target) as package:
+        settings = xml_part(package, "xl/workbook.xml")
+    assert xpath(
+        settings, "./x:definedNames/x:definedName[@name='_xlnm.Print_Area']/@localSheetId"
+    ) == ["1"]
+
+
+@pytest.mark.skipif(render.find_soffice() is None, reason="LibreOffice is unavailable")
+def test_real_libreoffice_prints_only_the_requested_sheet(workbook_with_print_areas):
+    pages = render.render_office(workbook_with_print_areas, sheet="Target")
+    assert [(page.sheet, page.local_page) for page in pages] == [("Target", 1)]
 
 
 def test_requested_hidden_slide_is_unhidden_in_the_render_copy(

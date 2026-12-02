@@ -17,6 +17,7 @@ from src import (
     UnifiedDocumentIR,
     validate_ir_contract,
 )
+from src.adapters import routing
 from src.adapters.ooxml import NS, DocumentCorruptedError, DocumentEncryptedError
 from src.adapters.routing import (
     RoutingThresholds,
@@ -121,6 +122,23 @@ def test_pdf_preflight_blank_vector_and_native_routes(tmp_path):
         ),
     )
     assert validate_ir_contract(ir) is ir
+
+
+def test_pdf_vertical_text_risk_follows_custom_thresholds(tmp_path, monkeypatch):
+    pdf = PdfBuilder()
+    pdf.new_page().insert_text((60, 60), "Native text for PDF routing")
+    path = pdf.save(tmp_path / "vertical.pdf")
+    monkeypatch.setattr(routing, "vertical_text_ratio", lambda _: 0.1)
+
+    default = plan_routes(path).units[0]
+    assert not default.profile.vertical_text_risk
+    assert "vertical_text_risk" not in default.route_reasons
+
+    strict = plan_routes(
+        path, thresholds=RoutingThresholds(pdf_vertical_text_ratio=0.05)
+    ).units[0]
+    assert strict.profile.vertical_text_risk
+    assert strict.route_reasons[-1] == "vertical_text_risk"
 
 
 def test_pdf_vertical_detection_uses_runs_and_writing_mode():
@@ -284,6 +302,25 @@ def test_xlsx_formulas_take_priority_over_houganshi_routing(tmp_path):
         }
     ]
     assert [warning["code"] for warning in plan.warnings] == ["formula_cached_missing"]
+
+
+def test_formula_cached_missing_is_reported_once_per_sheet(tmp_path):
+    workbook = Workbook()
+    workbook.active.title = "Many"
+    for row in range(1, 13):
+        workbook.active[f"A{row}"] = f"=B{row}*2"
+    workbook.create_sheet("One")["A1"] = "=1/0"
+    workbook.create_sheet("Clean")["A1"] = "Text"
+    workbook.save(tmp_path / "formulas.xlsx")
+
+    warnings = plan_routes(tmp_path / "formulas.xlsx").warnings
+    assert [(warning["code"], warning["unit"]) for warning in warnings] == [
+        ("formula_cached_missing", "sheet:Many"),
+        ("formula_cached_missing", "sheet:One"),
+    ]
+    assert warnings[0]["message"].startswith("12 Excel formulas")
+    assert warnings[0]["message"].endswith("A10 (missing_cached_value) and 2 more")
+    assert warnings[1]["message"].endswith(": A1 (missing_cached_value)")
 
 
 def test_mlit_youshiki_a_sheet_seven_preserves_formulas():

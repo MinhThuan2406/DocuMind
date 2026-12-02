@@ -82,18 +82,12 @@ class PdfPreflightProfile:
     drawing_count: int
     median_font_size: float | None
     vertical_text_ratio: float | None
+    vertical_text_risk: bool = False
 
     @property
     def can_use_text_layer(self) -> bool:
         return (
             self.kind != "raster" and not self.suspect_ocr_layer and self.word_count > 0
-        )
-
-    @property
-    def vertical_text_risk(self) -> bool:
-        return (
-            self.vertical_text_ratio is not None
-            and self.vertical_text_ratio >= VERTICAL_TEXT_PAGE_THRESHOLD
         )
 
 
@@ -371,6 +365,11 @@ def _route_pdf(path: Path, thresholds: RoutingThresholds) -> RoutingPlan:
                         )
                         is not None
                     )
+                    vertical = (
+                        None
+                        if profile.kind == "raster" or profile.suspect_ocr_layer
+                        else vertical_text_ratio(visible_chars)
+                    )
                     preflight = PdfPreflightProfile(
                         profile.kind,
                         profile.word_count,
@@ -380,9 +379,9 @@ def _route_pdf(path: Path, thresholds: RoutingThresholds) -> RoutingPlan:
                         bool(page_rotation(page)),
                         drawings,
                         median(sizes) if sizes else None,
-                        None
-                        if profile.kind == "raster" or profile.suspect_ocr_layer
-                        else vertical_text_ratio(visible_chars),
+                        vertical,
+                        vertical is not None
+                        and vertical >= thresholds.pdf_vertical_text_ratio,
                     )
                     blank = (
                         profile.word_count == 0
@@ -394,11 +393,7 @@ def _route_pdf(path: Path, thresholds: RoutingThresholds) -> RoutingPlan:
                         if blank
                         else ("pdf_vlm_default", *profile.suspect_reasons)
                     )
-                    if (
-                        preflight.vertical_text_ratio is not None
-                        and preflight.vertical_text_ratio
-                        >= thresholds.pdf_vertical_text_ratio
-                    ):
+                    if preflight.vertical_text_risk:
                         reasons += ("vertical_text_risk",)
                     units.append(
                         RoutingUnit(
