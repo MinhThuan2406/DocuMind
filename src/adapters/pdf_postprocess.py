@@ -290,9 +290,10 @@ def nearby_labels(figure: Element, candidates: list[Element]) -> list[str]:
         dict.fromkeys(
             element.text
             for element in candidates
-            if element.type == "text"
+            if element.page == figure.page
+            and element.type == "text"
+            and not element.metadata.get("is_running_furniture")
             and 0 < len(element.text) <= 30
             and bbox_inter_area(element.bbox, expanded) > 0
-            and bbox_inter_area(element.bbox, figure.bbox) > 0
         )
     )

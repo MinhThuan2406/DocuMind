@@ -637,3 +637,197 @@ def test_reference_benchmark_preserves_proxy_path(monkeypatch):
     monkeypatch.setattr(mineru, "MinerUClient", fake_client)
     _reference(VlmConfig("https://proxy.example/notebook/proxy/8001"))
     assert options["server_url"] == "https://proxy.example/notebook/proxy/8001/v1"
+
+
+def _cropped_pdf(path: Path) -> Path:
+    content = b"BT /F1 14 Tf 100 400 Td (CroppedText) Tj ET\n"
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] "
+            b"/CropBox [50 100 350 500] /Resources << /Font << /F1 4 0 R >> >> "
+            b"/Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        f"5 0 obj << /Length {len(content)} >> stream\n".encode()
+        + content
+        + b"endstream endobj\n",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        buf.extend(f"{offset:010d} 00000 n \n".encode())
+    buf.extend(
+        f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    )
+    path.write_bytes(buf)
+    return path
+
+
+def test_cropped_pdf_normalizes_native_crosscheck_and_diagrams(tmp_path, monkeypatch):
+    source = _cropped_pdf(tmp_path / "cropped.pdf")
+    native_ir = PdfAdapter(extract_diagrams=False).parse(source)
+    assert native_ir.elements[0].bbox[0] == pytest.approx(50.0, abs=1.0)
+    assert native_ir.elements[0].bbox[1] == pytest.approx(89.0, abs=2.0)
+
+    seen_boxes = []
+    graph = ExtractedDiagram(
+        (60.0, 220.0, 200.0, 320.0),
+        "flowchart",
+        (
+            DiagramNode("n1", "rect", "A", (70.0, 230.0, 110.0, 260.0)),
+            DiagramNode("n2", "rect", "B", (140.0, 230.0, 190.0, 260.0)),
+        ),
+        (
+            DiagramEdge(
+                "e1",
+                "n1",
+                "n2",
+                "directed",
+                "solid",
+                waypoints=((110.0, 245.0), (140.0, 245.0)),
+            ),
+        ),
+        (DiagramGroup("g1", "flow", (60.0, 220.0, 200.0, 320.0)),),
+        confidence=0.9,
+    )
+
+    def fake_diagrams(_page, boxes, **kwargs):
+        seen_boxes.extend(boxes)
+        assert kwargs["words"][0].bbox[0] == pytest.approx(100.0, abs=1.0)
+        return [graph]
+
+    monkeypatch.setattr(pdf_adapter, "extract_diagrams_on_page", fake_diagrams)
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return [
+                VlmBlock("text", (45.0, 80.0, 145.0, 115.0), "WrongOCR"),
+                VlmBlock("image", (10.0, 120.0, 150.0, 220.0)),
+            ]
+
+    ir = PdfAdapter(Runner()).parse(source)
+    assert ir.elements[0].text == "CroppedText"
+    assert ir.elements[0].metadata["font_size"] == 14
+    assert any(
+        w["code"] == "vlm_text_layer_mismatch" for w in ir.metadata.warnings
+    )
+    assert seen_boxes == [(60.0, 220.0, 200.0, 320.0)]
+    assert ir.diagrams[0].bbox == [10.0, 120.0, 150.0, 220.0]
+    assert ir.diagrams[0].nodes[0].bbox == [20.0, 130.0, 60.0, 160.0]
+    assert ir.diagrams[0].edges[0].waypoints == [[60.0, 145.0], [90.0, 145.0]]
+    assert ir.diagrams[0].metadata["groups"][0]["bbox"] == [10.0, 120.0, 150.0, 220.0]
+
+
+def test_non_technical_page_skips_assets_and_nearby_labels_use_padding(tmp_path):
+    source = _pdf(tmp_path, "TOC", "Body")
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    stale = assets / "sample_p009_fig01.png"
+    stale.write_bytes(b"stale")
+    other = assets / "other_p001_fig01.png"
+    other.write_bytes(b"other")
+
+    plans = iter(
+        [
+            [
+                VlmBlock("title", (10.0, 10.0, 100.0, 30.0), "目次"),
+                VlmBlock("image", (10.0, 50.0, 100.0, 110.0)),
+                VlmBlock(
+                    "table",
+                    (10.0, 120.0, 150.0, 170.0),
+                    "<table><tr><td>Item</table>",
+                ),
+            ],
+            [
+                VlmBlock("image", (20.0, 40.0, 120.0, 100.0)),
+                VlmBlock("text", (126.0, 55.0, 160.0, 70.0), "Pin A"),
+                VlmBlock("text", (140.0, 55.0, 180.0, 70.0), "Far label"),
+                VlmBlock("text", (20.0, 104.0, 120.0, 116.0), "注意：高温"),
+            ],
+        ]
+    )
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return next(plans)
+
+    ir = PdfAdapter(Runner(), extract_diagrams=False, asset_dir=assets).parse(source)
+    assert ir.metadata.pages[0]["is_non_technical_page"] is True
+    assert "asset_path" not in ir.elements[1].metadata
+    assert "asset_path" not in ir.tables[0].metadata
+    assert not stale.exists()
+    assert other.exists()
+    other.unlink()
+
+    figure = next(
+        element
+        for element in ir.elements
+        if element.page == 2 and element.type == "figure"
+    )
+    assert figure.metadata["inline_labels"] == ["Pin A"]
+    md = ir_to_markdown(ir, asset_root=tmp_path)
+    assert "Pin A" in md and "sample_p002_fig01.png" in md
+
+
+def test_asset_cleanup_matches_document_stem_literally(tmp_path):
+    source = _pdf(tmp_path, "TOC").rename(tmp_path / "guide[1].pdf")
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    stale = assets / "guide[1]_p001_fig01.png"
+    neighbors = [
+        assets / "guide1_p001_fig01.png",
+        assets / "guide[1]_p001_p001_fig01.png",
+    ]
+    for asset in [stale, *neighbors]:
+        asset.write_bytes(b"existing asset")
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return [
+                VlmBlock("title", (10.0, 10.0, 100.0, 30.0), "目次"),
+                VlmBlock("image", (10.0, 50.0, 100.0, 110.0)),
+            ]
+
+    PdfAdapter(Runner(), extract_diagrams=False, asset_dir=assets).parse(source)
+    assert all(asset.read_bytes() == b"existing asset" for asset in neighbors)
+    assert not stale.exists()
+
+
+def test_inline_label_survives_cross_page_paragraph_merge(tmp_path):
+    source = _pdf(tmp_path, "Body", "Body")
+    plans = iter(
+        [
+            [
+                VlmBlock(
+                    "text",
+                    (10.0, 110.0, 170.0, 140.0),
+                    "A previous page paragraph longer than thirty characters",
+                )
+            ],
+            [
+                VlmBlock("text", (30.0, 60.0, 70.0, 75.0), "Pin A"),
+                VlmBlock("image", (20.0, 40.0, 120.0, 100.0)),
+            ],
+        ]
+    )
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return next(plans)
+
+    ir = PdfAdapter(
+        Runner(), extract_diagrams=False, asset_dir=tmp_path / "assets"
+    ).parse(source)
+
+    paragraph, figure = ir.elements
+    assert paragraph.metadata["continued_on_pages"] == [2]
+    assert figure.metadata["inline_labels"] == ["Pin A"]
+    markdown = ir_to_markdown(ir, asset_root=tmp_path)
+    assert "![図: Pin A](assets/sample_p002_fig01.png)" in markdown

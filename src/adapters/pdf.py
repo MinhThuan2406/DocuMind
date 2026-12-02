@@ -4,7 +4,7 @@ import math
 import re
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -285,21 +285,39 @@ def _diagram(
     index: int,
     graph: ExtractedDiagram,
     anchor: Element,
+    page: Any,
     size: tuple[float, float],
 ) -> Diagram:
+    def normalize_box(box: BBox) -> list[float]:
+        return list(_bounded(normalize_point_or_box(box, page), size))
+
+    def normalize_points(points: Sequence[tuple[float, float]]) -> list[list[float]]:
+        return [
+            [
+                min(round(max(0.0, value), 6), math.floor(edge * 1_000_000) / 1_000_000)
+                for value, edge in zip(
+                    normalize_point_or_box(point, page), size, strict=True
+                )
+            ]
+            for point in points
+        ]
+
     def reference(box: BBox) -> SourceRef:
         return SourceRef(
             file=anchor.source_ref.file,
             page=anchor.page,
-            bbox=list(_bounded(box, size)),
+            bbox=normalize_box(box),
         )
 
     bbox = reference(graph.bbox)
     known_ids = {node.id for node in graph.nodes}
     edges, dangling = [], []
     for edge in graph.edges:
+        waypoints = normalize_points(edge.waypoints)
         if edge.source_node_id not in known_ids or edge.target_node_id not in known_ids:
-            dangling.append(to_jsonable_python(asdict(edge)))
+            record = to_jsonable_python(asdict(edge))
+            record["waypoints"] = waypoints
+            dangling.append(record)
             continue
         edges.append(
             DiagramEdge(
@@ -310,7 +328,7 @@ def _diagram(
                 connector_id=edge.id,
                 confidence=edge.confidence,
                 style=edge.style,
-                waypoints=to_jsonable_python(edge.waypoints),
+                waypoints=waypoints,
                 source_ref=bbox,
             )
         )
@@ -341,7 +359,10 @@ def _diagram(
             "diagram_type": graph.diagram_type,
             "source": graph.source,
             "confidence": graph.confidence,
-            "groups": [to_jsonable_python(asdict(group)) for group in graph.groups],
+            "groups": [
+                to_jsonable_python(asdict(group)) | {"bbox": normalize_box(group.bbox)}
+                for group in graph.groups
+            ],
             "dangling_edges": dangling,
         },
     )
@@ -391,7 +412,13 @@ def _save_assets(
 def _native_blocks(page: Any, unit: RoutingUnit) -> list[VlmBlock]:
     if unit.profile.can_use_text_layer:
         blocks = [
-            VlmBlock("text", block.bbox, block.text, block.confidence, "text_layer")
+            VlmBlock(
+                "text",
+                normalize_point_or_box(block.bbox, page),
+                block.text,
+                block.confidence,
+                "text_layer",
+            )
             for block in extract_text(page)
             if block.text.strip()
         ]
@@ -453,9 +480,13 @@ class PdfAdapter(BaseDocumentAdapter):
                 with ExitStack() as page_stack:
                     page = context.plumber.pages[unit.number - 1]
                     page_stack.callback(page.close)
-                    words = (
+                    raw_words = (
                         extract_words(page) if unit.profile.can_use_text_layer else []
                     )
+                    words = [
+                        replace(word, bbox=normalize_point_or_box(word.bbox, page))
+                        for word in raw_words
+                    ]
                     if unit.route == "vlm_sangfor" or stage is not None:
                         pdf_page = context.pdfium[unit.number - 1]
                         try:
@@ -499,14 +530,6 @@ class PdfAdapter(BaseDocumentAdapter):
                         page_elements.append(element)
                         if flags:
                             warnings.append((element, flags))
-                    for figure in page_elements:
-                        if (
-                            figure.type == "figure"
-                            and figure.metadata["layout_label"]
-                            not in _FORMULAS | {"table"}
-                            and (labels := nearby_labels(figure, page_elements))
-                        ):
-                            figure.metadata["inline_labels"] = labels
                     elements.extend(page_elements)
                     page_sizes[unit.number] = {
                         "width_pt": size[0],
@@ -527,15 +550,22 @@ class PdfAdapter(BaseDocumentAdapter):
                         ]
                         results = extract_diagrams_on_page(
                             page,
-                            [tuple(element.bbox) for element in figures],
-                            words=words,
+                            [
+                                normalize_point_or_box(
+                                    element.bbox, page, inverse=True
+                                )
+                                for element in figures
+                            ],
+                            words=raw_words,
                             is_raster=unit.profile.kind == "raster",
                             device=self.device,
                         )
                         for anchor, graph in zip(figures, results, strict=True):
                             if graph.nodes or graph.edges:
                                 diagrams.append(
-                                    _diagram(len(diagrams) + 1, graph, anchor, size)
+                                    _diagram(
+                                        len(diagrams) + 1, graph, anchor, page, size
+                                    )
                                 )
 
             metadata = plan.metadata()
@@ -544,12 +574,33 @@ class PdfAdapter(BaseDocumentAdapter):
             all_pages = {page["number"]: page for page in metadata["pages"]}
             classify_text(elements)
             tag_furniture(elements, all_pages)
+            for figure in elements:
+                if (
+                    figure.type == "figure"
+                    and figure.metadata["layout_label"] not in _FORMULAS | {"table"}
+                    and (labels := nearby_labels(figure, elements))
+                ):
+                    figure.metadata["inline_labels"] = labels
             elements = merge_paragraphs(
                 elements, {id(element) for element, _ in warnings}
             )
             metadata["outline"] = order_elements(elements)
             link_tables(elements, tables)
             link_media(elements, tables)
+            non_technical = {
+                number
+                for number, info in all_pages.items()
+                if info.get("is_non_technical_page")
+            }
+            if non_technical:
+                for element in elements:
+                    if element.page in non_technical:
+                        element.metadata.pop("asset_path", None)
+                        if element.table_id and element.table_id in tables:
+                            tables[element.table_id].metadata.pop("asset_path", None)
+                for diagram in diagrams:
+                    if diagram.page in non_technical:
+                        diagram.cropped_image = None
             self._record_warnings(metadata, warnings)
             text = " ".join(
                 [
@@ -584,10 +635,36 @@ class PdfAdapter(BaseDocumentAdapter):
                     diagrams=diagrams,
                 )
             )
-            if stage is not None and any(stage.iterdir()):
-                self.asset_dir.mkdir(parents=True, exist_ok=True)
-                for asset in stage.iterdir():
-                    asset.replace(self.asset_dir / asset.name)
+            if stage is not None:
+                referenced = {
+                    path
+                    for path in (
+                        *(element.metadata.get("asset_path") for element in elements),
+                        *(table.metadata.get("asset_path") for table in tables.values()),
+                    )
+                    if isinstance(path, str)
+                }
+                kept = [
+                    asset
+                    for asset in stage.iterdir()
+                    if f"assets/{asset.name}" in referenced
+                ]
+                if self.asset_dir.is_dir():
+                    stem = re.escape(source.stem.strip())
+                    asset_name = re.compile(
+                        rf"{stem}_p[0-9]{{3,}}_(?:fig|tbl)[0-9]{{2,}}\.png"
+                    )
+                    for existing in self.asset_dir.glob("*.png"):
+                        if (
+                            asset_name.fullmatch(existing.name)
+                            and f"assets/{existing.name}" not in referenced
+                            and existing.is_file()
+                        ):
+                            existing.unlink()
+                if kept:
+                    self.asset_dir.mkdir(parents=True, exist_ok=True)
+                    for asset in kept:
+                        asset.replace(self.asset_dir / asset.name)
             return ir
 
     @staticmethod
