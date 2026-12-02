@@ -1,0 +1,639 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+from contextlib import closing
+from pathlib import Path
+
+import pypdfium2 as pdfium
+import pytest
+from PIL import Image
+
+from pdf._test_pdf import TestPdfBuilder as PdfBuilder
+from pdf.models import DiagramEdge, DiagramGroup, DiagramNode, ExtractedDiagram
+from pdf.test_router import _make_rotated_cropped_pdf
+from research.phase2_benchmark import ImageBenchmarkHarness, _reference, load_pages
+from src.adapters import pdf as pdf_adapter
+from src.adapters import sangfor
+from src.adapters.pdf import PdfAdapter, render_page_image
+from src.adapters.routing import PdfPreflightProfile
+from src.adapters.sangfor import (
+    SangforVlmRunner,
+    VlmBlock,
+    VlmConfig,
+    VlmError,
+    repetition_detected,
+)
+from src.adapters.vlm_content import (
+    has_unmapped_glyph,
+    normalize_list,
+    normalize_text,
+    parse_latex,
+    parse_table,
+    resolve_ditto,
+)
+from src.markdown import ir_to_markdown
+from src.models import UnifiedDocumentIR, validate_ir_contract
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _tag(label, box, tail=""):
+    coords = " ".join(map(str, box))
+    return f"<|box_start|>{coords}<|box_end|><|ref_start|>{label}<|ref_end|><|rotate_up|>{tail}"
+
+
+def _pdf(tmp_path, *texts):
+    builder = PdfBuilder()
+    for text in texts:
+        page = builder.new_page(200, 200)
+        if text:
+            page.insert_text((20, 35), text, fontsize=14, bold=True)
+    return builder.save(tmp_path / "sample.pdf")
+
+
+@pytest.fixture
+def mock_runner():
+    httpx = pytest.importorskip("httpx")
+    pytest.importorskip("mineru_vl_utils.mineru_client")
+
+    def create(handler, **config):
+        def complete(request):
+            assert request.url.path == "/v1/chat/completions"
+            payload = json.loads(request.content)
+            assert payload["skip_special_tokens"] is False
+            image_url, prompt = payload["messages"][-1]["content"]
+            image_data = base64.b64decode(image_url["image_url"]["url"].split(",")[1])
+            with Image.open(io.BytesIO(image_data)) as image:
+                text, finish = handler(prompt["text"].strip(), image, payload)
+            if isinstance(text, int):
+                return httpx.Response(text)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": text}, "finish_reason": finish}]
+                },
+            )
+
+        client = httpx.Client(transport=httpx.MockTransport(complete))
+        return SangforVlmRunner(
+            VlmConfig("http://mock.local/v1", crop_batch_size=1, **config),
+            client=client,
+        )
+
+    return create
+
+
+def test_html_recovery_keeps_spans_header_path_math_and_ditto():
+    source = (
+        '<table style="color:red"><thead><tr><th rowspan="2">ID<th colspan="2">入力'
+        r"<tr><th>値<th>式</thead><tbody><tr><td>A<td>３㎠<td>\(Ｆ_{x}\)"
+        '<tr><td>B<td>同上<td>同左<tr><td>C<td>〃<td><math alttext="Ｖ^2"><mi>V</mi></math>'
+        "<tr><td>D<td>↑<td><style>hidden</style><script>hidden</script><td>"
+    )
+    table = parse_table(source)
+    assert table is not None
+    assert (table.num_rows, table.num_cols) == (6, 4)
+    cells = {(cell.row, cell.col): cell for cell in table.cells}
+    assert cells[0, 0].rowspan == 2 and cells[0, 1].colspan == 2
+    assert cells[1, 1].is_header and cells[2, 1].header_path == ["入力", "値"]
+    assert cells[2, 1].text == "3cm2"
+    assert cells[2, 2].text == "$Ｆ_{x}$"
+    assert cells[4, 2].text == "$Ｖ^2$"
+    assert cells[5, 2].text == ""
+    assert "style" not in table.html and "hidden" not in table.html
+    assert "<thead>" in table.html and "<tbody>" in table.html
+    resolve_ditto(table)
+    for location in ((3, 1), (3, 2), (4, 1), (5, 1)):
+        assert cells[location].metadata["resolved_text"] == "3cm2"
+    assert cells[3, 1].text == "同上"
+    assert parse_table("<table><tr><td> </table>") is None
+    assert parse_table("unstructured") is None
+    assert (
+        "| --- |" in parse_table("<table><tr><th>Label<tr><td>Value</table>").markdown
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("日 本\n語 ＡＢＣ − ㎠ ㎤", "日本語 ABC - cm2 cm3"),
+        (
+            "recon-\nstruction and CAN-\nFD and ISO-\n26262",
+            "reconstruction and CAN-FD and ISO-26262",
+        ),
+        (r"回路 $Ａ_{１}$ ＡＢＣ \(Ｆ_{１}\)", r"回路 $Ａ_{１}$ ABC \(Ｆ_{１}\)"),
+        ("line one\n line two", "line one line two"),
+    ],
+)
+def test_text_normalization(raw, expected):
+    assert normalize_text(raw) == expected
+    assert normalize_text("  ｆ(１)\r\n\t  ", code=True) == "  ｆ(１)\n\t  "
+    assert normalize_list("0.8mm") == "0.8mm"
+    assert normalize_list("1.内容") == "1. 内容"
+    assert normalize_list("●項目") == "- 項目"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (r"\[ \frac{a}{b} \]", r"\frac{a}{b}"),
+        (r"$$\left\{x\right\}$$", r"\left\{x\right\}"),
+        ("$$$$", None),
+        (r"\frac{broken", None),
+        ("}{", None),
+    ],
+)
+def test_formula_validation(raw, expected):
+    assert parse_latex(raw) == expected
+
+
+def test_repetition_detection_ignores_empty_valid_table():
+    assert repetition_detected("prefix漢字縦書文章" + "同じ文です。" * 4)
+    assert repetition_detected("ID213\n" * 5)
+    assert repetition_detected("short", "length")
+    assert repetition_detected("<tr><td>datum</td></tr>" * 5, table=True)
+    assert repetition_detected("<fcel>datum<nl>" * 5, table=True)
+    assert not repetition_detected("<tr><td></td><td></td></tr>" * 200, table=True)
+    assert not repetition_detected(
+        "<tr><td>distinct cell</td><td>a</td></tr>", table=True
+    )
+
+
+def test_table_accepts_otsl_response_from_sangfor():
+    pytest.importorskip("mineru_vl_utils.post_process.otsl2html")
+    source = r"<otsl><fcel>項目<lcel><nl><fcel>式<fcel>\(Ｆ_{x}\)<nl></otsl><|im_end|>"
+    table = parse_table(source)
+    assert table is not None
+    assert (table.num_rows, table.num_cols) == (2, 2)
+    assert table.cells[0].colspan == 2 and table.cells[0].is_merged
+    assert table.cells[-1].text == "$Ｆ_{x}$"
+
+
+def test_http_layout_crop_sizes_limits_and_retry(mock_runner, monkeypatch):
+    backoff = []
+    monkeypatch.setattr(sangfor, "sleep", backoff.append)
+    requests = []
+
+    def respond(prompt, image, payload):
+        requests.append(
+            (prompt, image.size, payload["repetition_penalty"], payload["max_tokens"])
+        )
+        if prompt == "Layout Detection:":
+            if len(requests) == 1:
+                return 503, None
+            return _tag("text", (-5, 200, 1005, 220)) + _tag(
+                "table", (0.1, 0.4, 0.9, 0.8)
+            ), "stop"
+        if prompt == "Text Recognition:":
+            return (
+                "abcdef" * 5 if payload["repetition_penalty"] == 1.02 else "recovered"
+            ), "stop"
+        return "<table><tr><td>value</table>", "stop"
+
+    with Image.new("RGBA", (400, 400), (0, 0, 0, 0)) as image:
+        blocks = mock_runner(respond).parse_page_image(image, (200.0, 200.0))
+
+    assert backoff == [2]
+    assert requests[0][1:] == ((1036, 1036), 1.0, 2048)
+    assert requests[2][1][1] == 64
+    assert requests[2][2:] == (1.02, 256)
+    assert requests[3][2] == 1.08
+    assert requests[4][2:] == (1.02, 4096)
+    assert blocks[0] == VlmBlock("text", (0.0, 40.0, 200.0, 44.0), "recovered", 0.80)
+    assert blocks[1].bbox == (20.0, 80.0, 180.0, 160.0)
+
+
+def test_vertical_columns_retry_right_to_left_and_safe_truncation(mock_runner):
+    previous = {"columns": 0, "text": 0}
+    profile = PdfPreflightProfile(
+        "raster", 0, 1.0, False, (), False, 0, None, None, True
+    )
+
+    def respond(prompt, image, payload):
+        if prompt == "Layout Detection:":
+            return _tag("text", (0, 100, 1000, 900)), "stop"
+        previous["text"] += 1
+        if previous["text"] <= 3:
+            return "これは日本語。" * 6, "stop"
+        previous["columns"] += 1
+        x, y = image.width // 2, image.height // 2
+        return ("右列" if image.getpixel((x, y))[2] > 0 else "左列"), "stop"
+
+    with Image.new("RGB", (60, 200), "black") as image:
+        image.paste("blue", (30, 0, 60, 200))
+        blocks = mock_runner(respond).parse_page_image(image, (30.0, 100.0), profile)
+
+    assert previous["columns"] == 2
+    assert blocks[0].text == "右列左列"
+    assert blocks[0].warnings == ("vertical_text_risk",)
+
+    def repeats(prompt, _image, _payload):
+        if prompt == "Layout Detection:":
+            return _tag("text", (0, 0, 1000, 1000)), "stop"
+        return "Read first. " + "abcdef" * 5, "stop"
+
+    with Image.new("RGB", (300, 300)) as image:
+        block = mock_runner(repeats).parse_page_image(image, (100.0, 100.0))[0]
+    assert block.text == "Read first. abcdef"
+    assert block.warnings == ("vlm_repetition_truncated",) and block.confidence == 0.45
+
+
+def test_page_batch_preserves_input_order_and_isolates_errors(mock_runner):
+    def respond(prompt, image, _payload):
+        red = image.getpixel((0, 0))[0]
+        if prompt == "Layout Detection:":
+            if red == 128:
+                return "incomplete", "length"
+            return _tag("text", (100, 100, 900, 900)), "stop"
+        return f"value {red}", "stop"
+
+    images = [Image.new("RGB", (100, 100), (red, 0, 0)) for red in (0, 128, 255)]
+    try:
+        results = mock_runner(respond, layout_batch_size=3).parse_page_images(
+            [(im, (50, 50)) for im in images]
+        )
+    finally:
+        for image in images:
+            image.close()
+    assert results[0][0].text == "value 0"
+    assert isinstance(results[1], VlmError)
+    assert results[2][0].text == "value 255"
+
+
+def test_pdf_mock_end_to_end_canonical_ir_assets_crosscheck_and_diagrams(
+    tmp_path, mock_runner, monkeypatch
+):
+    source = _pdf(tmp_path, "Native title", None)
+    graph = ExtractedDiagram(
+        (12, 120, 182, 160),
+        "flowchart",
+        (
+            DiagramNode("n1", "rect", "Start", (16, 128, 53, 145)),
+            DiagramNode("n2", "rect", "End", (100, 128, 150, 145)),
+        ),
+        (
+            DiagramEdge("e1", "n1", "n2", "directed", "solid"),
+            DiagramEdge("e2", "n1", None, "unknown", "solid"),
+        ),
+        (DiagramGroup("g1", "flow", (12, 120, 182, 160)),),
+        confidence=0.85,
+    )
+
+    def diagrams(_page, boxes, **_kwargs):
+        assert boxes == [(12.0, 120.0, 182.0, 160.0)]
+        return [graph]
+
+    monkeypatch.setattr(pdf_adapter, "extract_diagrams_on_page", diagrams)
+    text_values = iter(("wrong heading", "Figure caption", "(cid:251)"))
+    table_values = iter(
+        ("<table><tr><th>K<th>V<tr><td>A<td>3</table>", "<table><tr><td></table>")
+    )
+    formula_values = iter((r"\[a_{x}\]", r"\frac{"))
+    boxes = [
+        ("title", (50, 80, 950, 245)),
+        ("table", (50, 300, 950, 450)),
+        ("equation", (100, 460, 400, 500)),
+        ("equation", (500, 460, 800, 500)),
+        ("table", (100, 510, 400, 550)),
+        ("image", (60, 600, 910, 800)),
+        ("image_caption", (100, 805, 800, 860)),
+        ("text", (100, 870, 800, 885)),
+    ]
+
+    def respond(prompt, _image, _payload):
+        return {
+            "Layout Detection:": lambda: "".join(
+                _tag(kind, box) for kind, box in boxes
+            ),
+            "Text Recognition:": text_values.__next__,
+            "Table Recognition:": table_values.__next__,
+            "Formula Recognition:": formula_values.__next__,
+        }[prompt](), "stop"
+
+    ir = PdfAdapter(mock_runner(respond), asset_dir=tmp_path / "assets").parse(source)
+    assert (
+        validate_ir_contract(
+            UnifiedDocumentIR.model_validate_json(ir.model_dump_json())
+        )
+        == ir
+    )
+    assert ir.metadata.pages[1]["route"] == "skipped"
+    assert ir.elements[0].text == "Native title"
+    assert ir.elements[0].metadata["vlm_raw_text"] == "wrong heading"
+    assert ir.elements[0].metadata["font_size"] == 14
+    assert ir.elements[0].metadata["bold"]
+    assert ir.elements[2].metadata["latex"] == "a_{x}"
+    assert ir.elements[5].metadata["caption_id"] == ir.elements[6].id
+    assert ir.tables[0].cells[-1].text == "3"
+    assert ir.diagrams[0].edges[0].dst == "n2"
+    assert ir.diagrams[0].metadata["dangling_edges"][0]["id"] == "e2"
+    assert ir.diagrams[0].cropped_image == ir.elements[5].metadata["asset_path"]
+
+    warning_codes = {warning["code"] for warning in ir.metadata.warnings}
+    assert {
+        "formula_parse_empty",
+        "table_parse_empty",
+        "unmapped_glyph_pua",
+        "vlm_text_layer_mismatch",
+        "low_confidence",
+    } <= warning_codes
+    assets = [
+        (element.bbox, element.metadata["asset_path"])
+        for element in ir.elements
+        if "asset_path" in element.metadata
+    ]
+    assets.append((ir.tables[0].bbox, ir.tables[0].metadata["asset_path"]))
+    assert len(assets) == len(list((tmp_path / "assets").glob("*.png"))) == 4
+    for bbox, relative in assets:
+        with Image.open(tmp_path / relative) as image:
+            assert image.info["dpi"][0] >= 200
+            assert image.width / ((bbox[2] - bbox[0]) / 72) >= 195
+            image.verify()
+    assert "Figure caption" in ir_to_markdown(ir, asset_root=tmp_path)
+
+
+def test_continued_table_headers_and_paragraph_source_refs(tmp_path):
+    source = _pdf(tmp_path, "p1", "p2", "p3", "p4")
+    table = "<table><thead><tr><th>Key<th>Value</thead><tr><td>A<td>10</table>"
+    plans = iter(
+        [
+            [
+                VlmBlock("text", (20, 2, 180, 10), "Shared header 1"),
+                VlmBlock("table", (10, 90, 180, 180), table),
+            ],
+            [
+                VlmBlock("text", (20, 2, 180, 10), "Shared header 2"),
+                VlmBlock("table_caption", (10, 12, 180, 24), "(続き)"),
+                VlmBlock("table", (10, 25, 180, 85), table),
+                VlmBlock("text", (10, 122, 180, 158), "first line"),
+            ],
+            [
+                VlmBlock("text", (20, 2, 180, 10), "Shared header 3"),
+                VlmBlock("text", (10, 42, 180, 58), "next line."),
+                VlmBlock("list", (10, 65, 180, 85), "・操作"),
+                VlmBlock("text", (10, 98, 180, 109), "警告：危険"),
+            ],
+            [
+                VlmBlock("text", (20, 2, 180, 10), "Shared header 4"),
+                VlmBlock("page_number", (70, 185, 115, 196), "4"),
+            ],
+        ]
+    )
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return next(plans)
+
+    ir = PdfAdapter(Runner(), extract_diagrams=False).parse(source)
+    assert ir.tables[1].metadata["continuation_of"] == ir.tables[0].id
+    assert ir.tables[1].metadata["repeated_header_rows"] == [0]
+    assert (
+        len([element for element in ir.elements if element.type == "page_header"]) == 4
+    )
+    paragraph = next(
+        element for element in ir.elements if element.text == "first line next line."
+    )
+    assert paragraph.metadata["continued_on_pages"] == [3]
+    assert paragraph.metadata["continuation_sources"][0]["page"] == 3
+    assert ir.metadata.pages[3]["printed_page"] == 4
+    assert any(
+        element.type == "list_item" and element.text == "- 操作"
+        for element in ir.elements
+    )
+    assert any(
+        element.type == "callout" and element.metadata["callout_kind"] == "警告"
+        for element in ir.elements
+    )
+
+
+def test_timeout_falls_back_to_text_or_unreadable_placeholder(
+    tmp_path, mock_runner, monkeypatch
+):
+    native = _pdf(tmp_path, "Native reading")
+    image = Image.new("RGB", (15, 15), "black")
+    raw = io.BytesIO()
+    image.save(raw, format="PNG")
+    builder = PdfBuilder()
+    builder.new_page(200, 200).insert_image((10, 10, 190, 190), stream=raw.getvalue())
+    scan = builder.save(tmp_path / "scan.pdf")
+    backoff = []
+    monkeypatch.setattr(sangfor, "sleep", backoff.append)
+
+    def unavailable(_prompt, _image, _payload):
+        return 502, None
+
+    adapter = PdfAdapter(mock_runner(unavailable))
+    native_ir, scan_ir = [adapter.parse(path) for path in (native, scan)]
+    assert backoff == [2, 5, 2, 5]
+    assert native_ir.elements[0].text == "Native reading"
+    assert native_ir.elements[0].metadata["source"] == "text_layer"
+    assert native_ir.metadata.pages[0]["route"] == "native_fallback"
+    assert {warning["code"] for warning in native_ir.metadata.warnings} >= {
+        "vlm_timeout",
+        "vlm_fallback_used",
+    }
+    assert scan_ir.elements[0].text == "" and scan_ir.elements[0].confidence == 0
+    assert {warning["code"] for warning in scan_ir.metadata.warnings} >= {
+        "unreadable_page",
+        "vlm_timeout",
+    }
+
+
+@pytest.mark.parametrize("angle", [90, 180, 270])
+def test_rotated_cropbox_and_asset_geometry(tmp_path, angle):
+    source = tmp_path / "rotated.pdf"
+    source.write_bytes(_make_rotated_cropped_pdf(angle, (30, 70, 350, 510)))
+
+    class Runner:
+        def parse_page_image(self, image, size, *_args, **_kwargs):
+            assert size == ((440.0, 320.0) if angle in (90, 270) else (320.0, 440.0))
+            assert image.mode == "RGB" and image.width > size[0] * 2.7
+            assert image.getpixel((0, 0)) == (255, 255, 255)
+            return [VlmBlock("image", (0.0, 10.0, 50.0, 100.0))]
+
+    ir = PdfAdapter(
+        Runner(), extract_diagrams=False, asset_dir=tmp_path / "assets"
+    ).parse(source)
+    assert ir.elements[0].source_ref.bbox == [0.0, 10.0, 50.0, 100.0]
+    assert ir.metadata.pages[0]["width_pt"] == (440.0 if angle in (90, 270) else 320.0)
+
+
+def test_render_dpi_scales_for_tiny_fonts_and_caps_large_pages(tmp_path):
+    builder = PdfBuilder()
+    builder.new_page(700, 450).insert_text((10, 10), "small", fontsize=5)
+    builder.new_page(1800, 900).insert_text((10, 10), "large", fontsize=12)
+    source = builder.save(tmp_path / "sizes.pdf")
+    profile = PdfPreflightProfile("native", 1, 0, False, (), False, 0, 5, 0)
+    with pdfium.PdfDocument(source) as document:
+        for index in range(2):
+            with closing(document[index]) as page:
+                image, _, dpi = render_page_image(page, profile if index == 0 else None)
+                with image:
+                    assert max(image.size) <= 3500
+                    assert dpi == pytest.approx(300 if index == 0 else 140)
+
+
+def test_real_golden_pdf_asset_smoke_with_mock_layout(tmp_path):
+    source = ROOT / "JP_data/label/20025VC1/20025VC1.pdf"
+    if not source.exists():
+        pytest.skip("Local Japanese golden PDF is unavailable")
+    sample = tmp_path / source.name
+    with pdfium.PdfDocument(source) as original, pdfium.PdfDocument.new() as document:
+        document.import_pages(original, [3, 45])
+        document.save(sample)
+
+    class Runner:
+        def parse_page_image(self, _image, size, *_args, **_kwargs):
+            width, height = size
+            return [
+                VlmBlock(
+                    "figure", (0.1 * width, 0.1 * height, 0.8 * width, 0.5 * height)
+                ),
+                VlmBlock(
+                    "table",
+                    (0.2 * width, 0.55 * height, 0.8 * width, 0.9 * height),
+                    "<table><tr><td>表</table>",
+                ),
+            ]
+
+    ir = PdfAdapter(
+        Runner(), extract_diagrams=False, asset_dir=tmp_path / "assets"
+    ).parse(sample)
+    assert len(ir.tables) == 2
+    assert ir_to_markdown(ir, asset_root=tmp_path).count("![") == 4
+    for path in (tmp_path / "assets").glob("*.png"):
+        with Image.open(path) as image:
+            assert image.info["dpi"][0] >= 200
+            image.verify()
+
+
+@pytest.mark.parametrize(
+    ("name", "index"),
+    [
+        ("moj_shinkyu_1382148", 0),
+        ("nta_shinkyu", 0),
+        ("yamaha_2024BMG3", 2),
+    ],
+)
+def test_real_japanese_rotated_pages(tmp_path, name, index):
+    source = ROOT / "JP_data" / "pdf" / name / f"{name}.pdf"
+    if not source.exists():
+        pytest.skip("Local Japanese PDF is unavailable")
+    sample = tmp_path / source.name
+    with pdfium.PdfDocument(source) as original, pdfium.PdfDocument.new() as subset:
+        subset.import_pages(original, [index])
+        subset.save(sample)
+
+    class Runner:
+        def parse_page_image(self, image, size, preflight, **_kwargs):
+            assert preflight.has_rotation
+            assert image.width / image.height == pytest.approx(
+                size[0] / size[1], rel=0.005
+            )
+            return [VlmBlock("figure", (0.0, 0.0, *size))]
+
+    ir = PdfAdapter(Runner(), extract_diagrams=False).parse(sample)
+    page = ir.metadata.pages[0]
+    assert ir.elements[0].bbox[2] == pytest.approx(page["width_pt"], abs=1e-6)
+    assert ir.elements[0].bbox[3] == pytest.approx(page["height_pt"], abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("name", "index"), [("yamaha_20065STL", 3), ("jaxa_jerg_2_211B", 39)]
+)
+def test_glyph_warnings_on_japanese_pdf_fallback(tmp_path, name, index):
+    source = ROOT / "JP_data" / "pdf" / name / f"{name}.pdf"
+    if not source.exists():
+        pytest.skip("Local Japanese PDF is unavailable")
+    sample = tmp_path / source.name
+    with pdfium.PdfDocument(source) as original, pdfium.PdfDocument.new() as subset:
+        subset.import_pages(original, [index])
+        subset.save(sample)
+
+    ir = PdfAdapter(extract_diagrams=False).parse(sample)
+    flagged = {
+        warning["element_id"]
+        for warning in ir.metadata.warnings
+        if warning["code"] == "unmapped_glyph_pua"
+    }
+    assert {
+        element.id for element in ir.elements if has_unmapped_glyph(element.text)
+    } == flagged
+
+
+def test_benchmark_scores_images_and_counts_failures(tmp_path):
+    sample = tmp_path / "sample.png"
+    with Image.new("RGB", (250, 250), "white") as image:
+        image.save(sample)
+    markup = "<table><tbody><tr><td>1</td></tr></tbody></table>"
+    annotation = tmp_path / "labels.json"
+    annotation.write_text(
+        json.dumps(
+            [
+                {
+                    "page_info": {
+                        "image_path": filename,
+                        "width": 250,
+                        "height": 250,
+                        "page_attribute": {
+                            "language": "japanese",
+                            "subset": "book_vertical",
+                        },
+                    },
+                    "layout_dets": [
+                        {
+                            "category_type": "text_block",
+                            "order": 0,
+                            "text": "日本語",
+                            "poly": [10, 10, 100, 10, 100, 60],
+                        },
+                        {
+                            "category_type": "table",
+                            "order": 1,
+                            "html": markup,
+                            "poly": [10, 80, 100, 80, 100, 200],
+                        },
+                    ],
+                }
+                for filename in ("sample.png", "missing.png")
+            ]
+        ),
+        encoding="utf-8",
+    )
+    pages = list(load_pages(annotation, tmp_path, language="japanese", vertical=True))
+
+    def predict(images):
+        assert len(images) == 1
+        return [list(pages[0].blocks)]
+
+    cache = tmp_path / "predictions"
+    result = ImageBenchmarkHarness(predict, predictions_dir=cache).run(pages)
+    assert result["pages"] == 2 and result["failed_pages"] == 1
+    assert result["matched_blocks"] == 2 and result["target_blocks"] == 4
+    assert result["micro_cer"] == result["teds_all"] == 0.5
+    assert result["kendall_tau_matched"] is None
+    assert result["layout_f1_50"] == pytest.approx(2 / 3)
+    assert result["subsets"]["vertical"]["failed_pages"] == 1
+
+    def no_inference(_images):
+        pytest.fail("Completed predictions should be replayed from disk")
+
+    replay = ImageBenchmarkHarness(no_inference, predictions_dir=cache).run(pages)
+    assert replay["fresh_pages"] == 0
+    assert replay["inference_wall_seconds"] == result["inference_wall_seconds"]
+    assert replay["layout_map_50_95"] == result["layout_map_50_95"]
+
+
+def test_reference_benchmark_preserves_proxy_path(monkeypatch):
+    mineru = pytest.importorskip("mineru_vl_utils")
+    options = {}
+
+    def fake_client(_backend, **kwargs):
+        options.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(mineru, "MinerUClient", fake_client)
+    _reference(VlmConfig("https://proxy.example/notebook/proxy/8001"))
+    assert options["server_url"] == "https://proxy.example/notebook/proxy/8001/v1"

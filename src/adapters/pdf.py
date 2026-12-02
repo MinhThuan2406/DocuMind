@@ -1,0 +1,621 @@
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Sequence
+from contextlib import ExitStack
+from dataclasses import asdict
+from pathlib import Path
+from statistics import median
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from PIL import Image
+from pydantic_core import to_jsonable_python
+
+from pdf._pdf_io import (
+    PdfContext,
+    bbox_area,
+    bbox_inter_area,
+    crop_page_rgb_with_bbox,
+    normalize_point_or_box,
+)
+from pdf.diagrams import extract_diagrams_on_page
+from pdf.models import BBox, ExtractedDiagram, Word
+from pdf.text import extract_raw_line_segments, extract_text, extract_words
+from src.adapters.base import BaseDocumentAdapter
+from src.adapters.pdf_postprocess import (
+    classify_text,
+    link_media,
+    link_tables,
+    merge_paragraphs,
+    nearby_labels,
+    order_elements,
+    tag_furniture,
+)
+from src.adapters.routing import PdfPreflightProfile, RoutingUnit, plan_routes
+from src.adapters.sangfor import SangforVlmRunner, VlmBlock, VlmError
+from src.adapters.vlm_content import (
+    has_unmapped_glyph,
+    normalize_text,
+    parse_latex,
+    parse_table,
+)
+from src.models import (
+    Diagram,
+    DiagramEdge,
+    DiagramNode,
+    DocumentMetadata,
+    Element,
+    SourceRef,
+    Table,
+    UnifiedDocumentIR,
+    validate_ir_contract,
+)
+
+_LABELS = {
+    "algorithm": "code",
+    "aside_text": "text",
+    "callout": "text",
+    "code_caption": "caption",
+    "doc_title": "title",
+    "equation": "formula",
+    "equation_block": "formula",
+    "footer": "page_footer",
+    "formula_number": "footnote",
+    "header": "page_header",
+    "image": "figure",
+    "image_block": "figure",
+    "image_caption": "caption",
+    "image_footnote": "footnote",
+    "index": "text",
+    "interline_equation": "formula",
+    "list": "list_item",
+    "page_footnote": "footnote",
+    "page_number": "page_footer",
+    "paragraph_title": "section_header",
+    "phonetic": "footnote",
+    "picture": "figure",
+    "ref_text": "text",
+    "table_caption": "caption",
+    "table_footnote": "footnote",
+    "title": "section_header",
+    "unknown": "figure",
+}
+_DIRECT = {
+    "text",
+    "list_item",
+    "footnote",
+    "caption",
+    "figure",
+    "chart",
+    "table",
+    "formula",
+    "code",
+    "section_header",
+    "page_header",
+    "page_footer",
+}
+_FORMULAS = {"formula", "equation", "interline_equation", "equation_block"}
+_CROSSCHECK_TYPES = {"text", "section_header", "title", "list_item", "caption"}
+_WARNING_MESSAGES = {
+    "formula_parse_empty": "Formula was empty or contained unbalanced braces.",
+    "low_confidence": "Element confidence is below 0.70.",
+    "table_parse_empty": "VLM output did not contain a nonempty table grid.",
+    "unmapped_glyph_pua": "Content contains a private-use glyph or unresolved CID.",
+    "vertical_text_risk": "Crop may contain vertical Japanese text.",
+    "vlm_fallback_used": "Recovered the crop from an alternate OCR or clean text layer.",
+    "vlm_repetition_truncated": "VLM repetition persisted after retries. Kept the recoverable prefix.",
+    "vlm_text_layer_mismatch": "VLM text differs from the clean text layer in the same region.",
+}
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
+_LATIN = re.compile(r"[A-Za-z]{2,}")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f]")
+
+
+def render_page_image(
+    pdf_page: Any, profile: PdfPreflightProfile | None = None
+) -> tuple[Image.Image, tuple[float, float], float]:
+    width, height = map(float, pdf_page.get_size())
+    long_edge = max(width, height)
+    font = profile.median_font_size if profile else None
+    dpi = 300 if font is not None and font < 7.0 else 250 if long_edge > 842 else 200
+    scale = min(dpi / 72, 3500 / long_edge)
+    bitmap = pdf_page.render(scale=scale, fill_color=(255, 255, 255, 255))
+    try:
+        image = bitmap.to_pil().convert("RGB")
+    finally:
+        bitmap.close()
+    return image, (width, height), scale * 72
+
+
+def _words_in(box: BBox, words: Sequence[Word]) -> list[Word]:
+    return [
+        word
+        for word in words
+        if (area := bbox_area(word.bbox)) > 0
+        and bbox_inter_area(word.bbox, box) >= 0.5 * area
+    ]
+
+
+def _clean_native(words: Sequence[Word], *, vertical: bool = False) -> str:
+    if not words or any(
+        has_unmapped_glyph(word.text) or _CONTROL.search(word.text) for word in words
+    ):
+        return ""
+    if vertical:
+        if any(word.upright or len(word.text.strip()) < 2 for word in words):
+            return ""
+        return normalize_text(
+            "\n".join(
+                word.text
+                for word in sorted(
+                    words, key=lambda word: (-word.bbox[0], word.bbox[1])
+                )
+            )
+        )
+    if any(not word.upright for word in words):
+        return ""
+    lines = extract_raw_line_segments(words)
+    return normalize_text(
+        "\n".join(
+            " ".join(word.text for _, group in line for word in group) for line in lines
+        )
+    )
+
+
+def _edit_distance(left: str, right: str) -> int:
+    if len(left) < len(right):
+        left, right = right, left
+    previous = list(range(len(right) + 1))
+    for index, char in enumerate(left, start=1):
+        current = [index]
+        for column, other in enumerate(right, start=1):
+            current.append(
+                min(
+                    previous[column] + 1,
+                    current[-1] + 1,
+                    previous[column - 1] + (char != other),
+                )
+            )
+        previous = current
+    return previous[-1]
+
+
+def _enrich(element: Element, words: Sequence[Word], raw: str) -> bool:
+    if element.type not in _CROSSCHECK_TYPES or not words:
+        return False
+    sized = [word for word in words if word.font_size > 0 and word.text]
+    if sized:
+        element.metadata["font_size"] = median(
+            size for word in sized for size in [word.font_size] * len(word.text)
+        )
+        element.metadata["bold"] = sum(
+            len(word.text) for word in sized if word.bold
+        ) * 2 >= sum(len(word.text) for word in sized)
+    if element.metadata["source"] != "vlm_sangfor":
+        return False
+    native = _clean_native(words)
+    if not native:
+        return False
+    left, right = ("".join(text.split()) for text in (normalize_text(raw), native))
+    if _edit_distance(left, right) / max(len(left), len(right), 1) <= 0.15:
+        return False
+    element.metadata["vlm_raw_text"] = raw
+    element.metadata["source"] = "text_layer"
+    element.text = native
+    element.confidence = min(element.confidence, 0.65)
+    return True
+
+
+def _make_element(
+    block: VlmBlock,
+    source: SourceRef,
+    words: Sequence[Word],
+    tables: dict[str, Table],
+) -> tuple[Element, set[str]]:
+    kind = _LABELS.get(block.label, block.label if block.label in _DIRECT else "text")
+    flags = set(block.warnings)
+    metadata = {"source": block.source, "layout_label": block.label}
+    if block.merge_prev:
+        metadata["merge_prev"] = True
+    text = ""
+    table_id = None
+    if kind == "table":
+        candidate = parse_table(block.text, table_id=f"tbl_{len(tables) + 1:04d}")
+        if candidate is None:
+            kind = "figure"
+            text = _clean_native(words)
+            flags.add("table_parse_empty")
+        else:
+            table_id = candidate.id
+            candidate.page = source.page
+            candidate.bbox = source.bbox
+            candidate.source_ref = source
+            tables[table_id] = candidate
+            if any(has_unmapped_glyph(cell.text) for cell in candidate.cells):
+                flags.add("unmapped_glyph_pua")
+    elif kind == "formula":
+        formula = parse_latex(block.text)
+        if formula is None:
+            kind = "figure"
+            flags.add("formula_parse_empty")
+        else:
+            metadata["latex"] = formula
+            text = "$$" + formula + "$$"
+    else:
+        text = normalize_text(block.text, code=kind == "code")
+        if kind in {"page_header", "page_footer"}:
+            metadata["is_running_furniture"] = True
+
+    confidence = (
+        min(block.confidence, 0.65)
+        if flags & {"formula_parse_empty", "table_parse_empty"}
+        else block.confidence
+    )
+    element = Element(
+        id="",
+        type=kind,
+        reading_order=0,
+        text=text,
+        confidence=confidence,
+        page=source.page,
+        bbox=source.bbox,
+        source_ref=source,
+        table_id=table_id,
+        metadata=metadata,
+    )
+    if _enrich(element, words, block.text):
+        flags.add("vlm_text_layer_mismatch")
+    if has_unmapped_glyph(block.text) or has_unmapped_glyph(element.text):
+        flags.add("unmapped_glyph_pua")
+    if element.confidence < 0.70:
+        flags.add("low_confidence")
+    return element, flags
+
+
+def _bounded(box: BBox, size: tuple[float, float]) -> BBox:
+    return tuple(
+        min(round(max(0.0, value), 6), math.floor(edge * 1_000_000) / 1_000_000)
+        for value, edge in zip(box, size * 2, strict=True)
+    )
+
+
+def _diagram(
+    index: int,
+    graph: ExtractedDiagram,
+    anchor: Element,
+    size: tuple[float, float],
+) -> Diagram:
+    def reference(box: BBox) -> SourceRef:
+        return SourceRef(
+            file=anchor.source_ref.file,
+            page=anchor.page,
+            bbox=list(_bounded(box, size)),
+        )
+
+    bbox = reference(graph.bbox)
+    known_ids = {node.id for node in graph.nodes}
+    edges, dangling = [], []
+    for edge in graph.edges:
+        if edge.source_node_id not in known_ids or edge.target_node_id not in known_ids:
+            dangling.append(to_jsonable_python(asdict(edge)))
+            continue
+        edges.append(
+            DiagramEdge(
+                src=edge.source_node_id,
+                dst=edge.target_node_id,
+                direction=edge.direction,
+                label=edge.label or None,
+                connector_id=edge.id,
+                confidence=edge.confidence,
+                style=edge.style,
+                waypoints=to_jsonable_python(edge.waypoints),
+                source_ref=bbox,
+            )
+        )
+    nodes = []
+    for node in graph.nodes:
+        ref = reference(node.bbox)
+        nodes.append(
+            DiagramNode(
+                id=node.id,
+                text=node.label,
+                shape_id=node.shape_type,
+                bbox=ref.bbox,
+                source_ref=ref,
+                parent_group_id=node.parent_group_id,
+                text_element_ids=list(node.text_element_ids),
+                confidence=node.confidence,
+            )
+        )
+    result = Diagram(
+        id=f"diag_{index:04d}",
+        page=anchor.page,
+        bbox=bbox.bbox,
+        source_ref=bbox,
+        cropped_image=anchor.metadata.get("asset_path"),
+        nodes=nodes,
+        edges=edges,
+        metadata={
+            "diagram_type": graph.diagram_type,
+            "source": graph.source,
+            "confidence": graph.confidence,
+            "groups": [to_jsonable_python(asdict(group)) for group in graph.groups],
+            "dangling_edges": dangling,
+        },
+    )
+    anchor.metadata["diagram_id"] = result.id
+    return result
+
+
+def _save_assets(
+    path: Path,
+    page: Any,
+    image: Image.Image,
+    size: tuple[float, float],
+    dpi: float,
+    elements: Sequence[Element],
+    tables: dict[str, Table],
+    directory: Path,
+) -> None:
+    count = {"fig": 0, "tbl": 0}
+    for element in elements:
+        if element.type not in {"figure", "chart", "table"}:
+            continue
+        key = "tbl" if element.table_id else "fig"
+        count[key] += 1
+        name = f"{path.stem.strip()}_p{element.page:03d}_{key}{count[key]:02d}.png"
+        if dpi < 200:
+            original_box = normalize_point_or_box(element.bbox, page, inverse=True)
+            crop, _ = crop_page_rgb_with_bbox(page, original_box, 200, pad_pt=4)
+            density = 200.0
+        else:
+            left, top, right, bottom = element.bbox
+            crop = image.crop(
+                (
+                    max(0, math.floor((left - 4) / size[0] * image.width)),
+                    max(0, math.floor((top - 4) / size[1] * image.height)),
+                    min(image.width, math.ceil((right + 4) / size[0] * image.width)),
+                    min(image.height, math.ceil((bottom + 4) / size[1] * image.height)),
+                )
+            )
+            density = dpi
+        density = math.ceil(density / 0.0254) * 0.0254
+        with crop:
+            crop.save(directory / name, dpi=(density, density))
+        target = tables[element.table_id] if element.table_id else element
+        target.metadata["asset_path"] = f"assets/{name}"
+
+
+def _native_blocks(page: Any, unit: RoutingUnit) -> list[VlmBlock]:
+    if unit.profile.can_use_text_layer:
+        blocks = [
+            VlmBlock("text", block.bbox, block.text, block.confidence, "text_layer")
+            for block in extract_text(page)
+            if block.text.strip()
+        ]
+        if blocks:
+            return blocks
+    return [
+        VlmBlock(
+            "text",
+            (0.0, 0.0, unit.width_pt, unit.height_pt),
+            confidence=0.0,
+            source="ocr_fallback",
+        )
+    ]
+
+
+class PdfAdapter(BaseDocumentAdapter):
+    supported_extensions = (".pdf",)
+
+    def __init__(
+        self,
+        runner: SangforVlmRunner | None = None,
+        *,
+        asset_dir: str | Path | None = None,
+        extract_diagrams: bool = True,
+        device: str = "cpu",
+    ) -> None:
+        self.runner = runner
+        self.asset_dir = Path(asset_dir) if asset_dir is not None else None
+        self.extract_diagrams = extract_diagrams
+        self.device = device
+
+    def parse(self, file_path: str | Path) -> UnifiedDocumentIR:
+        source = Path(file_path)
+        plan = plan_routes(source, vlm_enabled=self.runner is not None)
+        if plan.doc_type != "pdf":
+            raise ValueError(f"Expected a PDF document: {source.name}")
+        page_sizes: dict[int, dict] = {}
+        elements: list[Element] = []
+        tables: dict[str, Table] = {}
+        diagrams: list[Diagram] = []
+        warnings: list[tuple[Element, set[str]]] = []
+
+        with ExitStack() as stack:
+            context = stack.enter_context(PdfContext(source))
+            stage = None
+            if self.asset_dir is not None:
+                self.asset_dir.parent.mkdir(parents=True, exist_ok=True)
+                stage = Path(
+                    stack.enter_context(
+                        TemporaryDirectory(
+                            dir=self.asset_dir.parent,
+                            prefix=".documind-assets-",
+                        )
+                    )
+                )
+            for unit in plan.units:
+                if unit.route == "skipped":
+                    continue
+                with ExitStack() as page_stack:
+                    page = context.plumber.pages[unit.number - 1]
+                    page_stack.callback(page.close)
+                    words = (
+                        extract_words(page) if unit.profile.can_use_text_layer else []
+                    )
+                    if unit.route == "vlm_sangfor" or stage is not None:
+                        pdf_page = context.pdfium[unit.number - 1]
+                        try:
+                            image, size, dpi = render_page_image(pdf_page, unit.profile)
+                        finally:
+                            pdf_page.close()
+                        page_stack.enter_context(image)
+                    else:
+                        image, size, dpi = None, (unit.width_pt, unit.height_pt), 0.0
+
+                    if unit.route == "vlm_sangfor":
+
+                        def native_crop(
+                            _image: Image.Image,
+                            box: BBox,
+                            page_words: list[Word] = words,
+                        ) -> str:
+                            return _clean_native(
+                                _words_in(box, page_words), vertical=True
+                            )
+
+                        try:
+                            blocks = self.runner.parse_page_image(
+                                image, size, unit.profile, text_layer=native_crop
+                            )
+                        except VlmError as error:
+                            plan = plan.fallback(unit.number, "vlm_timeout", str(error))
+                            blocks = _native_blocks(page, unit)
+                    else:
+                        blocks = _native_blocks(page, unit)
+
+                    page_elements = []
+                    for block in blocks:
+                        box = _bounded(block.bbox, size)
+                        ref = SourceRef(
+                            file=source.name, page=unit.number, bbox=list(box)
+                        )
+                        element, flags = _make_element(
+                            block, ref, _words_in(box, words), tables
+                        )
+                        page_elements.append(element)
+                        if flags:
+                            warnings.append((element, flags))
+                    for figure in page_elements:
+                        if (
+                            figure.type == "figure"
+                            and figure.metadata["layout_label"]
+                            not in _FORMULAS | {"table"}
+                            and (labels := nearby_labels(figure, page_elements))
+                        ):
+                            figure.metadata["inline_labels"] = labels
+                    elements.extend(page_elements)
+                    page_sizes[unit.number] = {
+                        "width_pt": size[0],
+                        "height_pt": size[1],
+                        "render_dpi": dpi,
+                    }
+                    if stage is not None:
+                        _save_assets(
+                            source, page, image, size, dpi, page_elements, tables, stage
+                        )
+                    if self.extract_diagrams:
+                        figures = [
+                            element
+                            for element in page_elements
+                            if element.type == "figure"
+                            and element.metadata["layout_label"]
+                            not in _FORMULAS | {"table"}
+                        ]
+                        results = extract_diagrams_on_page(
+                            page,
+                            [tuple(element.bbox) for element in figures],
+                            words=words,
+                            is_raster=unit.profile.kind == "raster",
+                            device=self.device,
+                        )
+                        for anchor, graph in zip(figures, results, strict=True):
+                            if graph.nodes or graph.edges:
+                                diagrams.append(
+                                    _diagram(len(diagrams) + 1, graph, anchor, size)
+                                )
+
+            metadata = plan.metadata()
+            for page_data in metadata["pages"]:
+                page_data.update(page_sizes.get(page_data["number"], {}))
+            all_pages = {page["number"]: page for page in metadata["pages"]}
+            classify_text(elements)
+            tag_furniture(elements, all_pages)
+            elements = merge_paragraphs(
+                elements, {id(element) for element, _ in warnings}
+            )
+            metadata["outline"] = order_elements(elements)
+            link_tables(elements, tables)
+            link_media(elements, tables)
+            self._record_warnings(metadata, warnings)
+            text = " ".join(
+                [
+                    *(element.text for element in elements),
+                    *(cell.text for table in tables.values() for cell in table.cells),
+                ]
+            )
+            has_ja, has_en = _CJK.search(text), _LATIN.search(text)
+            language = (
+                "ja-en"
+                if has_ja and has_en
+                else "ja"
+                if has_ja
+                else "en"
+                if has_en
+                else "unknown"
+            )
+            ir = validate_ir_contract(
+                UnifiedDocumentIR(
+                    doc_id=source.stem.strip(),
+                    doc_type="pdf",
+                    source_file=source.name,
+                    metadata=DocumentMetadata(
+                        **metadata,
+                        ir_schema_version="1.0",
+                        language=language,
+                        pages_or_slides=len(plan.units),
+                        parser="sangfor-ocr" if self.runner else "pdf-text-layer",
+                    ),
+                    elements=elements,
+                    tables=list(tables.values()),
+                    diagrams=diagrams,
+                )
+            )
+            if stage is not None and any(stage.iterdir()):
+                self.asset_dir.mkdir(parents=True, exist_ok=True)
+                for asset in stage.iterdir():
+                    asset.replace(self.asset_dir / asset.name)
+            return ir
+
+    @staticmethod
+    def _record_warnings(
+        metadata: dict, warnings: list[tuple[Element, set[str]]]
+    ) -> None:
+        for element, flags in warnings:
+            unit = f"page:{element.page}"
+            if element.confidence == 0 and not any(
+                warning["code"] == "unreadable_page" and warning["unit"] == unit
+                for warning in metadata["warnings"]
+            ):
+                metadata["warnings"].append(
+                    {
+                        "code": "unreadable_page",
+                        "severity": "warning",
+                        "unit": unit,
+                        "element_id": element.id,
+                        "message": "No usable text layer is available for this page.",
+                    }
+                )
+            for code in sorted(flags):
+                metadata["warnings"].append(
+                    {
+                        "code": code,
+                        "severity": "warning",
+                        "unit": unit,
+                        "element_id": element.id,
+                        "message": _WARNING_MESSAGES[code],
+                    }
+                )
