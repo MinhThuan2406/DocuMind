@@ -1,0 +1,28 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: src/backend/Dockerfile
+    container_name: documind-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./src/backend/.env
+    volumes:
+      - ./data:/app/data
+      - ./src/backend:/app/src/backend
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    restart: unless-stopped
+
+  # frontend:
+  #   build:
+  #     context: ./src/frontend
+  #     dockerfile: Dockerfile
+  #   container_name: documind-frontend
+  #   ports:
+  #     - "5173:5173"
+  #   env_file:
+  #     - ./src/frontend/.env
+  #   depends_on:
+  #     - backend
+  #   restart: unless-stopped

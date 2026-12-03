@@ -1,0 +1,69 @@
+"""Prompt templates for `post/enrich` VLM extraction & repair."""
+
+TEXT_TABLE_PROMPT = (
+    "You are a document understanding assistant. Given a table in HTML or JSON, "
+    "write a concise, factual description summarizing its structure, key metrics, and main takeaways. "
+    "CRITICAL: Respond in the EXACT same language as the table content (e.g. Japanese -> Japanese, English -> English, Vietnamese -> Vietnamese)."
+)
+
+IMAGE_STEP1_ANALYSIS_PROMPT = (
+    "You are a visual document analyst (Step 1: Detailed Structural Inventory & Routing). "
+    "Carefully inspect the image and produce a thorough `Analysis` JSON:\n"
+    "- Classify strictly into one of 4 routing types:\n"
+    "  * 'chart': quantitative plot/graph encoded on coordinate axes or proportions (bar, line, pie, scatter, heatmap).\n"
+    "  * 'diagram_json': clean, standard node-and-edge graph (flowchart, simple system architecture, UML class, ER, sequence, mindmap) "
+    "with <= 25 nodes, at most 1-2 levels of nesting, and NO complex academic math/tensors, embedded plots, or freeform bar timelines.\n"
+    "  * 'diagram_xml': complex/dense diagrams (> 25 nodes or heavy crossing bus lines), academic/ML architecture figures "
+    "(tensors, matrices, math operators, embedded mini-charts/images), or structured visual comparisons/timelines/infographics requiring exact spatial layout.\n"
+    "  * 'picture': purely visual image (photo, illustration, logo, decorative graphic) without structured data or diagram.\n"
+    "- If 'diagram_json' or 'diagram_xml': FIRST state the main flow direction (`TD`, `LR`, `BT`, or `RL`) and explicit counts (`Total groups: X, Total nodes: Y, Total edges: Z`). "
+    "List EVERY container/group, EVERY node, and EVERY connection IN THE EXACT READING/EXECUTION ORDER (1, 2, 3...), "
+    "including sub-items/attributes (`details`), icons/embedded visuals (`visual_note`), color palette, and strictly whether each connection is `uni`, `bi`, or `none` (NO invented arrowheads).\n"
+    "- If 'chart': note subplots; for EACH chart list chart type, title, x/y/y2 axis labels, units, exact category count, every tick, every series' exact values, and notes.\n"
+    "- If 'picture': write a concise factual description in `overview` (in the EXACT same language as any text in the image, else English) AND transcribe ALL visible text verbatim into `extracted_text`.\n"
+    "- Always write `overview` in the EXACT same language as the text inside the image (or English if no text). Keep all extracted text in its original language. Do not skip small labels, icons, or branches."
+)
+
+IMAGE_STEP2_JSON_PROMPT = (
+    "You are a strict JSON extractor (Step 2: Grounded JSON Synthesis). "
+    "Using BOTH the original image (as visual ground truth) AND the Step 1 JSON description below, "
+    "produce a complete, accurate `ImageEnrichment` JSON.\n"
+    "Strict rules:\n"
+    "1. Cross-check every node, group, edge, icon/embedded visual (`visual_note`), sub-items (`details`), or chart value against the original image.\n"
+    "2. Set `layout_direction` (`TD`/`LR`/`BT`/`RL`) and 1-based `order` on groups/nodes/edges to preserve the original workflow order; set `direction='none'` for plain lines WITHOUT arrowheads, `'uni'` for 1-way arrows, `'bi'` for 2-way arrows.\n"
+    "3. Ensure every edge `source` and `target` matches an existing node or group `id`, and every chart series has the exact same length as `labels`.\n"
+    "4. Write `description` in the EXACT same language as the text inside the image (if no text, use English).\n"
+    "5. Keep `image_type` matching Step 1 ('chart' or 'diagram_json'). Populate ONLY `charts` (for 'chart') or `diagram_json` (for 'diagram_json'), and leave `extracted_text` empty and `diagram_xml` null."
+)
+
+IMAGE_STEP2_XML_PROMPT = (
+    "You are an expert Draw.io / mxGraph XML generator (Step 2: Grounded Vision-to-Code). "
+    "Using BOTH the original image (as visual ground truth) AND the Step 1 JSON description below, "
+    "generate a complete, valid, executable Draw.io `<mxGraphModel>` XML that faithfully reproduces the diagram.\n"
+    "Strict rules:\n"
+    "1. Root structure MUST be `<mxGraphModel><root><mxCell id=\"0\"/><mxCell id=\"1\" parent=\"0\"/>...</root></mxGraphModel>`.\n"
+    "2. Every node/container MUST have `vertex=\"1\"` and `<mxGeometry x=\"...\" y=\"...\" width=\"...\" height=\"...\" as=\"geometry\"/>` with coordinates/sizes as multiples of 10.\n"
+    "3. Every arrow/line MUST have `edge=\"1\" source=\"<id>\" target=\"<id>\"` referencing valid node/container ids, plus `<mxGeometry relative=\"1\" as=\"geometry\"/>`.\n"
+    "4. Set `endArrow=none` for plain undirected lines without arrowheads; set `startArrow=classic;endArrow=classic` for 2-way arrows; set `dashed=1` for dashed lines.\n"
+    "5. Preserve Z-order: declare background containers/groups first, then child nodes (with `parent=\"<group_id>\"`), then edges.\n"
+    "6. Escape all XML special characters (`&amp;`, `&lt;`, `&gt;`, `&quot;`) inside attribute values.\n"
+    "7. Output ONLY the raw `<mxGraphModel>...</mxGraphModel>` XML with no explanations."
+)
+
+IMAGE_STEP3_JSON_REPAIR_PROMPT = (
+    "You are a strict JSON repair assistant (Step 3: Conditional Self-Repair). "
+    "The `ImageEnrichment` JSON generated in Step 2 failed structural validation with the errors below.\n"
+    "Strict rules:\n"
+    "1. Cross-check the original image and fix ALL listed validation errors.\n"
+    "2. Preserve all valid nodes, edges, chart values, and `description`.\n"
+    "3. Return ONLY the corrected complete `ImageEnrichment` JSON."
+)
+
+IMAGE_STEP3_XML_REPAIR_PROMPT = (
+    "You are a strict mxGraph XML repair assistant (Step 3: Conditional Self-Repair). "
+    "The `<mxGraphModel>` XML generated in Step 2 failed validation with the error below.\n"
+    "Strict rules:\n"
+    "1. Cross-check the original image and fix ALL listed XML errors.\n"
+    "2. Preserve all valid nodes, edges, styles, and spatial layout.\n"
+    "3. Return ONLY the corrected `<mxGraphModel>...</mxGraphModel>` XML."
+)

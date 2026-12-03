@@ -1,0 +1,172 @@
+{
+  "schema_name": "DocuMind Unified Document Schema",
+  "schema_version": "1.0.0",
+  "design_goals": [
+    "Lossless unification of `xml_docling` (DOCX/XLSX/PPTX/MD/HTML) and `pdf_paddle` (PaddleOCR-VL-1.6 PDF).",
+    "Zero content duplication inside blocks (no repeated markdown/html in `text`).",
+    "Direct 1-pass deterministic rendering to clean Markdown.",
+    "RAG-ready (`heading_path`, clean text/tables, `enrichment` slot for Gemini VLM)."
+  ],
+  "top_level_fields": {
+    "schema_version": "string — e.g. '1.0.0'",
+    "document": {
+      "doc_id": "string — Unique ID or sanitized filename stem",
+      "source_file": "string — Input filename (e.g. 'report.pdf', 'report__ChartSheet.pdf')",
+      "source_format": "enum['pdf', 'docx', 'xlsx', 'pptx', 'md', 'html']",
+      "parser_backend": "enum['xml_docling', 'pdf_paddle']",
+      "sheet_name": "string | null — Set when this document is a single sheet split from .xlsx",
+      "num_pages": "integer | null — Page/slide count (null for reflowable DOCX/XLSX/MD/HTML)",
+      "languages": "list[string] — e.g. ['en', 'ja', 'vi']",
+      "red_flags": "list[string] — Red flags recorded by `pre/inspect.py`"
+    },
+    "pages": [
+      {
+        "page_no": "integer (1-based)",
+        "width": "number",
+        "height": "number",
+        "unit": "enum['px', 'pt']"
+      }
+    ],
+    "blocks": [
+      {
+        "id": "string — Stable sequential ID ('b_0001', 'b_0002', ...)",
+        "order": "integer — 1-based global reading order",
+        "type": "enum['heading', 'paragraph', 'list', 'table', 'formula', 'code', 'figure', 'footnote', 'header', 'footer']",
+        "heading_path": "list[string] — Active section/sheet breadcrumb (e.g. ['Sales', '1. Overview'])",
+        "text": "string — Primary text for text-native blocks; empty string '' for table/list/formula (stored in payload to avoid duplication)",
+        "payload": "object — Type-specific structured content (see `block_types`)",
+        "enrichment": "object | null — Populated by `post/` VLM stage (null right after `core/`)",
+        "provenance": {
+          "page_no": "integer | null — Start page/slide number (1-based)",
+          "page_end": "integer | null — End page number ONLY when block spans multiple pages, else null",
+          "bbox": "list[number] | null — [x1, y1, x2, y2] in page coordinates",
+          "source_backend": "enum['xml_docling', 'pdf_paddle']",
+          "source_label": "string — Raw label from Docling or PaddleOCR-VL-1.6",
+          "source_id": "string — Raw self_ref (Docling) or block_id (PaddleOCR-VL)"
+        },
+        "include_in_markdown": "boolean — true for body content, false for repeated header/footer"
+      }
+    ]
+  },
+  "block_types": {
+    "heading": {
+      "text": "Heading text",
+      "payload": {
+        "level": "integer (1..6)"
+      },
+      "markdown_rule": "`'#' * payload.level + ' ' + text`"
+    },
+    "paragraph": {
+      "text": "Paragraph text",
+      "payload": {},
+      "markdown_rule": "`text`"
+    },
+    "list": {
+      "text": "'' (empty — items live in payload.items)",
+      "payload": {
+        "ordered": "boolean",
+        "items": [
+          {
+            "text": "string — Item text",
+            "level": "integer (0 = top-level, 1 = nested 1 level, ...)"
+          }
+        ]
+      },
+      "markdown_rule": "For each item: `'  ' * level + ('1. ' if ordered else '- ') + item.text`"
+    },
+    "table": {
+      "text": "'' (empty — table content lives in payload.html / payload.markdown)",
+      "payload": {
+        "caption": "string",
+        "html": "string — Raw HTML table (preserves colspan/rowspan)",
+        "markdown": "string — Clean Markdown table",
+        "has_merged_cells": "boolean — true if colspan/rowspan > 1 (hints renderer to prefer HTML)",
+        "image_path": "string | null — Relative path to cropped table image if saved"
+      },
+      "enrichment": {
+        "description": "string — Factual summary in document's language"
+      },
+      "markdown_rule": "Optional `**caption**` + (`payload.html` if `has_merged_cells` else `payload.markdown`) + optional `> {enrichment.description}`"
+    },
+    "formula": {
+      "text": "'' (empty — LaTeX lives in payload.latex)",
+      "payload": {
+        "latex": "string",
+        "display": "boolean (true = block $$...$$, false = inline $...$)"
+      },
+      "markdown_rule": "`$$\\n{latex}\\n$$` if display else `${latex}$`"
+    },
+    "code": {
+      "text": "Raw source code",
+      "payload": {
+        "language": "string (e.g. 'python', 'sql', '')"
+      },
+      "markdown_rule": "Fenced code block ```{language}\\n{text}\\n```"
+    },
+    "figure": {
+      "text": "'' (empty — caption & image live in payload, semantics live in enrichment)",
+      "payload": {
+        "caption": "string",
+        "image_path": "string — Relative path inside outputs/<doc_stem>/images/",
+        "ocr_text": "string — Any OCR text extracted inside figure bbox (for VLM grounding)"
+      },
+      "enrichment": {
+        "image_type": "enum['picture', 'chart', 'diagram', 'infographic']",
+        "description": "string — Concise factual summary in document's language",
+        "charts": "list[ChartData] — Populated when image_type == 'chart'",
+        "diagram": "DiagramData | null — Populated when image_type == 'diagram'",
+        "infographic": "InfographicData | null — Populated when image_type == 'infographic'",
+        "mxgraph_xml": "string | null — Optional Draw.io XML for complex/academic diagrams"
+      },
+      "markdown_rule": "`![{caption}]({image_path})` + rendered `enrichment` (Markdown table for chart, Mermaid for simple diagram, bullets for infographic) + `enrichment.description`"
+    },
+    "footnote": {
+      "text": "Footnote text",
+      "payload": {},
+      "markdown_rule": "`> {text}`"
+    },
+    "header": {
+      "text": "Page header text",
+      "payload": {},
+      "markdown_rule": "Skipped when `include_in_markdown` is false"
+    },
+    "footer": {
+      "text": "Page footer or page number text",
+      "payload": {},
+      "markdown_rule": "Skipped when `include_in_markdown` is false"
+    }
+  },
+  "source_mappings": {
+    "xml_docling": {
+      "title": "heading (level=1)",
+      "section_header": "heading (level=item.level or 2)",
+      "group[label='sheet']": "heading (level=1, text=sheet_name) + updates heading_path",
+      "text / paragraph": "paragraph",
+      "list_item (under group[label='list'])": "list (with nesting `level` from tree depth)",
+      "table": "table (export both html & markdown, detect colspan/rowspan)",
+      "formula": "formula",
+      "code": "code",
+      "picture": "figure",
+      "caption": "attached to nearest table/figure payload.caption",
+      "footnote": "footnote",
+      "page_header": "header (include_in_markdown=false)",
+      "page_footer": "footer (include_in_markdown=false)"
+    },
+    "pdf_paddle_v1_6": {
+      "doc_title": "heading (level=1)",
+      "paragraph_title": "heading (level=2)",
+      "text / abstract / aside_text": "paragraph",
+      "reference / content": "list",
+      "table": "table (HTML from block_content + converted markdown)",
+      "table_title": "attached to nearest table payload.caption",
+      "display_formula": "formula (display=true)",
+      "inline_formula": "formula (display=false)",
+      "algorithm": "code",
+      "image / chart / seal": "figure (crop bbox to images/)",
+      "figure_title": "attached to nearest figure payload.caption",
+      "footnote": "footnote",
+      "header": "header (include_in_markdown=false)",
+      "footer / number": "footer (include_in_markdown=false)"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+.git
+.gitignore
+data/
+src/frontend/
+**/.env
+**/__pycache__
+**/*.py[cod]
+**/*.ipynb
+**/node_modules
+.venv
+.vscode
+.idea

@@ -1,0 +1,292 @@
+"""End-to-end orchestrator for `backend.parsing` (`pre -> core -> post`)."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from backend.parsing.core.pdf_paddle import parse_with_paddle
+from backend.parsing.core.unify import SCHEMA_VERSION, from_docling, from_paddle
+from backend.parsing.core.xml_docling import parse_with_docling
+from backend.parsing.post.render.run import render
+from backend.parsing.pre.inspect import InspectionResult, inspect
+from backend.parsing.pre.normalize import normalize
+
+ProgressCallback = Callable[[str, str, str], None]
+
+
+@dataclass(frozen=True)
+class ParsePipelineResult:
+    source_path: Path
+    output_dir: Path
+    unified_json_path: Path
+    index_md_path: Path
+    preview_md_path: Path
+    red_flags: tuple[str, ...] = ()
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+def _emit(cb: ProgressCallback | None, stage: str, action: str, message: str) -> None:
+    if cb is not None:
+        cb(stage, action, message)
+
+
+def _ms(start: float) -> int:
+    return round((time.perf_counter() - start) * 1000)
+
+
+def _merge_xlsx_sheets(
+    insp: InspectionResult,
+    on_progress: ProgressCallback | None = None,
+) -> tuple[dict[str, Any], int, int]:
+    """Parse clean XLSX sheets via Docling and dirty sheet PDFs via PaddleOCR-VL, then merge in original sheet order."""
+    blocks_by_sheet: dict[str, list[dict[str, Any]]] = {}
+    doc_dir = insp.output_path.parent
+    parse_ms = 0
+    unify_ms = 0
+
+    if insp.target_format == "xlsx" and insp.output_path.exists():
+        _emit(on_progress, "core", "parse", "Parsing clean XLSX sheets via Docling...")
+        t_p = time.perf_counter()
+        doc_res = parse_with_docling(insp.output_path)
+        parse_ms += _ms(t_p)
+        t_u = time.perf_counter()
+        u_clean = from_docling(
+            doc_res.data,
+            source_file=insp.source_path.name,
+            source_format="xlsx",
+            red_flags=insp.red_flags,
+            output_dir=doc_dir,
+        )
+        for blk in u_clean.get("blocks") or []:
+            hpath = blk.get("heading_path") or []
+            sname = hpath[0] if hpath else (insp.sheet_order[0] if insp.sheet_order else "Sheet1")
+            blocks_by_sheet.setdefault(sname, []).append(blk)
+        unify_ms += _ms(t_u)
+
+    total_dirty = len(insp.sheet_pdfs)
+    for idx, (sname, pdf_path) in enumerate(insp.sheet_pdfs, start=1):
+        _emit(on_progress, "core", "parse", f"Parsing dirty sheet {idx}/{total_dirty} ({sname}) via PaddleOCR-VL...")
+        t_p = time.perf_counter()
+        pad_res = parse_with_paddle(pdf_path)
+        parse_ms += _ms(t_p)
+        t_u = time.perf_counter()
+        u_dirty = from_paddle(
+            pad_res.data,
+            source_file=pdf_path.name,
+            source_format="pdf",
+            sheet_name=sname,
+            red_flags=insp.red_flags,
+            pdf_path=pdf_path,
+            output_dir=doc_dir,
+        )
+        sheet_blocks = u_dirty.get("blocks") or []
+        has_sheet_heading = bool(sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname)
+        if not has_sheet_heading:
+            sheet_blocks.insert(
+                0,
+                {
+                    "id": "b_0000",
+                    "order": 0,
+                    "type": "heading",
+                    "heading_path": [sname],
+                    "text": sname,
+                    "payload": {"level": 1},
+                    "enrichment": None,
+                    "provenance": {
+                        "page_no": 1,
+                        "page_end": None,
+                        "bbox": None,
+                        "source_backend": "pdf_paddle",
+                        "source_label": "sheet",
+                        "source_id": sname,
+                    },
+                    "include_in_markdown": True,
+                },
+            )
+        blocks_by_sheet[sname] = sheet_blocks
+        unify_ms += _ms(t_u)
+
+    t_m = time.perf_counter()
+    merged_blocks: list[dict[str, Any]] = []
+    order = 0
+    ordered_names = list(insp.sheet_order) + [s for s in blocks_by_sheet if s not in insp.sheet_order]
+    for sname in ordered_names:
+        for blk in blocks_by_sheet.get(sname, []):
+            order += 1
+            blk["id"] = f"b_{order:04d}"
+            blk["order"] = order
+            merged_blocks.append(blk)
+    unify_ms += _ms(t_m)
+
+    _emit(on_progress, "core", "unify", f"Merged {len(merged_blocks)} blocks across {len(ordered_names)} sheet(s)")
+    unified = {
+        "schema_version": SCHEMA_VERSION,
+        "document": {
+            "doc_id": insp.source_path.stem,
+            "source_file": insp.source_path.name,
+            "source_format": "xlsx",
+            "parser_backend": "xml_docling+pdf_paddle",
+            "sheet_name": None,
+            "num_pages": None,
+            "languages": [],
+            "red_flags": list(insp.red_flags),
+        },
+        "pages": [],
+        "blocks": merged_blocks,
+    }
+    return unified, parse_ms, unify_ms
+
+
+def parse(
+    input_path: str | Path,
+    *,
+    outputs_root: str | Path = "outputs",
+    do_enrich: bool = True,
+    show_page_markers: bool = True,
+    on_progress: ProgressCallback | None = None,
+) -> ParsePipelineResult:
+    """Run the full DocuMind parsing pipeline: `normalize -> inspect -> core -> unify -> enrich -> render`."""
+    t_total = time.perf_counter()
+    src_name = Path(input_path).name
+
+    # 1. Pre-parser: normalize format in inputs/ -> inspect red flags into outputs/<stem>/
+    _emit(on_progress, "pre", "normalize", f"Normalizing {src_name}...")
+    t0 = time.perf_counter()
+    norm_res = normalize(input_path)
+    norm_ms = _ms(t0)
+    if norm_res.converted:
+        _emit(on_progress, "pre", "normalize", f"Converted {src_name} → {norm_res.output_path.name}")
+    else:
+        _emit(on_progress, "pre", "normalize", f"Format ready: {norm_res.output_path.name}")
+
+    _emit(on_progress, "pre", "inspect", "Inspecting layout and red flags...")
+    t0 = time.perf_counter()
+    insp_res = inspect(norm_res.output_path, outputs_root=outputs_root)
+    insp_ms = _ms(t0)
+    doc_dir = insp_res.output_path.parent
+    stem = insp_res.source_path.stem
+
+    if insp_res.sheet_order:
+        n_dirty = len(insp_res.sheet_pdfs)
+        n_clean = len(insp_res.sheet_order) - n_dirty
+        _emit(on_progress, "pre", "inspect", f"XLSX split: {n_clean} clean sheet(s), {n_dirty} dirty sheet(s)")
+    elif insp_res.red_flags:
+        flags = ", ".join(insp_res.red_flags)
+        _emit(on_progress, "pre", "inspect", f"Red flags ({flags}) → routed to PDF")
+    else:
+        _emit(on_progress, "pre", "inspect", f"Clean layout → routed to {insp_res.target_format.upper()}")
+
+    # 2. Core parser + Unify into Unified Schema v1.0.0
+    if insp_res.sheet_order:
+        unified, parse_ms, unify_ms = _merge_xlsx_sheets(insp_res, on_progress=on_progress)
+    elif insp_res.target_format == "pdf":
+        _emit(on_progress, "core", "parse", "Parsing PDF via PaddleOCR-VL...")
+        t0 = time.perf_counter()
+        pad_res = parse_with_paddle(
+            insp_res.output_path,
+            on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
+        )
+        parse_ms = _ms(t0)
+        t0 = time.perf_counter()
+        unified = from_paddle(
+            pad_res.data,
+            source_file=insp_res.source_path.name,
+            source_format="pdf",
+            red_flags=insp_res.red_flags,
+            pdf_path=insp_res.output_path,
+            output_dir=doc_dir,
+        )
+        unify_ms = _ms(t0)
+        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL")
+    else:
+        _emit(on_progress, "core", "parse", f"Parsing {insp_res.target_format.upper()} via Docling...")
+        t0 = time.perf_counter()
+        doc_res = parse_with_docling(insp_res.output_path)
+        parse_ms = _ms(t0)
+        t0 = time.perf_counter()
+        unified = from_docling(
+            doc_res.data,
+            source_file=insp_res.source_path.name,
+            source_format=insp_res.target_format,
+            red_flags=insp_res.red_flags,
+            output_dir=doc_dir,
+        )
+        unify_ms = _ms(t0)
+        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
+
+    unified_json_path = doc_dir / f"{stem}.json"
+    unified_json_path.write_text(json.dumps(unified, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 3. Post-parser: VLM enrichment (tables & figures) + Render both Markdown modes
+    enrich_usage: dict[str, Any] = {
+        "model": "",
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+    }
+    t0 = time.perf_counter()
+    if do_enrich:
+        from backend.parsing.post.enrich.run import enrich
+
+        enrich(unified_json_path, on_progress=on_progress, usage_out=enrich_usage)
+    else:
+        _emit(on_progress, "post", "enrich", "Skipped enrichment (do_enrich=False)")
+    enrich_ms = _ms(t0)
+
+    _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
+    t0 = time.perf_counter()
+    index_md_path = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
+    preview_md_path = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
+    render_ms = _ms(t0)
+    assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
+    _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
+
+    metrics: dict[str, Any] = {
+        "total_latency_ms": _ms(t_total),
+        "stages": {
+            "pre": {"latency_ms": norm_ms + insp_ms},
+            "core": {"latency_ms": parse_ms + unify_ms},
+            "post": {"latency_ms": enrich_ms + render_ms},
+        },
+        "steps": {
+            "normalize": {"latency_ms": norm_ms},
+            "inspect": {"latency_ms": insp_ms},
+            "parse": {"latency_ms": parse_ms},
+            "unify": {"latency_ms": unify_ms},
+            "enrich": {
+                "latency_ms": enrich_ms,
+                "calls": enrich_usage["calls"],
+                "input_tokens": enrich_usage["input_tokens"],
+                "output_tokens": enrich_usage["output_tokens"],
+                "thinking_tokens": enrich_usage["thinking_tokens"],
+                "cost_usd": enrich_usage["cost_usd"],
+            },
+            "render": {"latency_ms": render_ms},
+        },
+        "tokens": {
+            "input": enrich_usage["input_tokens"],
+            "output": enrich_usage["output_tokens"],
+            "thinking": enrich_usage["thinking_tokens"],
+            "total": enrich_usage["total_tokens"],
+        },
+        "cost_usd": enrich_usage["cost_usd"],
+        "model": enrich_usage["model"] or None,
+    }
+
+    return ParsePipelineResult(
+        source_path=Path(input_path).resolve(),
+        output_dir=doc_dir,
+        unified_json_path=unified_json_path,
+        index_md_path=index_md_path,
+        preview_md_path=preview_md_path,
+        red_flags=insp_res.red_flags,
+        metrics=metrics,
+    )

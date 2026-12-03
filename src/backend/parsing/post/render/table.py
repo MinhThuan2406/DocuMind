@@ -1,0 +1,255 @@
+"""Table rendering for `post/render` (HTML de-spanning, 3-tier header detection, indexing & preview modes)."""
+
+from __future__ import annotations
+
+import html
+import re
+from html.parser import HTMLParser
+from typing import Any, Literal
+
+RenderMode = Literal["index", "preview"]
+
+_NUM_OR_DATE_RE = re.compile(
+    r"^[\s$€¥₫£+\-]*\d[\d,.\s/%:\-]*$|^\d{4}[-/]\d{1,2}[-/]\d{1,2}$|^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}$"
+)
+
+
+class _HTMLTableParser(HTMLParser):
+    """Minimal pure-Python HTML table parser preserving `<thead>`, `<th>`, `rowspan`, and `colspan`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[dict[str, Any]]] = []
+        self._in_thead = False
+        self._cur_row: list[dict[str, Any]] | None = None
+        self._cur_cell: dict[str, Any] | None = None
+        self._buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "thead":
+            self._in_thead = True
+        elif t == "tr":
+            self._cur_row = []
+        elif t in ("th", "td") and self._cur_row is not None:
+            self._buf = []
+            rs_raw = attr_map.get("rowspan") or "1"
+            cs_raw = attr_map.get("colspan") or "1"
+            self._cur_cell = {
+                "is_header": t == "th" or self._in_thead,
+                "rowspan": max(1, int(rs_raw)) if rs_raw.isdigit() else 1,
+                "colspan": max(1, int(cs_raw)) if cs_raw.isdigit() else 1,
+                "text": "",
+            }
+        elif t == "br" and self._cur_cell is not None:
+            self._buf.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "thead":
+            self._in_thead = False
+        elif t in ("th", "td") and self._cur_cell is not None and self._cur_row is not None:
+            self._cur_cell["text"] = re.sub(r"\s+", " ", html.unescape("".join(self._buf))).strip()
+            self._cur_row.append(self._cur_cell)
+            self._cur_cell = None
+            self._buf = []
+        elif t == "tr" and self._cur_row is not None:
+            if self._cur_row:
+                self.rows.append(self._cur_row)
+            self._cur_row = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cur_cell is not None:
+            self._buf.append(data)
+
+
+def _despan_html_table(html_str: str) -> tuple[list[list[str]], list[bool]]:
+    """Parse HTML table and un-merge `rowspan`/`colspan` into a rectangular 2D grid + per-row header flags."""
+    parser = _HTMLTableParser()
+    parser.feed(html_str)
+    if not parser.rows:
+        return [], []
+
+    grid: list[list[str | None]] = []
+    row_is_header: list[bool] = []
+
+    for r_idx, raw_row in enumerate(parser.rows):
+        while len(grid) <= r_idx:
+            grid.append([])
+        row_is_header.append(any(c["is_header"] for c in raw_row))
+        c_idx = 0
+        for cell in raw_row:
+            while c_idx < len(grid[r_idx]) and grid[r_idx][c_idx] is not None:
+                c_idx += 1
+            rs, cs, txt = cell["rowspan"], cell["colspan"], cell["text"]
+            for dr in range(rs):
+                rr = r_idx + dr
+                while len(grid) <= rr:
+                    grid.append([])
+                while len(grid[rr]) < c_idx + cs:
+                    grid[rr].append(None)
+                for dc in range(cs):
+                    grid[rr][c_idx + dc] = txt
+            c_idx += cs
+
+    n_cols = max((len(r) for r in grid), default=0)
+    clean_grid = [[(row[i] if i < len(row) and row[i] is not None else "") for i in range(n_cols)] for row in grid]
+    return clean_grid, row_is_header
+
+
+def _parse_markdown_table(md_str: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for ln in (md_str or "").splitlines():
+        s = ln.strip()
+        if not s or "|" not in s or re.match(r"^\|?[\s:\-|]+\|?$", s):
+            continue
+        rows.append([c.strip() for c in s.strip("|").split("|")])
+    if not rows:
+        return []
+    n_cols = max(len(r) for r in rows)
+    return [r + [""] * (n_cols - len(r)) for r in rows]
+
+
+def _is_numeric_like(val: str) -> bool:
+    s = (val or "").strip()
+    return bool(s) and bool(_NUM_OR_DATE_RE.match(s))
+
+
+def _detect_table_layout(
+    grid: list[list[str]],
+    row_is_header: list[bool],
+) -> tuple[Literal["key_value", "with_header", "no_header"], int]:
+    """3-tier waterfall header detection: (1) explicit <thead>/<th>, (2) data-type heuristic, (3) safe fallback."""
+    if not grid:
+        return "no_header", 0
+    n_rows, n_cols = len(grid), len(grid[0])
+
+    # Tier 1: Explicit <thead> / <th> at the top of the table
+    header_count = 0
+    for is_h in row_is_header:
+        if is_h:
+            header_count += 1
+        else:
+            break
+    if 0 < header_count < n_rows:
+        return "with_header", header_count
+
+    if n_rows < 2:
+        return "no_header", 0
+
+    row0 = grid[0]
+    body = grid[1:]
+
+    # Tier 2a: 2-column Key-Value table without explicit <th>
+    if n_cols == 2:
+        col1_short = all(len(r[0]) <= 60 for r in grid)
+        col1_unique = len({r[0].lower() for r in grid if r[0]}) == sum(1 for r in grid if r[0])
+        body_col2_all_num = all(_is_numeric_like(r[1]) for r in body if r[1])
+        row0_col2_concrete = _is_numeric_like(row0[1]) or len(row0[1]) > 35 or ("@" in row0[1])
+        if col1_short and (row0_col2_concrete or (col1_unique and not body_col2_all_num)):
+            return "key_value", 0
+
+    # Tier 2b: Row 0 is all non-numeric labels while body rows contain numeric/date values
+    row0_non_empty = [c for c in row0 if c]
+    row0_all_text = bool(row0_non_empty) and not any(_is_numeric_like(c) for c in row0_non_empty)
+    body_has_numbers = any(_is_numeric_like(c) for r in body[:10] for c in r)
+    if row0_all_text and body_has_numbers:
+        return "with_header", 1
+
+    # Tier 3: Safe fallback for >= 3-column text-only tables
+    if n_cols >= 3 and row0_all_text:
+        avg_r0 = sum(len(c) for c in row0) / max(1, n_cols)
+        avg_body = sum(len(c) for r in body[:5] for c in r) / max(1, len(body[:5]) * n_cols)
+        if avg_r0 <= 40 and (avg_body > avg_r0 * 1.3 or n_rows >= 3):
+            return "with_header", 1
+
+    return "no_header", 0
+
+
+def _flatten_header_rows(header_rows: list[list[str]]) -> list[str]:
+    """Flatten multi-level merged headers into `Parent > Child` column names."""
+    if not header_rows:
+        return []
+    out: list[str] = []
+    for c in range(len(header_rows[0])):
+        parts: list[str] = []
+        for r in header_rows:
+            val = r[c].strip()
+            if val and (not parts or parts[-1] != val):
+                parts.append(val)
+        out.append(" > ".join(parts) if parts else f"Col {c + 1}")
+    return out
+
+
+def _grid_to_md(header: list[str], body: list[list[str]]) -> str:
+    lines = [
+        "| " + " | ".join(c.replace("|", "\\|") for c in header) + " |",
+        "| " + " | ".join(["---"] * len(header)) + " |",
+    ]
+    for r in body:
+        lines.append("| " + " | ".join(c.replace("|", "\\|") for c in r) + " |")
+    return "\n".join(lines)
+
+
+def _render_table_indexing(payload: dict[str, Any], enrichment: dict[str, Any] | None) -> str:
+    parts: list[str] = []
+    caption = (payload.get("caption") or "").strip()
+    desc = ((enrichment or {}).get("description") or "").strip()
+    if caption:
+        parts.append(f"**{caption}**")
+    if desc:
+        parts.append(desc)
+
+    raw_html = (payload.get("html") or "").strip()
+    raw_md = (payload.get("markdown") or "").strip()
+    if raw_html:
+        grid, row_is_header = _despan_html_table(raw_html)
+    else:
+        grid = _parse_markdown_table(raw_md)
+        row_is_header = [True] + [False] * max(0, len(grid) - 1) if grid else []
+
+    if not grid:
+        if raw_md:
+            parts.append(raw_md)
+        return "\n\n".join(parts)
+
+    kind, header_count = _detect_table_layout(grid, row_is_header)
+
+    if kind == "key_value":
+        parts.append("\n".join(f"- **{r[0]}:** {r[1]}" for r in grid if r[0] or r[1]))
+        return "\n\n".join(parts)
+
+    if kind == "with_header":
+        header = _flatten_header_rows(grid[:header_count])
+        body = grid[header_count:]
+        if len(body) <= 25:
+            parts.append(_grid_to_md(header, body))
+        else:
+            for start in range(0, len(body), 20):
+                parts.append(_grid_to_md(header, body[start : start + 20]))
+        return "\n\n".join(parts)
+
+    for start in range(0, len(grid), 20):
+        chunk = grid[start : start + 20]
+        parts.append("\n".join("| " + " | ".join(c.replace("|", "\\|") for c in r) + " |" for r in chunk))
+    return "\n\n".join(parts)
+
+
+def _render_table_preview(payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    caption = (payload.get("caption") or "").strip()
+    if caption:
+        parts.append(f"**{caption}**")
+    if payload.get("has_merged_cells") and payload.get("html"):
+        parts.append(payload["html"].strip())
+    elif payload.get("markdown"):
+        parts.append(payload["markdown"].strip())
+    elif payload.get("html"):
+        parts.append(payload["html"].strip())
+    return "\n\n".join(parts)
+
+
+def render_table(payload: dict[str, Any], enrichment: dict[str, Any] | None, mode: RenderMode) -> str:
+    """Render a Unified JSON `table` block for `index` or `preview` mode."""
+    return _render_table_indexing(payload, enrichment) if mode == "index" else _render_table_preview(payload)

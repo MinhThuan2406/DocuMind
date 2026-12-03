@@ -1,0 +1,10 @@
+pillow
+openpyxl
+pydantic
+pypdfium2
+google-genai
+docling
+requests
+fastapi
+uvicorn[standard]
+python-multipart

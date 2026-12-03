@@ -1,0 +1,287 @@
+{
+  "schema_version": "1.0.0",
+  "document": {
+    "doc_id": "q4_architecture_report",
+    "source_file": "q4_architecture_report.pdf",
+    "source_format": "pdf",
+    "parser_backend": "pdf_paddle",
+    "sheet_name": null,
+    "num_pages": 2,
+    "languages": ["en"],
+    "red_flags": ["chart", "smartart"]
+  },
+  "pages": [
+    {
+      "page_no": 1,
+      "width": 1654,
+      "height": 2339,
+      "unit": "px"
+    },
+    {
+      "page_no": 2,
+      "width": 1654,
+      "height": 2339,
+      "unit": "px"
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b_0001",
+      "order": 1,
+      "type": "header",
+      "heading_path": [],
+      "text": "DocuMind Technical Report — Confidential",
+      "payload": {},
+      "enrichment": null,
+      "provenance": {
+        "page_no": 1,
+        "page_end": null,
+        "bbox": [120, 40, 1530, 80],
+        "source_backend": "pdf_paddle",
+        "source_label": "header",
+        "source_id": "0"
+      },
+      "include_in_markdown": false
+    },
+    {
+      "id": "b_0002",
+      "order": 2,
+      "type": "heading",
+      "heading_path": ["1. Hybrid Parsing Architecture"],
+      "text": "1. Hybrid Parsing Architecture",
+      "payload": {
+        "level": 1
+      },
+      "enrichment": null,
+      "provenance": {
+        "page_no": 1,
+        "page_end": null,
+        "bbox": [120, 120, 1100, 180],
+        "source_backend": "pdf_paddle",
+        "source_label": "doc_title",
+        "source_id": "1"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0003",
+      "order": 3,
+      "type": "paragraph",
+      "heading_path": ["1. Hybrid Parsing Architecture"],
+      "text": "DocuMind routes clean XML office documents to Docling on CPU and complex PDFs to PaddleOCR-VL-1.6 on GPU.",
+      "payload": {},
+      "enrichment": null,
+      "provenance": {
+        "page_no": 1,
+        "page_end": null,
+        "bbox": [120, 200, 1520, 290],
+        "source_backend": "pdf_paddle",
+        "source_label": "text",
+        "source_id": "2"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0004",
+      "order": 4,
+      "type": "list",
+      "heading_path": ["1. Hybrid Parsing Architecture"],
+      "text": "",
+      "payload": {
+        "ordered": false,
+        "items": [
+          {"text": "Pre-parser: normalize formats and inspect Office red flags", "level": 0},
+          {"text": "Core parser:", "level": 0},
+          {"text": "Docling XML (CPU) for clean DOCX/XLSX/PPTX/MD/HTML", "level": 1},
+          {"text": "PaddleOCR-VL-1.6 (GPU) for PDFs", "level": 1},
+          {"text": "Post-parser: Gemini VLM enrichment for tables, charts, and diagrams", "level": 0}
+        ]
+      },
+      "enrichment": null,
+      "provenance": {
+        "page_no": 1,
+        "page_end": null,
+        "bbox": [140, 310, 1500, 460],
+        "source_backend": "pdf_paddle",
+        "source_label": "text",
+        "source_id": "3"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0005",
+      "order": 5,
+      "type": "table",
+      "heading_path": ["1. Hybrid Parsing Architecture", "1.1 Benchmark Results"],
+      "text": "",
+      "payload": {
+        "caption": "Table 1: Layout detection F1@50 comparison.",
+        "html": "<table><tr><th>Model</th><th>EN F1@50</th><th>JASyn F1@50</th></tr><tr><td>Heron</td><td>73.50%</td><td>38.21%</td></tr><tr><td>DocLayout-YOLO</td><td>76.40%</td><td>44.93%</td></tr></table>",
+        "markdown": "| Model | EN F1@50 | JASyn F1@50 |\n| --- | --- | --- |\n| Heron | 73.50% | 38.21% |\n| DocLayout-YOLO | 76.40% | 44.93% |",
+        "has_merged_cells": false,
+        "image_path": null
+      },
+      "enrichment": {
+        "description": "DocLayout-YOLO outperforms Heron on both English (76.40% vs 73.50%) and Japanese Synthetic (44.93% vs 38.21%) layout benchmarks."
+      },
+      "provenance": {
+        "page_no": 1,
+        "page_end": null,
+        "bbox": [120, 500, 1520, 780],
+        "source_backend": "pdf_paddle",
+        "source_label": "table",
+        "source_id": "4"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0006",
+      "order": 6,
+      "type": "formula",
+      "heading_path": ["1. Hybrid Parsing Architecture", "1.1 Benchmark Results"],
+      "text": "",
+      "payload": {
+        "latex": "F_1 = \\frac{2 \\cdot P \\cdot R}{P + R}",
+        "display": true
+      },
+      "enrichment": null,
+      "provenance": {
+        "page_no": 1,
+        "page_end": null,
+        "bbox": [500, 820, 1150, 900],
+        "source_backend": "pdf_paddle",
+        "source_label": "display_formula",
+        "source_id": "5"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0007",
+      "order": 7,
+      "type": "figure",
+      "heading_path": ["1. Hybrid Parsing Architecture", "1.2 Pipeline Diagram"],
+      "text": "",
+      "payload": {
+        "caption": "Figure 1: End-to-end document routing workflow.",
+        "image_path": "images/fig_001.png",
+        "ocr_text": "Input -> Normalize -> Inspect -> Docling XML / PaddleOCR-VL"
+      },
+      "enrichment": {
+        "image_type": "diagram",
+        "description": "The workflow normalizes input files, inspects Office red flags, and routes clean files to Docling XML or PDFs to PaddleOCR-VL.",
+        "charts": [],
+        "diagram": {
+          "diagram_type": "flowchart",
+          "layout_direction": "LR",
+          "title": "Document Routing Workflow",
+          "groups": [],
+          "nodes": [
+            {"id": "N1", "label": "Normalize", "kind": "process", "group_id": "", "order": 1, "color": "", "details": [], "visual_note": ""},
+            {"id": "N2", "label": "Inspect Red Flags", "kind": "decision", "group_id": "", "order": 2, "color": "", "details": [], "visual_note": ""},
+            {"id": "N3", "label": "Docling XML", "kind": "process", "group_id": "", "order": 3, "color": "", "details": [], "visual_note": ""},
+            {"id": "N4", "label": "PaddleOCR-VL", "kind": "process", "group_id": "", "order": 4, "color": "", "details": [], "visual_note": ""}
+          ],
+          "edges": [
+            {"source": "N1", "target": "N2", "label": "", "style": "solid", "direction": "uni", "color": "", "order": 1},
+            {"source": "N2", "target": "N3", "label": "Clean", "style": "solid", "direction": "uni", "color": "", "order": 2},
+            {"source": "N2", "target": "N4", "label": "PDF / Red-flagged", "style": "solid", "direction": "uni", "color": "", "order": 3}
+          ],
+          "legend": [],
+          "notes": []
+        },
+        "infographic": null,
+        "mxgraph_xml": null
+      },
+      "provenance": {
+        "page_no": 2,
+        "page_end": null,
+        "bbox": [120, 140, 1520, 720],
+        "source_backend": "pdf_paddle",
+        "source_label": "image",
+        "source_id": "6"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0008",
+      "order": 8,
+      "type": "figure",
+      "heading_path": ["1. Hybrid Parsing Architecture", "1.3 Latency Chart"],
+      "text": "",
+      "payload": {
+        "caption": "Figure 2: Average latency per page by backend.",
+        "image_path": "images/fig_002.png",
+        "ocr_text": "Latency (s/page) Docling XML 0.12 PaddleOCR-VL 1.45"
+      },
+      "enrichment": {
+        "image_type": "chart",
+        "description": "Docling XML averages 0.12 s/page compared to 1.45 s/page for PaddleOCR-VL.",
+        "charts": [
+          {
+            "chart_type": "bar",
+            "title": "Average Latency per Page",
+            "x_label": "Backend",
+            "y_label": "Latency",
+            "y2_label": "",
+            "unit": "s/page",
+            "labels": ["Docling XML", "PaddleOCR-VL"],
+            "series": [
+              {"name": "Avg Latency", "unit": "s/page", "values": ["0.12", "1.45"]}
+            ],
+            "notes": []
+          }
+        ],
+        "diagram": null,
+        "infographic": null,
+        "mxgraph_xml": null
+      },
+      "provenance": {
+        "page_no": 2,
+        "page_end": null,
+        "bbox": [120, 760, 1520, 1300],
+        "source_backend": "pdf_paddle",
+        "source_label": "chart",
+        "source_id": "7"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0009",
+      "order": 9,
+      "type": "code",
+      "heading_path": ["1. Hybrid Parsing Architecture", "1.3 Latency Chart"],
+      "text": "res = normalize('inputs/report.docx')\ninspected = inspect(res.output_path)",
+      "payload": {
+        "language": "python"
+      },
+      "enrichment": null,
+      "provenance": {
+        "page_no": 2,
+        "page_end": null,
+        "bbox": [120, 1340, 1520, 1480],
+        "source_backend": "pdf_paddle",
+        "source_label": "algorithm",
+        "source_id": "8"
+      },
+      "include_in_markdown": true
+    },
+    {
+      "id": "b_0010",
+      "order": 10,
+      "type": "footer",
+      "heading_path": [],
+      "text": "2",
+      "payload": {},
+      "enrichment": null,
+      "provenance": {
+        "page_no": 2,
+        "page_end": null,
+        "bbox": [780, 2240, 860, 2290],
+        "source_backend": "pdf_paddle",
+        "source_label": "number",
+        "source_id": "9"
+      },
+      "include_in_markdown": false
+    }
+  ]
+}
