@@ -776,6 +776,83 @@ def test_non_technical_page_skips_assets_and_nearby_labels_use_padding(tmp_path)
     assert "Pin A" in md and "sample_p002_fig01.png" in md
 
 
+def test_container_blocks_skipped_and_layout_retries_with_higher_budget(
+    tmp_path, mock_runner
+):
+    calls = []
+
+    def respond(prompt, _image, payload):
+        calls.append((prompt, payload["max_tokens"]))
+        if prompt == "Layout Detection:":
+            if payload["max_tokens"] == 2048:
+                return _tag("text", (10, 10, 200, 50)), "length"
+            return (
+                _tag("list", (10, 10, 900, 400))
+                + _tag("text", (20, 20, 800, 100))
+                + _tag("equation_block", (10, 450, 900, 600))
+                + _tag("equation", (20, 460, 800, 590))
+            ), "stop"
+        if prompt == "Formula Recognition:":
+            return r"$$x+1$$", "stop"
+        return "Item one", "stop"
+
+    source = _pdf(tmp_path, "Item one")
+    ir = PdfAdapter(mock_runner(respond), extract_diagrams=False).parse(source)
+    assert calls[:2] == [("Layout Detection:", 2048), ("Layout Detection:", 6144)]
+    assert calls.count(("Text Recognition:", 256)) == 1
+    assert [element.type for element in ir.elements] == ["text", "formula"]
+
+
+def test_callout_headings_and_header_toc_detection(tmp_path):
+    source = _pdf(tmp_path, "TOC", "Body")
+    plans = iter(
+        [
+            [VlmBlock("header", (10.0, 2.0, 80.0, 14.0), "もくじ")],
+            [
+                VlmBlock("title", (10.0, 45.0, 100.0, 60.0), "-▲警告"),
+                VlmBlock("text", (10.0, 65.0, 180.0, 85.0), "安全に運転してください。"),
+                VlmBlock("title", (10.0, 95.0, 100.0, 110.0), "▲注意"),
+                VlmBlock("text", (10.0, 115.0, 180.0, 135.0), "高温に注意。"),
+            ],
+        ]
+    )
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return next(plans)
+
+    ir = PdfAdapter(Runner(), extract_diagrams=False).parse(source)
+    assert ir.metadata.pages[0]["is_non_technical_page"] is True
+    callouts = [e for e in ir.elements if e.type == "callout"]
+    assert [(c.metadata["callout_kind"], c.text) for c in callouts] == [
+        ("警告", "警告"),
+        ("注意", "注意"),
+    ]
+    md = ir_to_markdown(ir)
+    assert "> **警告**" in md and "> **注意**" in md
+
+
+def test_symbol_font_text_layer_does_not_overwrite_cjk_callout_badge(tmp_path):
+    builder = PdfBuilder()
+    page = builder.new_page(200, 200)
+    page.insert_text((20, 45), "q", fontsize=14)
+    page.insert_text((20, 95), "---", fontsize=14)
+    source = builder.save(tmp_path / "badge.pdf")
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return [
+                VlmBlock("title", (10.0, 25.0, 100.0, 55.0), "警告"),
+                VlmBlock("title", (10.0, 75.0, 100.0, 105.0), "注意"),
+            ]
+
+    ir = PdfAdapter(Runner(), extract_diagrams=False).parse(source)
+    assert [(e.type, e.metadata.get("callout_kind")) for e in ir.elements] == [
+        ("callout", "警告"),
+        ("callout", "注意"),
+    ]
+
+
 def test_asset_cleanup_matches_document_stem_literally(tmp_path):
     source = _pdf(tmp_path, "TOC").rename(tmp_path / "guide[1].pdf")
     assets = tmp_path / "assets"

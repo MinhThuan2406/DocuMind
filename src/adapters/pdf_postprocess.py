@@ -13,7 +13,12 @@ from src.adapters.vlm_content import (
 )
 from src.models import Element, Table
 
-_CALLOUT = re.compile(r"^(危険|警告|注意|要点|注記|参考)(?=$|[\s:：]|[ぁ-龯])")
+_CALLOUT = re.compile(
+    r"^[\s\-–—▲△⚠・【\[]*(危険|警告|注意|要点|注記|参考)(?=$|[\s:：\-–—】\]]|[ぁ-龯])"
+)
+_CALLOUT_HEADING = re.compile(
+    r"^[\s\-–—▲△⚠!！・【\[]*(危険|警告|注意|要点|注記|参考)[\s\-–—:：!！】\]]*$"
+)
 _LIST = re.compile(r"^(?:[•●・▪◦‣]\s*|[-+*]\s+|\d+[.)]\s*(?=[^\d\s]))")
 _HEADING = re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s+|^第\d+[章節]|^\(\d+\)")
 _SECTION_ID = re.compile(r"\b[A-Z]{2,}\d{4,}\b")
@@ -31,9 +36,17 @@ def classify_text(elements: list[Element]) -> None:
     body_font = median(fonts) if fonts else 0.0
     for element in elements:
         text = element.text
-        if element.type in ("text", "callout") and (callout := _CALLOUT.match(text)):
+        if element.type in ("section_header", "title") and (
+            callout := _CALLOUT_HEADING.fullmatch(text)
+        ):
             element.type = "callout"
-            element.metadata["callout_kind"] = callout[0]
+            element.metadata["callout_kind"] = callout[1]
+            element.metadata.pop("heading_level", None)
+            element.text = callout[1]
+        elif element.type in ("text", "callout") and (callout := _CALLOUT.match(text)):
+            element.type = "callout"
+            element.metadata["callout_kind"] = callout[1]
+            element.text = callout[1] + text[callout.end() :]
         elif element.type == "list_item" or (
             element.type == "text" and _LIST.match(text)
         ):
@@ -57,9 +70,11 @@ def tag_furniture(elements: list[Element], pages: dict[int, dict]) -> None:
     candidates = []
     for element in elements:
         page = pages[element.page]
+        if element.type in {"title", "section_header", "page_header"} and re.fullmatch(
+            r"(?:目次|もくじ|メモ)", element.text
+        ):
+            page["is_non_technical_page"] = True
         if element.type in {"title", "section_header"}:
-            if re.fullmatch(r"(?:目次|もくじ|メモ)", element.text):
-                page["is_non_technical_page"] = True
             continue
         if element.type not in _TEXT_FURNITURE or not element.text:
             continue

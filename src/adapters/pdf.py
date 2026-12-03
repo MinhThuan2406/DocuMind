@@ -96,6 +96,7 @@ _DIRECT = {
     "page_header",
     "page_footer",
 }
+_CONTAINER_LABELS = {"list", "equation_block", "image_block"}
 _FORMULAS = {"formula", "equation", "interline_equation", "equation_block"}
 _CROSSCHECK_TYPES = {"text", "section_header", "title", "list_item", "caption"}
 _WARNING_MESSAGES = {
@@ -157,11 +158,12 @@ def _clean_native(words: Sequence[Word], *, vertical: bool = False) -> str:
     if any(not word.upright for word in words):
         return ""
     lines = extract_raw_line_segments(words)
-    return normalize_text(
+    result = normalize_text(
         "\n".join(
             " ".join(word.text for _, group in line for word in group) for line in lines
         )
     )
+    return result if any(char.isalnum() for char in result) else ""
 
 
 def _edit_distance(left: str, right: str) -> int:
@@ -199,6 +201,11 @@ def _enrich(element: Element, words: Sequence[Word], raw: str) -> bool:
     if not native:
         return False
     left, right = ("".join(text.split()) for text in (normalize_text(raw), native))
+    if _CJK.search(left) and (
+        not _CJK.search(right)
+        or (len(left) <= 4 and len(_CJK.findall(right)) < len(_CJK.findall(left)))
+    ):
+        return False
     if _edit_distance(left, right) / max(len(left), len(right), 1) <= 0.15:
         return False
     element.metadata["vlm_raw_text"] = raw
@@ -520,6 +527,8 @@ class PdfAdapter(BaseDocumentAdapter):
 
                     page_elements = []
                     for block in blocks:
+                        if block.label in _CONTAINER_LABELS and not block.text.strip():
+                            continue
                         box = _bounded(block.bbox, size)
                         ref = SourceRef(
                             file=source.name, page=unit.number, bbox=list(box)

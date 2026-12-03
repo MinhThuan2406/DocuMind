@@ -26,8 +26,9 @@ _REPEATED_TEXT = re.compile(r"(.{6,}?)\1{3,}")
 _ROWS = re.compile(r"<tr\b[^>]*>.*?</tr\s*>", re.IGNORECASE | re.DOTALL)
 _OTSL_ROWS = re.compile(r".*?<nl>", re.DOTALL)
 _BOX_TOKEN = re.compile(r"(?<=<\|box_start\|>)([^<]+)(?=<\|box_end\|>)")
-_FORMULA_LABELS = {"equation", "interline_equation", "equation_block", "formula"}
-_IMAGE_LABELS = {"image", "image_block", "picture", "figure", "unknown"}
+_CONTAINER_LABELS = {"list", "equation_block", "image_block"}
+_FORMULA_LABELS = {"equation", "interline_equation", "formula"}
+_IMAGE_LABELS = {"image", "picture", "figure", "unknown"}
 _LAYOUT_SIZE = (1036, 1036)
 
 
@@ -329,7 +330,9 @@ class SangforVlmRunner:
             image.save(buffer, format="PNG")
             encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
         limit = (
-            self.config.step1_timeout_sec
+            self.config.page_timeout_sec
+            if prompt_key == "[layout]" and max_tokens > 2048
+            else self.config.step1_timeout_sec
             if prompt_key == "[layout]"
             else self.config.step2_crop_timeout_sec
         )
@@ -420,7 +423,7 @@ class SangforVlmRunner:
     ) -> VlmBlock:
         label, box = layout.label, layout.bbox
         points = _points(box, page_size)
-        if label in _IMAGE_LABELS:
+        if label in _IMAGE_LABELS or label in _CONTAINER_LABELS:
             return VlmBlock(label, points)
         crop = _pixel_crop(image, box, layout.angle)
         area = (box[2] - box[0]) * (box[3] - box[1])
@@ -519,18 +522,33 @@ class SangforVlmRunner:
             raise ValueError("Page dimensions must be finite and positive")
         deadline = monotonic() + self.config.page_timeout_sec
         image = _rgb(image)
+        layout_image = image.resize(_LAYOUT_SIZE, Image.Resampling.BICUBIC)
         layout = self._complete(
-            image.resize(_LAYOUT_SIZE, Image.Resampling.BICUBIC),
+            layout_image,
             "[layout]",
             deadline=deadline,
             penalty=1.0,
             max_tokens=2048,
         )
         if layout.finish_reason == "length":
-            raise VlmError("VLM layout exceeded its token budget")
+            layout = self._complete(
+                layout_image,
+                "[layout]",
+                deadline=deadline,
+                penalty=1.0,
+                max_tokens=6144,
+            )
         blocks = _parse_layout(layout.text)
-        if not blocks and (layout.text.strip() or preflight is not None):
-            raise VlmError("VLM returned no valid layout blocks")
+        if not blocks and (
+            layout.finish_reason == "length"
+            or layout.text.strip()
+            or preflight is not None
+        ):
+            raise VlmError(
+                "VLM layout exceeded its token budget"
+                if layout.finish_reason == "length"
+                else "VLM returned no valid layout blocks"
+            )
         futures = [
             executor.submit(
                 self._recognize,
