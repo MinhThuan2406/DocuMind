@@ -15,6 +15,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+.ruff_cache/
 
 # Frontend / Node
 node_modules/
@@ -26,3 +27,13 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local / Agent / Project folders
+.agent/
+.playwright-mcp/
+datasets/
+diagrams/
+docs/
+feat/
+outputs/
+
