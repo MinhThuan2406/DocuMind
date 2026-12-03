@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-ImageType = Literal["picture", "chart", "diagram_json", "diagram_xml"]
+ImageType = Literal["picture", "table", "formula", "chart", "diagram_json", "diagram_xml"]
 
 
 class Analysis(BaseModel):
@@ -22,6 +22,8 @@ class Analysis(BaseModel):
     component_styles: list[str] = Field(default_factory=list, description="Shapes/kinds (decision diamond, cylinder, visual icon) or chart type details")
     color_palette: list[str] = Field(default_factory=list, description="Meaningful colors used for boxes, headers, or arrows and what they highlight")
     extracted_text: str = Field(default="", description="Verbatim text visible inside a 'picture' (screenshot, poster, sign), else empty")
+    table_html: str = Field(default="", description="Clean semantic HTML `<table>...</table>` (preserving `<th>`, `rowspan`, `colspan`) ONLY when image_type == 'table', else empty")
+    formula_latex: str = Field(default="", description="Pure LaTeX expression (without surrounding `$` or `$$`) ONLY when image_type == 'formula', else empty")
 
 
 class ChartSeries(BaseModel):
@@ -106,6 +108,14 @@ class ImageEnrichment(BaseModel):
     extracted_text: str = Field(
         default="",
         description="Verbatim text visible inside a 'picture' (e.g. screenshot, poster, sign, text slide), else empty",
+    )
+    table_html: str = Field(
+        default="",
+        description="Populate ONLY when image_type == 'table': clean semantic HTML `<table>...</table>`",
+    )
+    formula_latex: str = Field(
+        default="",
+        description="Populate ONLY when image_type == 'formula': pure LaTeX expression without surrounding `$`",
     )
     charts: list[ChartData] = Field(
         default_factory=list,

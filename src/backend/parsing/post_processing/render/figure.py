@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
+
+from backend.parsing.post_processing.render.table import render_table
 
 RenderMode = Literal["index", "preview"]
 
@@ -135,6 +138,30 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
 
     itype = enrichment.get("image_type", "picture")
     desc = (enrichment.get("description") or "").strip()
+
+    if itype == "table":
+        tbl_html = (enrichment.get("table_html") or "").strip()
+        if tbl_html:
+            has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
+            return render_table(
+                {"caption": caption, "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
+                {"description": desc} if desc else None,
+                mode,
+            )
+        return f"![{caption}]({img_path})" if (mode == "preview" and img_path) else desc
+
+    if itype == "formula":
+        latex = re.sub(r"\\label\{[^}]*\}", "", (enrichment.get("formula_latex") or "").strip()).strip()
+        if latex:
+            if mode == "index":
+                if caption:
+                    parts.append(f"**{caption}**")
+                if desc:
+                    parts.append(desc)
+                parts.append(f"$$\n{latex}\n$$")
+                return "\n\n".join(parts)
+            return f"$$\n{latex}\n$$"
+        return f"![{caption}]({img_path})" if (mode == "preview" and img_path) else desc
 
     if mode == "index":
         if caption:
