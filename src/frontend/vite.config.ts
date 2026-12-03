@@ -9,6 +9,8 @@ function pdfjsAssetsPlugin(): Plugin {
   const mounts = [
     { prefix: "/pdfjs/cmaps/", dir: path.join(pdfjsRoot, "cmaps") },
     { prefix: "/pdfjs/standard_fonts/", dir: path.join(pdfjsRoot, "standard_fonts") },
+    { prefix: "/pdfjs/wasm/", dir: path.join(pdfjsRoot, "wasm") },
+    { prefix: "/pdfjs/iccs/", dir: path.join(pdfjsRoot, "iccs") },
   ];
 
   return {
@@ -21,7 +23,14 @@ function pdfjsAssetsPlugin(): Plugin {
         const rel = path.basename(decodeURIComponent(urlPath.slice(match.prefix.length)));
         const filePath = path.join(match.dir, rel);
         if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return next();
-        res.setHeader("Content-Type", "application/octet-stream");
+        const ext = path.extname(filePath).toLowerCase();
+        const mime =
+          ext === ".wasm"
+            ? "application/wasm"
+            : ext === ".js" || ext === ".mjs"
+              ? "application/javascript"
+              : "application/octet-stream";
+        res.setHeader("Content-Type", mime);
         fs.createReadStream(filePath).pipe(res);
       });
     },
@@ -45,6 +54,9 @@ export default defineConfig(({ mode }) => {
     server: {
       host: "0.0.0.0",
       port: 5173,
+      ...(process.env.CHOKIDAR_USEPOLLING === "true"
+        ? { watch: { usePolling: true, interval: 500 } }
+        : {}),
       proxy: {
         "/api": {
           target: apiTarget,

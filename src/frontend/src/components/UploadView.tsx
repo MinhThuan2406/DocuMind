@@ -27,8 +27,8 @@ interface UploadViewProps {
 const ACCEPTED =
   ".pdf,.docx,.pptx,.xlsx,.doc,.ppt,.xls,.odt,.odp,.ods,.rtf,.csv,.tsv,.txt,.md,.html,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff";
 
-function FormatIcon({ filename }: { filename: string }) {
-  const lower = filename.toLowerCase();
+function FormatIcon({ filename }: { filename?: string | null }) {
+  const lower = (filename ?? "").toLowerCase();
   if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".ods") || lower.endsWith(".csv")) {
     return <FileSpreadsheet className="h-4 w-4 text-[#27934a]" />;
   }
@@ -88,7 +88,7 @@ export function UploadView({
 }: UploadViewProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [doEnrich, setDoEnrich] = useState(true);
+  const [doEnrich, setDoEnrich] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -185,7 +185,7 @@ export function UploadView({
               />
               <span className="font-medium">Gemini VLM Enrichment</span>
               <span className="text-[#777777]">
-                (uncheck for fast parse without Gemini API quota)
+                (optional — enable to enrich tables, charts & diagrams via Gemini API)
               </span>
             </label>
 
@@ -234,7 +234,9 @@ export function UploadView({
           ) : (
             <div className="divide-y divide-[#e7e7e7]">
               {documents.map((doc) => {
-                const lastLog = doc.logs[doc.logs.length - 1];
+                const logs = doc.logs ?? [];
+                const redFlags = doc.red_flags ?? [];
+                const lastLog = logs[logs.length - 1];
                 const isExpanded = Boolean(expandedLogs[doc.doc_id]);
                 const latencySec =
                   doc.metrics?.total_latency_ms !== undefined
@@ -248,15 +250,15 @@ export function UploadView({
                     <div className="flex flex-wrap items-center justify-between gap-4">
                       <div className="flex min-w-[240px] flex-1 items-start gap-3">
                         <div className="mt-0.5">
-                          <FormatIcon filename={doc.filename} />
+                          <FormatIcon filename={doc.filename || doc.doc_id} />
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="truncate text-xs font-semibold text-[#171717]">
-                              {doc.filename}
+                              {doc.filename || doc.doc_id}
                             </span>
                             <StatusPill status={doc.status === "processing" ? doc.stage : doc.status} compact />
-                            {doc.red_flags.map((flag) => (
+                            {redFlags.map((flag) => (
                               <span
                                 key={flag}
                                 className="rounded bg-[#fff7ea] px-1.5 py-0.5 text-[10px] font-medium text-[#b87108]"
@@ -290,7 +292,7 @@ export function UploadView({
                           </div>
                         )}
 
-                        {doc.logs.length > 0 && (
+                        {logs.length > 0 && (
                           <button
                             type="button"
                             onClick={() =>
@@ -302,7 +304,7 @@ export function UploadView({
                             className="inline-flex items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2 py-1 text-[11px] text-[#777777] hover:bg-[#f7f7f8] hover:text-[#171717]"
                             title="Toggle pipeline logs"
                           >
-                            <span>Logs ({doc.logs.length})</span>
+                            <span>Logs ({logs.length})</span>
                             {isExpanded ? (
                               <ChevronUp className="h-3 w-3" />
                             ) : (
@@ -370,8 +372,8 @@ export function UploadView({
                           </div>
                         )}
                         <div className="max-h-56 space-y-1 overflow-y-auto font-mono text-[11px] text-[#333333]">
-                          {doc.logs.map((entry, idx) => {
-                            const prevTs = idx > 0 ? Date.parse(doc.logs[idx - 1].ts) : NaN;
+                          {logs.map((entry, idx) => {
+                            const prevTs = idx > 0 ? Date.parse(logs[idx - 1].ts) : NaN;
                             const curTs = Date.parse(entry.ts);
                             const timeLabel = Number.isNaN(curTs)
                               ? ""

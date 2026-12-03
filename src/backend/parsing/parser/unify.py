@@ -321,6 +321,46 @@ def _crop_pdf_figure(
     return f"imgs/{fname}"
 
 
+_HEADING_LABELS = {"doc_title", "paragraph_title", "title", "section_title"}
+
+
+def _fix_local_heading_order(res_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Bubble inverted headings above immediately preceding overlapping blocks that sit geometrically below them.
+
+    Fixes local reading-order inversions (e.g. `paragraph -> subheading -> heading` within the same column)
+    without disturbing multi-column left-to-right flow.
+    """
+    items = list(res_list)
+    for i in range(1, len(items)):
+        cur = items[i]
+        lbl = (cur.get("block_label") or "").strip().lower()
+        cb = cur.get("block_bbox")
+        if lbl not in _HEADING_LABELS or not isinstance(cb, (list, tuple)) or len(cb) != 4:
+            continue
+        cx1, cy1, cx2, cy2 = (float(v) for v in cb)
+        cw = max(1.0, cx2 - cx1)
+        ch = max(1.0, cy2 - cy1)
+        max_gap = max(180.0, 4.0 * ch)
+
+        j = i
+        while j > 0:
+            prev = items[j - 1]
+            pb = prev.get("block_bbox")
+            if not isinstance(pb, (list, tuple)) or len(pb) != 4:
+                break
+            px1, py1, px2, py2 = (float(v) for v in pb)
+            pw = max(1.0, px2 - px1)
+            overlap_x = min(cx2, px2) - max(cx1, px1)
+            overlap_ratio = overlap_x / min(cw, pw)
+            # Only bubble if horizontally overlapping in same column/span AND strictly above prev within local gap
+            if overlap_ratio >= 0.30 and cy2 <= py1 + 8.0 and (py1 - cy2) <= max_gap:
+                items[j - 1], items[j] = items[j], items[j - 1]
+                j -= 1
+            else:
+                break
+    return items
+
+
 def from_paddle(
     pages_raw: list[dict[str, Any]] | str | Path,
     *,
@@ -357,9 +397,11 @@ def from_paddle(
             page_w = page.get("width")
             page_h = page.get("height")
             pages_meta.append({"page_no": page_no, "width": page_w, "height": page_h})
-            res_list = sorted(
-                page.get("parsing_res_list") or [],
-                key=lambda b: (b.get("block_order") if b.get("block_order") is not None else 10**9, b.get("block_id", 0)),
+            res_list = _fix_local_heading_order(
+                sorted(
+                    page.get("parsing_res_list") or [],
+                    key=lambda b: (b.get("block_order") if b.get("block_order") is not None else 10**9, b.get("block_id", 0)),
+                )
             )
             for blk in res_list:
                 lbl = (blk.get("block_label") or "text").strip()

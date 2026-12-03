@@ -26,9 +26,10 @@ type InspectorTab = "markdown" | "json" | "assets";
 type MarkdownMode = "preview" | "index";
 type MarkdownView = "blocks" | "full" | "raw";
 
-function getExt(filename: string): string {
-  const idx = filename.lastIndexOf(".");
-  return idx >= 0 ? filename.slice(idx + 1).toLowerCase() : "file";
+function getExt(filename?: string | null): string {
+  const name = filename ?? "";
+  const idx = name.lastIndexOf(".");
+  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "file";
 }
 
 function downloadText(filename: string, text: string, mime = "text/plain;charset=utf-8") {
@@ -61,15 +62,17 @@ export function ParsingReviewView({
   } | null>(null);
   const [fullMdLoading, setFullMdLoading] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
+  const [showExcluded, setShowExcluded] = useState(false);
   const [activePage, setActivePage] = useState(1);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
   const [jsonSearch, setJsonSearch] = useState("");
 
   const filteredDocs = useMemo(() => {
     return documents.filter((d) => {
-      const ext = getExt(d.filename);
+      const name = d.filename || d.doc_id || "";
+      const ext = getExt(name);
       if (typeFilter !== "all" && ext !== typeFilter) return false;
-      if (search && !d.filename.toLowerCase().includes(search.toLowerCase())) {
+      if (search && !name.toLowerCase().includes(search.toLowerCase())) {
         return false;
       }
       return true;
@@ -174,13 +177,21 @@ export function ParsingReviewView({
     }, 50);
   };
 
+  const excludedCount = useMemo(() => {
+    if (!payload?.blocks) return 0;
+    return payload.blocks.filter((b) => b.include_in_markdown === false).length;
+  }, [payload]);
+
   const visibleBlocks = useMemo(() => {
     if (!payload?.blocks) return [];
     return payload.blocks.filter((b) => {
+      if (b.include_in_markdown === false) {
+        return showExcluded && Boolean((b.text ?? "").trim());
+      }
       const content = b.markdown?.[mdMode] ?? b.text ?? "";
       return content.trim().length > 0;
     });
-  }, [payload, mdMode]);
+  }, [payload, mdMode, showExcluded]);
 
   const fullMdContent = useMemo(() => {
     if (effectiveDocId && fullMdCache?.docId === effectiveDocId && fullMdCache[mdMode] !== undefined) {
@@ -212,7 +223,7 @@ export function ParsingReviewView({
 
   const imageAssets = useMemo(() => {
     if (!currentDoc) return [];
-    return currentDoc.output_files
+    return (currentDoc.output_files ?? [])
       .filter((f) => /\.(png|jpe?g|webp|svg)$/i.test(f))
       .map((f) => ({
         name: f,
@@ -358,7 +369,7 @@ export function ParsingReviewView({
               sourceUrl={currentDoc.source_url}
               filename={currentDoc.filename}
               pages={payload.pages ?? []}
-              blocks={payload.blocks ?? []}
+              blocks={visibleBlocks}
               activePage={activePage}
               onPageChange={setActivePage}
               highlightedBlockId={highlightedBlockId}
@@ -542,12 +553,28 @@ export function ParsingReviewView({
                   )
                 ) : (
                   <div className="space-y-2">
-                    <p className="text-[11px] text-[#777777]">
-                      Click any block to jump to its source region in the PDF viewer ({visibleBlocks.length} blocks).
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#777777]">
+                      <span>
+                        Click any block to jump to its source region ({visibleBlocks.length} blocks).
+                      </span>
+                      {excludedCount > 0 && (
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#777777] hover:text-[#171717]">
+                          <input
+                            type="checkbox"
+                            checked={showExcluded}
+                            onChange={(e) => setShowExcluded(e.target.checked)}
+                            className="h-3 w-3 rounded accent-[#7b35d8]"
+                          />
+                          <span>Show header/footer ({excludedCount})</span>
+                        </label>
+                      )}
+                    </div>
                     {visibleBlocks.map((block) => {
                       const isSelected = block.id === highlightedBlockId;
-                      const mdText = block.markdown?.[mdMode] ?? block.text ?? "";
+                      const isExcluded = block.include_in_markdown === false;
+                      const mdText = isExcluded
+                        ? (block.text ?? "")
+                        : (block.markdown?.[mdMode] ?? block.text ?? "");
                       const pageNo = block.provenance?.page_no;
                       return (
                         <div
@@ -557,13 +584,22 @@ export function ParsingReviewView({
                           className={`cursor-pointer rounded-lg border p-2.5 text-xs transition-all ${
                             isSelected
                               ? "border-[#7b35d8] bg-[#f3ecfc]/50 ring-1 ring-[#7b35d8]"
-                              : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
+                              : isExcluded
+                                ? "border-dashed border-[#dcdcdc] bg-[#f7f7f8]/70 opacity-75 hover:opacity-100"
+                                : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
                           }`}
                         >
                           <div className="mb-1 flex items-center justify-between text-[10px] text-[#777777]">
-                            <span className="font-semibold uppercase tracking-wide">
-                              {block.type}
-                              {pageNo ? ` · p.${pageNo}` : ""}
+                            <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide">
+                              <span>
+                                {block.type}
+                                {pageNo ? ` · p.${pageNo}` : ""}
+                              </span>
+                              {isExcluded && (
+                                <span className="rounded bg-[#e7e7e7] px-1 py-0.2 text-[9px] font-medium normal-case text-[#555555]">
+                                  excluded from MD
+                                </span>
+                              )}
                             </span>
                             <span className="font-mono text-[10px]">{block.id}</span>
                           </div>

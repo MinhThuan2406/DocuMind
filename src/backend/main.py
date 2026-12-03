@@ -151,7 +151,9 @@ def _decorate_record(rec: dict[str, Any]) -> dict[str, Any]:
         pdf_url = None
     return {
         **rec,
-        "stage": rec.get("stage") or rec.get("status"),
+        "filename": rec.get("filename") or saved_input or doc_id,
+        "red_flags": rec.get("red_flags") or [],
+        "stage": rec.get("stage") or rec.get("status") or "unknown",
         "logs": rec.get("logs") or [],
         "metrics": rec.get("metrics"),
         "source_url": source_url,
@@ -321,21 +323,58 @@ def get_unified_json(doc_id: str, request: Request) -> dict[str, Any]:
     return data
 
 
-@app.get("/api/documents/{doc_id}/pdf-bytes")
-def get_pdf_bytes(doc_id: str) -> FileResponse:
-    """Serve PDF as octet-stream for pdf.js viewer so browser download managers (e.g. IDM) do not hijack it with 204."""
+def _resolve_pdf_path(doc_id: str) -> Path:
     rec = _sync_registry().get(doc_id)
     if not rec:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
     rendered_pdf = OUTPUTS_DIR / doc_id / f"{doc_id}.pdf"
     if rendered_pdf.exists():
-        return FileResponse(rendered_pdf, media_type="application/octet-stream")
+        return rendered_pdf
     saved_input = rec.get("saved_input")
     if saved_input and saved_input.lower().endswith(".pdf"):
         inp_path = INPUTS_DIR / saved_input
         if inp_path.exists():
-            return FileResponse(inp_path, media_type="application/octet-stream")
+            return inp_path
     raise HTTPException(status_code=404, detail=f"PDF not available for '{doc_id}'")
+
+
+@app.get("/api/documents/{doc_id}/pdf-bytes")
+def get_pdf_bytes(doc_id: str) -> FileResponse:
+    """Serve PDF as octet-stream for pdf.js viewer so browser download managers (e.g. IDM) do not hijack it with 204."""
+    return FileResponse(_resolve_pdf_path(doc_id), media_type="application/octet-stream")
+
+
+@app.get("/api/documents/{doc_id}/pages/{page_no}")
+def get_pdf_page_image(doc_id: str, page_no: int, scale: float = 2.0) -> FileResponse:
+    """Render a PDF page to PNG via pypdfium2 (Chromium PDFium) with on-disk cache for 100% CJK/CCITT/JBIG2 fidelity."""
+    import pypdfium2 as pdfium
+
+    if page_no < 1:
+        raise HTTPException(status_code=400, detail="page_no must be >= 1")
+    clamped_scale = max(0.5, min(3.0, float(scale)))
+    pdf_path = _resolve_pdf_path(doc_id)
+
+    cache_dir = OUTPUTS_DIR / doc_id / "_pages"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"p{page_no:04d}_{int(round(clamped_scale * 100))}.png"
+
+    if not cache_path.exists():
+        doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            if page_no > len(doc):
+                raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(doc)})")
+            pil_img = doc[page_no - 1].render(scale=clamped_scale).to_pil()
+            tmp_path = cache_path.with_suffix(".tmp.png")
+            pil_img.save(tmp_path, format="PNG")
+            tmp_path.replace(cache_path)
+        finally:
+            doc.close()
+
+    return FileResponse(
+        cache_path,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @app.delete("/api/documents/{doc_id}")

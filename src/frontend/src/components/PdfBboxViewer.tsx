@@ -10,14 +10,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import * as pdfjsLib from "pdfjs-dist";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { UnifiedBlock, UnifiedPage } from "../types/ir";
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  "pdfjs-dist/build/pdf.worker.min.mjs",
-  import.meta.url,
-).toString();
 
 interface PdfBboxViewerProps {
   docId: string;
@@ -56,126 +50,22 @@ export function PdfBboxViewer({
   onSelectBlock,
 }: PdfBboxViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
-  const [pdfNumPages, setPdfNumPages] = useState<number>(0);
-  const [pdfError, setPdfError] = useState<string | null>(null);
-  const [pdfLoading, setPdfLoading] = useState<boolean>(false);
-  const [zoom, setZoom] = useState(75);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [zoom, setZoom] = useState(55);
   const [rotation, setRotation] = useState(0);
   const [showBbox, setShowBbox] = useState(true);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
-  const totalPages = Math.max(1, pdfNumPages || pages.length || 1);
-
-  const handleFitWidth = async () => {
-    if (!pdfDoc || !containerRef.current) return;
-    const clampedPage = Math.min(Math.max(1, activePage), pdfDoc.numPages);
-    const page = await pdfDoc.getPage(clampedPage);
-    const vp = page.getViewport({ scale: 1.25, rotation });
-    const availW = Math.max(200, containerRef.current.clientWidth - 64);
-    const fitPct = Math.round((availW / vp.width) * 100);
-    setZoom(Math.min(250, Math.max(15, fitPct)));
-  };
-
-  // Load PDF document as ArrayBuffer via octet-stream endpoint (avoids IDM 204 hijack)
-  useEffect(() => {
-    if (!pdfUrl) {
-      setPdfDoc(null);
-      setPdfNumPages(0);
-      setPdfError(null);
-      return;
-    }
-
-    let cancelled = false;
-    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
-    const controller = new AbortController();
-    setPdfLoading(true);
-    setPdfError(null);
-
-    const streamUrl = `/api/documents/${encodeURIComponent(docId)}/pdf-bytes`;
-
-    fetch(streamUrl, { signal: controller.signal, cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} while loading PDF`);
-        }
-        return res.arrayBuffer();
-      })
-      .then((buf) => {
-        if (cancelled) return;
-        loadingTask = pdfjsLib.getDocument({
-          data: new Uint8Array(buf),
-          cMapUrl: "/pdfjs/cmaps/",
-          cMapPacked: true,
-          standardFontDataUrl: "/pdfjs/standard_fonts/",
-        });
-        return loadingTask.promise;
-      })
-      .then((doc) => {
-        if (!doc || cancelled) return;
-        setPdfDoc(doc);
-        setPdfNumPages(doc.numPages);
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if ((err as { name?: string })?.name === "AbortError") return;
-        setPdfError(err instanceof Error ? err.message : String(err));
-        setPdfDoc(null);
-      })
-      .finally(() => {
-        if (!cancelled) setPdfLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-      void loadingTask?.destroy();
-    };
-  }, [docId, pdfUrl]);
-
-  // Render active page to canvas
-  useEffect(() => {
-    if (!pdfDoc || !canvasRef.current) return;
-    const clampedPage = Math.min(Math.max(1, activePage), pdfDoc.numPages);
-
-    let cancelled = false;
-    let renderTask: pdfjsLib.RenderTask | null = null;
-
-    pdfDoc
-      .getPage(clampedPage)
-      .then((page) => {
-        if (cancelled || !canvasRef.current) return;
-        const baseScale = (zoom / 100) * 1.25;
-        const dpr = window.devicePixelRatio || 1;
-        const viewport = page.getViewport({ scale: baseScale, rotation });
-        const canvas = canvasRef.current;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-
-        canvas.width = Math.floor(viewport.width * dpr);
-        canvas.height = Math.floor(viewport.height * dpr);
-        canvas.style.width = `${Math.floor(viewport.width)}px`;
-        canvas.style.height = `${Math.floor(viewport.height)}px`;
-
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        renderTask = page.render({ canvasContext: ctx, viewport, canvas });
-        return renderTask.promise;
-      })
-      .catch((err: unknown) => {
-        if (!cancelled && (err as { name?: string })?.name !== "RenderingCancelledException") {
-          setPdfError(err instanceof Error ? err.message : String(err));
-        }
-      });
-
-    return () => {
-      cancelled = true;
-      renderTask?.cancel();
-    };
-  }, [pdfDoc, activePage, zoom, rotation]);
+  const totalPages = Math.max(1, pages.length || 1);
+  const clampedPage = Math.min(Math.max(1, activePage), totalPages);
+  const pageImageUrl = pdfUrl
+    ? `/api/documents/${encodeURIComponent(docId)}/pages/${clampedPage}?scale=2.0`
+    : null;
+  const imgError = failedUrl === pageImageUrl ? `Failed to render page ${clampedPage} of ${filename}` : null;
 
   const pageMeta = useMemo(
-    () => pages.find((p) => p.page_no === activePage) ?? pages[activePage - 1] ?? null,
-    [pages, activePage],
+    () => pages.find((p) => p.page_no === clampedPage) ?? pages[clampedPage - 1] ?? null,
+    [pages, clampedPage],
   );
 
   const pageBlocks = useMemo(
@@ -183,12 +73,20 @@ export function PdfBboxViewer({
       blocks.filter((b) => {
         const pNo = b.provenance?.page_no;
         const bbox = b.provenance?.bbox;
-        return pNo === activePage && Array.isArray(bbox) && bbox.length === 4;
+        return pNo === clampedPage && Array.isArray(bbox) && bbox.length === 4;
       }),
-    [blocks, activePage],
+    [blocks, clampedPage],
   );
 
-  if (!pdfUrl) {
+  const handleFitWidth = () => {
+    if (!containerRef.current) return;
+    const natW = imgRef.current?.naturalWidth || pageMeta?.width || 1200;
+    const availW = Math.max(240, containerRef.current.clientWidth - 64);
+    const fitPct = Math.round((availW / natW) * 100);
+    setZoom(Math.min(250, Math.max(15, fitPct)));
+  };
+
+  if (!pdfUrl || !pageImageUrl) {
     return (
       <div className="flex h-full flex-col items-center justify-center bg-[#f7f7f8] p-8 text-center">
         <FileText className="h-10 w-10 text-[#777777]" />
@@ -212,16 +110,15 @@ export function PdfBboxViewer({
     );
   }
 
+  const displayWidthPx =
+    pageMeta && pageMeta.width > 0 ? Math.round((pageMeta.width * zoom) / 100) : undefined;
+
   return (
     <div className="relative flex h-full flex-col bg-[#f7f7f8]">
       <div ref={containerRef} className="flex-1 overflow-auto p-6 pb-20">
-        {pdfLoading && !pdfDoc ? (
-          <div className="flex h-full items-center justify-center text-xs text-[#777777]">
-            Loading PDF preview...
-          </div>
-        ) : pdfError ? (
+        {imgError ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-[#d93645]">
-            <p>Failed to render PDF: {pdfError}</p>
+            <p>{imgError}</p>
             <a
               href={pdfUrl}
               target="_blank"
@@ -233,10 +130,25 @@ export function PdfBboxViewer({
           </div>
         ) : (
           <div className="mx-auto flex w-fit justify-center">
-            <div className="relative inline-block rounded-lg border border-[#e7e7e7] bg-white shadow-sm">
-              <canvas ref={canvasRef} className="block rounded-lg" />
+            <div
+              className="relative inline-block rounded-lg border border-[#e7e7e7] bg-white shadow-sm"
+              style={{
+                width: displayWidthPx ? `${displayWidthPx}px` : undefined,
+                transform: rotation ? `rotate(${rotation}deg)` : undefined,
+              }}
+            >
+              <img
+                ref={imgRef}
+                key={pageImageUrl}
+                src={pageImageUrl}
+                alt={`${filename} page ${clampedPage}`}
+                onLoad={() => setFailedUrl(null)}
+                onError={() => setFailedUrl(pageImageUrl)}
+                className="block h-auto w-full rounded-lg select-none"
+                draggable={false}
+              />
 
-              {showBbox && pageMeta && pageMeta.width > 0 && pageMeta.height > 0 && rotation % 360 === 0 && (
+              {showBbox && pageMeta && pageMeta.width > 0 && pageMeta.height > 0 && (
                 <div className="pointer-events-none absolute inset-0">
                   {pageBlocks.map((blk) => {
                     const bbox = blk.provenance?.bbox;
@@ -285,20 +197,20 @@ export function PdfBboxViewer({
         <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-[#e7e7e7] bg-white/95 px-3 py-1.5 text-xs text-[#171717] shadow-md backdrop-blur-xs">
           <button
             type="button"
-            disabled={activePage <= 1}
-            onClick={() => onPageChange(Math.max(1, activePage - 1))}
+            disabled={clampedPage <= 1}
+            onClick={() => onPageChange(Math.max(1, clampedPage - 1))}
             className="rounded-full p-1 hover:bg-[#f7f7f8] disabled:opacity-40"
             title="Previous page"
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </button>
           <span className="px-1.5 font-medium tabular-nums">
-            {activePage} / {totalPages}
+            {clampedPage} / {totalPages}
           </span>
           <button
             type="button"
-            disabled={activePage >= totalPages}
-            onClick={() => onPageChange(Math.min(totalPages, activePage + 1))}
+            disabled={clampedPage >= totalPages}
+            onClick={() => onPageChange(Math.min(totalPages, clampedPage + 1))}
             className="rounded-full p-1 hover:bg-[#f7f7f8] disabled:opacity-40"
             title="Next page"
           >
@@ -326,7 +238,7 @@ export function PdfBboxViewer({
           </button>
           <button
             type="button"
-            onClick={() => void handleFitWidth()}
+            onClick={handleFitWidth}
             className="rounded-full p-1 hover:bg-[#f7f7f8]"
             title="Fit to width"
           >
