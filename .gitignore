@@ -4,12 +4,6 @@
 !.env.example
 !*.env.example
 
-# Runtime data
-data/inputs/*
-data/outputs/*
-!data/inputs/.gitkeep
-!data/outputs/.gitkeep
-
 # Python
 __pycache__/
 *.py[cod]
