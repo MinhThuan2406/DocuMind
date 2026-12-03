@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 
-from backend.parsing.post.enrich.schema import ImageEnrichment
+from backend.parsing.post_processing.enrich.schema import ImageEnrichment
 
 
 def extract_xml(raw_text: str) -> str:

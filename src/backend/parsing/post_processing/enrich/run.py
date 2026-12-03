@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 from PIL import Image
 
-from backend.parsing.post.enrich.prompts import (
+from backend.parsing.post_processing.enrich.prompts import (
     IMAGE_STEP1_ANALYSIS_PROMPT,
     IMAGE_STEP2_JSON_PROMPT,
     IMAGE_STEP2_XML_PROMPT,
@@ -22,9 +22,9 @@ from backend.parsing.post.enrich.prompts import (
     IMAGE_STEP3_XML_REPAIR_PROMPT,
     TEXT_TABLE_PROMPT,
 )
-from backend.parsing.post.enrich.schema import Analysis, ImageEnrichment, TableEnrichment
-from backend.parsing.post.enrich.utils import json_to_mermaid, xml_to_json
-from backend.parsing.post.enrich.validate import extract_xml, validate_json, validate_xml
+from backend.parsing.post_processing.enrich.schema import Analysis, ImageEnrichment, TableEnrichment
+from backend.parsing.post_processing.enrich.utils import json_to_mermaid, xml_to_json
+from backend.parsing.post_processing.enrich.validate import extract_xml, validate_json, validate_xml
 
 _T = TypeVar("_T")
 

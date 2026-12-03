@@ -6,7 +6,7 @@ import html
 import re
 import xml.etree.ElementTree as ET
 
-from backend.parsing.post.enrich.schema import (
+from backend.parsing.post_processing.enrich.schema import (
     ChartData,
     DiagramData,
     DiagramEdge,

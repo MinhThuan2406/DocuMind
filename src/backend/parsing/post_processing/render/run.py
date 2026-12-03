@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from backend.parsing.post.render.figure import render_figure
-from backend.parsing.post.render.table import render_table
+from backend.parsing.post_processing.render.figure import render_figure
+from backend.parsing.post_processing.render.table import render_table
 
 RenderMode = Literal["index", "preview"]
 

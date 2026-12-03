@@ -9,12 +9,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from backend.parsing.core.pdf_paddle import parse_with_paddle
-from backend.parsing.core.unify import SCHEMA_VERSION, from_docling, from_paddle
-from backend.parsing.core.xml_docling import parse_with_docling
-from backend.parsing.post.render.run import render
-from backend.parsing.pre.inspect import InspectionResult, inspect
-from backend.parsing.pre.normalize import normalize
+from backend.parsing.parser.pdf_paddle import parse_with_paddle
+from backend.parsing.parser.unify import SCHEMA_VERSION, from_docling, from_paddle
+from backend.parsing.parser.xml_docling import parse_with_docling
+from backend.parsing.post_processing.render.run import render
+from backend.parsing.pre_processing.inspect import InspectionResult, inspect
+from backend.parsing.pre_processing.normalize import normalize
 
 ProgressCallback = Callable[[str, str, str], None]
 
@@ -234,7 +234,7 @@ def parse(
     }
     t0 = time.perf_counter()
     if do_enrich:
-        from backend.parsing.post.enrich.run import enrich
+        from backend.parsing.post_processing.enrich.run import enrich
 
         enrich(unified_json_path, on_progress=on_progress, usage_out=enrich_usage)
     else:

@@ -1,6 +1,6 @@
 """Office red-flag inspection & routing to `outputs/<doc_stem>/`.
 
-Step 2 of `backend.parsing.pre`:
+Step 2 of `backend.parsing.pre_processing`:
   - Receives a canonical file (`.pdf`, `.docx`, `.xlsx`, `.pptx`, `.md`, `.html`) from `normalize.py`.
   - Creates `outputs/<input_stem>/`.
   - Scans `.docx` / `.pptx` for red flags (oMath, OLE, SmartArt, charts, shapes/connectors):
@@ -20,7 +20,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from backend.parsing.pre.normalize import (
+from backend.parsing.pre_processing.normalize import (
     CANONICAL_EXTS,
     CanonicalFormat,
     convert_with_libreoffice,

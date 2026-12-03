@@ -50,7 +50,7 @@ Frontend Upload (POST /api/documents) → lưu vào data/inputs/<doc_id>.<ext>
 ## 3. Hướng dẫn chạy & Cấu hình
 
 ### 3.1. Bật Kaggle PaddleOCR-VL Server *(cần khi parse `.pdf` hoặc file Office có hình/biểu đồ)*
-1. Upload `src/backend/parsing/core/kaggle_server.ipynb` lên **Kaggle**.
+1. Upload `src/backend/parsing/parser/kaggle_server.ipynb` lên **Kaggle**.
 2. Ở thanh bên phải, chọn **Accelerator: `GPU T4 x2`** và bật **Internet: `On`**.
 3. Bấm **Save Version** (góc trên phải) → chọn **`Save & Run All (Commit)`** → trong *Advanced Settings* chọn **`Run with GPU for all sessions`** → bấm **Save** *(server tự chạy nền tối đa 12 tiếng, đóng tab trình duyệt vẫn chạy)*.
 4. Đợi ~4 phút rồi mở **Active Events** (góc dưới trái) → xem **Logs** → copy link `KAGGLE_PADDLE_URL = https://<random>.trycloudflare.com` (test thử bằng `GET <url>/health`). Dùng xong nhớ bấm **Cancel Run** để giữ quota GPU tuần.

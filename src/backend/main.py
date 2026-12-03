@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from backend.parsing.post.render.run import render_block
+from backend.parsing.post_processing.render.run import render_block
 from backend.parsing.run import parse
 
 DEMO_ROOT = Path(__file__).resolve().parents[2]
