@@ -33,7 +33,7 @@ class PaddleParseResult:
 def _poll_job(
     base_url: str,
     job_id: str,
-    idle_timeout: int = 300,
+    idle_timeout: int = 600,
     poll_interval: float = 2.0,
     on_page_progress: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
@@ -137,7 +137,7 @@ def parse_with_paddle(
     input_path: str | Path,
     *,
     remote_url: str | None = None,
-    idle_timeout: int = 300,
+    idle_timeout: int | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> PaddleParseResult:
     """Send a `.pdf` file to Kaggle PaddleOCR-VL-1.6 (server splits pages across GPUs + async job polling)."""
@@ -146,6 +146,10 @@ def parse_with_paddle(
         raise FileNotFoundError(f"Input file not found: {src}")
     if src.suffix.lower() != ".pdf":
         raise ValueError(f"Expected .pdf file, got {src.suffix!r}")
+
+    effective_idle_timeout = (
+        idle_timeout if idle_timeout is not None else int(os.getenv("KAGGLE_PADDLE_IDLE_TIMEOUT", "600"))
+    )
 
     target_url = (remote_url if remote_url is not None else os.getenv("KAGGLE_PADDLE_URL", "")).strip()
     if not target_url:
@@ -166,7 +170,7 @@ def parse_with_paddle(
             base_url,
             chunk_name,
             blob,
-            idle_timeout=idle_timeout,
+            idle_timeout=effective_idle_timeout,
             on_page_progress=_report if on_progress else None,
         )
         for offset, page_obj in enumerate(chunk_pages):

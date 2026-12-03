@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.parsing.post_processing.render.run import render_block
@@ -201,7 +202,12 @@ def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool) -> None:
             finished_at=_now_iso(),
         )
     except Exception as exc:
-        err_msg = f"{type(exc).__name__}: {exc}"
+        import traceback
+
+        tb = traceback.extract_tb(exc.__traceback__)
+        loc = f" @ {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""
+        elapsed = time.perf_counter() - t0
+        err_msg = f"{type(exc).__name__}: {exc}{loc} (after {elapsed:.1f}s)"
         _append_log(
             doc_id,
             "error",
@@ -313,6 +319,23 @@ def get_unified_json(doc_id: str, request: Request) -> dict[str, Any]:
             "index": render_block(blk, mode="index"),
         }
     return data
+
+
+@app.get("/api/documents/{doc_id}/pdf-bytes")
+def get_pdf_bytes(doc_id: str) -> FileResponse:
+    """Serve PDF as octet-stream for pdf.js viewer so browser download managers (e.g. IDM) do not hijack it with 204."""
+    rec = _sync_registry().get(doc_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+    rendered_pdf = OUTPUTS_DIR / doc_id / f"{doc_id}.pdf"
+    if rendered_pdf.exists():
+        return FileResponse(rendered_pdf, media_type="application/octet-stream")
+    saved_input = rec.get("saved_input")
+    if saved_input and saved_input.lower().endswith(".pdf"):
+        inp_path = INPUTS_DIR / saved_input
+        if inp_path.exists():
+            return FileResponse(inp_path, media_type="application/octet-stream")
+    raise HTTPException(status_code=404, detail=f"PDF not available for '{doc_id}'")
 
 
 @app.delete("/api/documents/{doc_id}")
