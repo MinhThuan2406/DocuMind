@@ -265,6 +265,31 @@ async def enrich_image_async(
             data["chart_mermaid"] = []
             return data
 
+        # Branch 1b (table): Step 1 only -> description + semantic HTML table
+        if step1.image_type == "table":
+            out = ImageEnrichment(
+                image_type="table",
+                description=step1.overview,
+                table_html=step1.table_html.strip(),
+            )
+            data = out.model_dump()
+            data["diagram_mermaid"] = None
+            data["chart_mermaid"] = []
+            return data
+
+        # Branch 1c (formula): Step 1 only -> description + pure LaTeX
+        if step1.image_type == "formula":
+            latex = step1.formula_latex.strip().strip("$").strip()
+            out = ImageEnrichment(
+                image_type="formula",
+                description=step1.overview,
+                formula_latex=latex,
+            )
+            data = out.model_dump()
+            data["diagram_mermaid"] = None
+            data["chart_mermaid"] = []
+            return data
+
         # Branch 2 (chart): Step 2 Pydantic JSON -> validate_json -> repair -> chart_mermaid
         if step1.image_type == "chart":
             out = await _run_step2_json_async(cli, m2, step2_thinking, step1_json, ctx_part, pil_img, max_repairs, max_retries, tracker=tracker)
