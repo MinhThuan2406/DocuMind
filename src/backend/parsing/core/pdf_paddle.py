@@ -33,12 +33,12 @@ class PaddleParseResult:
 def _poll_job(
     base_url: str,
     job_id: str,
-    timeout: int,
+    idle_timeout: int = 300,
     poll_interval: float = 2.0,
     on_page_progress: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
     job_url = f"{base_url}/jobs/{job_id}"
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + idle_timeout
     last_done = -1
     while time.monotonic() < deadline:
         try:
@@ -51,9 +51,11 @@ def _poll_job(
             status = payload.get("status")
             done_p = payload.get("done_pages")
             total_p = payload.get("total_pages")
-            if on_page_progress and isinstance(done_p, int) and isinstance(total_p, int) and total_p > 0 and done_p != last_done:
+            if isinstance(done_p, int) and done_p != last_done:
                 last_done = done_p
-                on_page_progress(done_p, total_p)
+                deadline = time.monotonic() + idle_timeout  # Reset idle timer on every completed page
+                if on_page_progress and isinstance(total_p, int) and total_p > 0:
+                    on_page_progress(done_p, total_p)
             if status == "done":
                 pages = payload.get("pages")
                 if not isinstance(pages, list):
@@ -65,14 +67,14 @@ def _poll_job(
             if time.monotonic() + poll_interval >= deadline:
                 raise
         time.sleep(poll_interval)
-    raise TimeoutError(f"Timed out waiting for Kaggle job {job_id} after {timeout}s")
+    raise TimeoutError(f"Kaggle job {job_id} stalled (no new page completed for {idle_timeout}s; last_done={last_done})")
 
 
 def _send_pdf_chunk(
     base_url: str,
     filename: str,
     pdf_bytes: bytes,
-    timeout: int,
+    idle_timeout: int,
     max_retries: int = 2,
     on_page_progress: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
@@ -84,7 +86,7 @@ def _send_pdf_chunk(
                 endpoint,
                 files={"file": (filename, pdf_bytes, "application/pdf")},
                 headers=_HEADERS,
-                timeout=min(timeout, 120),
+                timeout=120,
             )
             if resp.status_code in _RETRYABLE_STATUS and attempt < max_retries:
                 time.sleep(3 * (attempt + 1))
@@ -92,7 +94,7 @@ def _send_pdf_chunk(
             resp.raise_for_status()
             payload = resp.json()
             if "job_id" in payload:
-                return _poll_job(base_url, payload["job_id"], timeout=timeout, on_page_progress=on_page_progress)
+                return _poll_job(base_url, payload["job_id"], idle_timeout=idle_timeout, on_page_progress=on_page_progress)
             pages = payload.get("pages")
             if not isinstance(pages, list):
                 raise ValueError(f"Unexpected remote response format from {endpoint}: {list(payload.keys())}")
@@ -135,7 +137,7 @@ def parse_with_paddle(
     input_path: str | Path,
     *,
     remote_url: str | None = None,
-    timeout: int = 600,
+    idle_timeout: int = 300,
     on_progress: Callable[[str], None] | None = None,
 ) -> PaddleParseResult:
     """Send a `.pdf` file to Kaggle PaddleOCR-VL-1.6 (server splits pages across GPUs + async job polling)."""
@@ -164,7 +166,7 @@ def parse_with_paddle(
             base_url,
             chunk_name,
             blob,
-            timeout=timeout,
+            idle_timeout=idle_timeout,
             on_page_progress=_report if on_progress else None,
         )
         for offset, page_obj in enumerate(chunk_pages):
