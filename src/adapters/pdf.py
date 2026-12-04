@@ -34,7 +34,12 @@ from src.adapters.pdf_postprocess import (
     tag_furniture,
 )
 from src.adapters.routing import PdfPreflightProfile, RoutingUnit, plan_routes
-from src.adapters.sangfor import SangforVlmRunner, VlmBlock, VlmError
+from src.adapters.sangfor import (
+    CONTAINER_LABELS,
+    SangforVlmRunner,
+    VlmBlock,
+    VlmError,
+)
 from src.adapters.vlm_content import (
     has_unmapped_glyph,
     normalize_text,
@@ -96,7 +101,6 @@ _DIRECT = {
     "page_header",
     "page_footer",
 }
-_CONTAINER_LABELS = {"list", "equation_block", "image_block"}
 _FORMULAS = {"formula", "equation", "interline_equation", "equation_block"}
 _CROSSCHECK_TYPES = {"text", "section_header", "title", "list_item", "caption"}
 _WARNING_MESSAGES = {
@@ -527,7 +531,7 @@ class PdfAdapter(BaseDocumentAdapter):
 
                     page_elements = []
                     for block in blocks:
-                        if block.label in _CONTAINER_LABELS and not block.text.strip():
+                        if block.label in CONTAINER_LABELS and not block.text.strip():
                             continue
                         box = _bounded(block.bbox, size)
                         ref = SourceRef(

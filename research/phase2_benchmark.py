@@ -22,7 +22,13 @@ from pdf.eval.metrics import iou, prf
 from pdf.eval.reading_order import kendall_tau_matched
 from pdf.eval.tables import _norm_levenshtein, teds_score
 from pdf.models import BBox
-from src.adapters.sangfor import SangforVlmRunner, VlmBlock, VlmConfig, VlmError
+from src.adapters.sangfor import (
+    CONTAINER_LABELS,
+    SangforVlmRunner,
+    VlmBlock,
+    VlmConfig,
+    VlmError,
+)
 from src.adapters.vlm_content import parse_latex, parse_table
 
 _FORMULAS = {
@@ -50,6 +56,7 @@ class BenchmarkPage:
     blocks: tuple[VlmBlock, ...]
     language: str = "unknown"
     layout: str = ""
+    ordered_blocks: int | None = None
 
 
 def load_pages(
@@ -74,8 +81,11 @@ def load_pages(
         width, height = float(info["width"]), float(info["height"])
         scale = 72 / 150
         blocks = []
+        ordered = 0
+        # Blocks without a ground-truth order go last and are left out of reading order.
         for block in sorted(
-            record["layout_dets"], key=lambda value: value.get("order") or 0
+            record["layout_dets"],
+            key=lambda value: (value.get("order") is None, value.get("order") or 0),
         ):
             poly = block.get("poly")
             label = block["category_type"]
@@ -91,12 +101,14 @@ def load_pages(
             box = (min(xs) * scale, min(ys) * scale, max(xs) * scale, max(ys) * scale)
             text = block.get("html") or block.get("latex") or block.get("text") or ""
             blocks.append(VlmBlock(label, box, text))
+            ordered += block.get("order") is not None
         yield BenchmarkPage(
             images / info["image_path"],
             (width * scale, height * scale),
             tuple(blocks),
             attrs.get("language", "unknown"),
             attrs.get("layout") or attrs.get("subset", ""),
+            ordered,
         )
 
 
@@ -275,15 +287,29 @@ class BenchmarkResult:
 
     def score(self, page: BenchmarkPage, prediction: Sequence[VlmBlock]) -> None:
         self._layout.score(page, prediction)
+        # Empty containers are layout regions only; their children carry the content.
+        prediction = [
+            block
+            for block in prediction
+            if block.text.strip() or block.label not in CONTAINER_LABELS
+        ]
         self.target_blocks += len(page.blocks)
         matches = _match(page.blocks, prediction)
         self.matched_blocks += len(matches)
         japanese = page.language == "japanese"
         gt_text = _ocr_blocks(page.blocks, japanese=japanese)
         predicted_text = _ocr_blocks(prediction, japanese=japanese)
-        reading_order = _match(gt_text, predicted_text)
-        if len(gt_text) >= 2:
-            self.reading_order_target_blocks += len(gt_text)
+        text_matches = _match(gt_text, predicted_text)
+        ordered = len(
+            _ocr_blocks(page.blocks[: page.ordered_blocks], japanese=japanese)
+        )
+        reading_order = {
+            index: text_matches[index]
+            for index in range(ordered)
+            if index in text_matches
+        }
+        if ordered >= 2:
+            self.reading_order_target_blocks += ordered
             self.reading_order_matched_blocks += len(reading_order)
         if len(reading_order) >= 2:
             sequence = [reading_order[index] for index in sorted(reading_order)]

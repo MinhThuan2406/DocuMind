@@ -13,7 +13,13 @@ from PIL import Image
 from pdf._test_pdf import TestPdfBuilder as PdfBuilder
 from pdf.models import DiagramEdge, DiagramGroup, DiagramNode, ExtractedDiagram
 from pdf.test_router import _make_rotated_cropped_pdf
-from research.phase2_benchmark import ImageBenchmarkHarness, _reference, load_pages
+from research.phase2_benchmark import (
+    BenchmarkPage,
+    BenchmarkResult,
+    ImageBenchmarkHarness,
+    _reference,
+    load_pages,
+)
 from src.adapters import pdf as pdf_adapter
 from src.adapters import sangfor
 from src.adapters.pdf import PdfAdapter, render_page_image
@@ -624,6 +630,64 @@ def test_benchmark_scores_images_and_counts_failures(tmp_path):
     assert replay["fresh_pages"] == 0
     assert replay["inference_wall_seconds"] == result["inference_wall_seconds"]
     assert replay["layout_map_50_95"] == result["layout_map_50_95"]
+
+
+def test_benchmark_matches_content_past_empty_containers():
+    formula = (0.0, 0.0, 100.0, 40.0)
+    page = BenchmarkPage(
+        Path("page.png"),
+        (200.0, 200.0),
+        (VlmBlock("equation_isolated", formula, "x^2"),),
+    )
+    result = BenchmarkResult()
+    result.score(
+        page,
+        [
+            VlmBlock("equation_block", formula, ""),
+            VlmBlock("equation", (2.0, 2.0, 98.0, 38.0), "$x^2$"),
+        ],
+    )
+    metrics = result.metrics()
+    assert metrics["formula_match"] == 1.0
+    assert metrics["layout_precision_50"] == 0.5
+
+
+def test_benchmark_leaves_unordered_blocks_out_of_reading_order(tmp_path):
+    def det(label, order, text, top):
+        poly = [10, top, 200, top, 200, top + 30, 10, top + 30]
+        return {"category_type": label, "order": order, "text": text, "poly": poly}
+
+    annotation = tmp_path / "labels.json"
+    annotation.write_text(
+        json.dumps(
+            [
+                {
+                    "page_info": {
+                        "image_path": "page.png",
+                        "width": 300,
+                        "height": 300,
+                        "page_attribute": {"language": "english"},
+                    },
+                    "layout_dets": [
+                        det("page_footnote", None, "Footnote", 250),
+                        det("title", 1, "Title", 10),
+                        det("text_block", 2, "Body", 60),
+                    ],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (page,) = load_pages(annotation, tmp_path, language="english", vertical=False)
+    assert [block.label for block in page.blocks][-1] == "page_footnote"
+    assert page.ordered_blocks == 2
+
+    result = BenchmarkResult()
+    result.score(page, list(page.blocks))
+    metrics = result.metrics()
+    assert metrics["kendall_tau_matched"] == 1.0
+    assert metrics["reading_order_block_match"] == 1.0
+    assert metrics["micro_cer"] == 0.0
 
 
 def test_reference_benchmark_preserves_proxy_path(monkeypatch):
