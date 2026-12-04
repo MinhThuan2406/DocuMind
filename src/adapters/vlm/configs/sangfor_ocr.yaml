@@ -1,0 +1,27 @@
+name: sangfor-ocr
+driver: vlm_two_step
+model: Sangfor-OCR
+
+layout:
+  size: [1036, 1036]
+  parser: mineru
+  max_tokens: 2048
+  retry_max_tokens: 6144
+
+prompts:
+  preset: mineru_default
+  image_first: true
+
+decoding:
+  temperature: 0.0
+  top_p: 1.0
+  repetition_penalty: 1.02
+  formula_repetition_penalty: 1.0
+  retry_penalties: [1.08, 1.15]
+  table_max_tokens: 4096
+  formula_max_tokens: 1024
+  extra_body:
+    skip_special_tokens: false
+
+output:
+  table_format: auto

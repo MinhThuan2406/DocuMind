@@ -1,0 +1,3 @@
+extends: paddleocr_vl_16.yaml
+name: paddleocr-vl-1.8
+model: PaddlePaddle/PaddleOCR-VL-1.8

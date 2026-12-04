@@ -8,7 +8,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import batched, islice
 from pathlib import Path
 from statistics import mean
@@ -22,12 +22,13 @@ from pdf.eval.metrics import iou, prf
 from pdf.eval.reading_order import kendall_tau_matched
 from pdf.eval.tables import _norm_levenshtein, teds_score
 from pdf.models import BBox
-from src.adapters.sangfor import (
+from src.adapters.vlm import (
     CONTAINER_LABELS,
-    SangforVlmRunner,
     VlmBlock,
     VlmConfig,
     VlmError,
+    create_vlm_runner,
+    list_profiles,
 )
 from src.adapters.vlm_content import parse_latex, parse_table
 
@@ -527,22 +528,31 @@ def _reference(config: VlmConfig) -> Batch:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Evaluate Sangfor OCR on annotated page images."
+        description="Evaluate a VLM profile on annotated page images."
     )
     parser.add_argument("annotations", type=Path)
     parser.add_argument("images", type=Path)
-    parser.add_argument("--endpoint", default=os.getenv("SANGFOR_BASE_URL"))
-    parser.add_argument("--model", default=os.getenv("SANGFOR_MODEL", "Sangfor-OCR"))
+    parser.add_argument("--endpoint", default=os.getenv("VLM_BASE_URL"))
+    parser.add_argument(
+        "--profile",
+        default="sangfor_ocr",
+        help=f"Built-in profile ({', '.join(list_profiles())}) or a YAML path.",
+    )
+    parser.add_argument(
+        "--model",
+        default=os.getenv("VLM_MODEL"),
+        help="Served model name; defaults to the profile's model.",
+    )
     parser.add_argument("--language")
     parser.add_argument("--vertical", action="store_true")
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--engine", choices=("sangfor", "mineru"), default="sangfor")
+    parser.add_argument("--engine", choices=("profile", "mineru"), default="profile")
     parser.add_argument("--batch-size", type=int, default=12)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--predictions-dir", type=Path)
     args = parser.parse_args()
     if not args.endpoint:
-        parser.error("Set SANGFOR_BASE_URL or provide --endpoint.")
+        parser.error("Set VLM_BASE_URL or provide --endpoint.")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive.")
     if args.batch_size < 1:
@@ -551,10 +561,12 @@ def main() -> None:
     pages = load_pages(
         args.annotations, args.images, language=args.language, vertical=args.vertical
     )
-    config = VlmConfig(args.endpoint, args.model, os.getenv("SANGFOR_API_KEY"))
-    with SangforVlmRunner(config) as runner:
+    config = VlmConfig(args.endpoint, args.model, os.getenv("VLM_API_KEY"))
+    with create_vlm_runner(args.profile, config) as runner:
         infer = (
-            runner.parse_page_images if args.engine == "sangfor" else _reference(config)
+            runner.parse_page_images
+            if args.engine == "profile"
+            else _reference(replace(config, model=runner.model_name))
         )
         metrics = ImageBenchmarkHarness(
             infer,
@@ -562,7 +574,14 @@ def main() -> None:
             predictions_dir=args.predictions_dir,
         ).run(islice(pages, args.limit))
     report = json.dumps(
-        {"engine": args.engine, **metrics}, ensure_ascii=False, indent=2
+        {
+            "engine": args.engine,
+            "profile": runner.parser_name,
+            "model": runner.model_name,
+            **metrics,
+        },
+        ensure_ascii=False,
+        indent=2,
     )
     if args.output:
         args.output.write_text(report + "\n", encoding="utf-8")

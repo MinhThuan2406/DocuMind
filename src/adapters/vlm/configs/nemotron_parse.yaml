@@ -1,0 +1,34 @@
+name: nemotron-3.5-parse
+driver: single_pass
+model: nvidia/Nemotron-3.5-Parse
+
+layout:
+  parser: nemotron
+  max_tokens: 8192
+  retry_max_tokens: 12288
+
+prompts:
+  page: "</s><s><predict_bbox><predict_classes><output_markdown>"
+  image_first: true
+
+decoding:
+  temperature: 0.0
+  top_p: 1.0
+  retry_penalties: [1.08]
+  extra_body:
+    skip_special_tokens: false
+
+output:
+  table_format: latex
+  label_map:
+    Section-header: section_header
+    Title: title
+    Text: text
+    List-item: list_item
+    Caption: caption
+    Footnote: footnote
+    Formula: formula
+    Table: table
+    Picture: figure
+    Page-header: page_header
+    Page-footer: page_footer

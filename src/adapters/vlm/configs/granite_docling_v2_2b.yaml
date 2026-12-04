@@ -1,0 +1,34 @@
+name: granite-docling-v2-2b
+driver: single_pass
+model: ibm-granite/granite-docling-v2-2b
+
+layout:
+  parser: doclang
+  max_tokens: 8192
+  retry_max_tokens: 12288
+
+prompts:
+  page: "<doclang>"
+  image_first: false
+
+decoding:
+  temperature: 0.0
+  top_p: 1.0
+  retry_penalties: [1.08]
+  extra_body:
+    skip_special_tokens: false
+
+output:
+  table_format: otsl
+  label_map:
+    heading: section_header
+    section_header: section_header
+    doc_title: title
+    picture: figure
+    formula: formula
+    code_block: code
+    caption: caption
+    footnote: footnote
+    page_header: page_header
+    page_footer: page_footer
+    list_item: list_item

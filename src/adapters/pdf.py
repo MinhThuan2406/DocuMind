@@ -34,11 +34,11 @@ from src.adapters.pdf_postprocess import (
     tag_furniture,
 )
 from src.adapters.routing import PdfPreflightProfile, RoutingUnit, plan_routes
-from src.adapters.sangfor import (
+from src.adapters.vlm import (
     CONTAINER_LABELS,
-    SangforVlmRunner,
     VlmBlock,
     VlmError,
+    VlmPageRunner,
 )
 from src.adapters.vlm_content import (
     has_unmapped_glyph,
@@ -450,7 +450,7 @@ class PdfAdapter(BaseDocumentAdapter):
 
     def __init__(
         self,
-        runner: SangforVlmRunner | None = None,
+        runner: VlmPageRunner | None = None,
         *,
         asset_dir: str | Path | None = None,
         extract_diagrams: bool = True,
@@ -564,9 +564,7 @@ class PdfAdapter(BaseDocumentAdapter):
                         results = extract_diagrams_on_page(
                             page,
                             [
-                                normalize_point_or_box(
-                                    element.bbox, page, inverse=True
-                                )
+                                normalize_point_or_box(element.bbox, page, inverse=True)
                                 for element in figures
                             ],
                             words=raw_words,
@@ -641,7 +639,16 @@ class PdfAdapter(BaseDocumentAdapter):
                         ir_schema_version="1.0",
                         language=language,
                         pages_or_slides=len(plan.units),
-                        parser="sangfor-ocr" if self.runner else "pdf-text-layer",
+                        parser=(
+                            getattr(self.runner, "parser_name", "sangfor-ocr")
+                            if self.runner
+                            else "pdf-text-layer"
+                        ),
+                        **(
+                            {"vlm_model": self.runner.model_name}
+                            if self.runner and hasattr(self.runner, "model_name")
+                            else {}
+                        ),
                     ),
                     elements=elements,
                     tables=list(tables.values()),
@@ -653,7 +660,10 @@ class PdfAdapter(BaseDocumentAdapter):
                     path
                     for path in (
                         *(element.metadata.get("asset_path") for element in elements),
-                        *(table.metadata.get("asset_path") for table in tables.values()),
+                        *(
+                            table.metadata.get("asset_path")
+                            for table in tables.values()
+                        ),
                     )
                     if isinstance(path, str)
                 }

@@ -1,0 +1,3 @@
+extends: sangfor_ocr.yaml
+name: mineru25-pro
+model: MinerU2.5-Pro-2604-1.2B

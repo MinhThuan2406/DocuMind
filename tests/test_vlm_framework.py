@@ -1,0 +1,422 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from pdf._test_pdf import TestPdfBuilder as PdfBuilder
+from src.adapters.pdf import PdfAdapter
+from src.adapters.vlm import (
+    DetectorVlmRunner,
+    LayoutBlock,
+    VlmBlock,
+    VlmConfig,
+    VlmError,
+    VlmPageRunner,
+    create_vlm_runner,
+    list_profiles,
+    load_profile,
+    register_page_parser,
+)
+from src.adapters.vlm_content import parse_table
+from src.models import validate_ir_contract
+
+
+def _mock_client(handler):
+    httpx = pytest.importorskip("httpx")
+
+    def transport(request):
+        assert request.url.path == "/v1/chat/completions"
+        payload = json.loads(request.content)
+        content, finish = handler(payload)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}, "finish_reason": finish}]
+            },
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(transport))
+
+
+def _sample_pdf(tmp_path: Path, text: str = "2 Experimental Setup") -> Path:
+    builder = PdfBuilder()
+    page = builder.new_page(600, 800)
+    page.insert_text((30, 40), text, fontsize=14, bold=True)
+    return builder.save(tmp_path / "doc.pdf")
+
+
+def test_builtin_profiles_load_and_support_extends(tmp_path: Path):
+    names = list_profiles()
+    assert {
+        "granite_docling_v2_2b",
+        "mineru25_pro",
+        "nemotron_parse",
+        "paddleocr_vl_16",
+        "paddleocr_vl_18",
+        "sangfor_ocr",
+    } <= set(names)
+
+    sangfor_profile = load_profile("sangfor-ocr")
+    mineru_profile = load_profile("mineru25_pro")
+    assert mineru_profile.driver == "vlm_two_step"
+    assert mineru_profile.model == "MinerU2.5-Pro-2604-1.2B"
+    assert mineru_profile.layout.size == sangfor_profile.layout.size
+    assert mineru_profile.prompts.preset == "mineru_default"
+
+    granite = load_profile("granite_docling_v2_2b")
+    assert granite.driver == "single_pass"
+    assert granite.layout.parser == "doclang"
+    assert granite.prompts.page == "<doclang>"
+
+    cycle_a = tmp_path / "a.yaml"
+    cycle_b = tmp_path / "b.yaml"
+    cycle_a.write_text("extends: b.yaml\nname: a\n", encoding="utf-8")
+    cycle_b.write_text("extends: a.yaml\nname: b\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Cyclic"):
+        load_profile(cycle_a)
+
+
+def test_granite_docling_single_pass_end_to_end_pdf_adapter(tmp_path: Path):
+    doclang_response = """
+    <doclang>
+      <heading level="1">
+        <location value="50"/><location value="40"/>
+        <location value="500"/><location value="80"/>
+        2 Experimental Setup
+      </heading>
+      <text>
+        <location value="50"/><location value="100"/>
+        <location value="800"/><location value="180"/>
+        Slices were kept in 1.25 mM <formula>NaH_{2}PO_{4}</formula> at 37 C.
+      </text>
+      <table>
+        <location value="50"/><location value="220"/>
+        <location value="800"/><location value="420"/>
+        <ched/>Condition<ched/>Metrics<lcel/><nl/>
+        <fcel/>Control<fcel/>4.2<fcel/>12<nl/>
+      </table>
+      <picture>
+        <location value="50"/><location value="460"/>
+        <location value="400"/><location value="700"/>
+      </picture>
+    </doclang>
+    """
+    seen_payloads = []
+
+    def handler(payload):
+        seen_payloads.append(payload)
+        return doclang_response, "stop"
+
+    runner = create_vlm_runner(
+        "granite_docling_v2_2b",
+        "http://mock.local/v1",
+        client=_mock_client(handler),
+    )
+    assert isinstance(runner, VlmPageRunner)
+
+    pdf_path = _sample_pdf(tmp_path)
+    ir = PdfAdapter(runner=runner, extract_diagrams=False).parse(pdf_path)
+    validate_ir_contract(ir)
+
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["model"] == "ibm-granite/granite-docling-v2-2b"
+    assert seen_payloads[0]["messages"][-1]["content"][0]["text"] == "<doclang>"
+    assert ir.metadata.parser == "granite-docling-v2-2b"
+    assert ir.metadata.vlm_model == "ibm-granite/granite-docling-v2-2b"
+
+    types = [elem.type for elem in ir.elements]
+    assert types == ["section_header", "text", "table", "figure"]
+    assert "$NaH_{2}PO_{4}$" in ir.elements[1].text
+    assert len(ir.tables) == 1
+    assert (ir.tables[0].num_rows, ir.tables[0].num_cols) == (2, 3)
+    assert any(cell.is_header and cell.colspan == 2 for cell in ir.tables[0].cells)
+
+
+def test_nemotron_single_pass_and_latex_table_parsing():
+    nemotron_output = (
+        "<x_0.05><y_0.05>Overview<x_0.40><y_0.10><class_Section-header>"
+        "<x_0.05><y_0.15>\\begin{tabular}{|l|r|}\\hline "
+        "Param & Value \\\\ \\hline Voltage & 12V \\\\ \\hline "
+        "\\end{tabular}<x_0.80><y_0.45><class_Table>"
+    )
+    runner = create_vlm_runner(
+        "nemotron_parse",
+        "http://mock.local/v1",
+        client=_mock_client(lambda _payload: (nemotron_output, "stop")),
+    )
+    image = Image.new("RGB", (600, 800), "white")
+    blocks = runner.parse_page_image(image, (600.0, 800.0))
+    assert [b.label for b in blocks] == ["section_header", "table"]
+    assert blocks[0].bbox == (30.0, 40.0, 240.0, 80.0)
+
+    table = parse_table(blocks[1].text)
+    assert table is not None
+    assert (table.num_rows, table.num_cols) == (2, 2)
+    assert table.cells[0].is_header and table.cells[-1].text == "12V"
+
+
+def test_custom_yaml_config_adds_new_model_without_code(tmp_path: Path):
+    cfg = tmp_path / "qwen_vl_custom.yaml"
+    cfg.write_text(
+        """
+name: qwen25-vl-7b
+driver: single_pass
+model: Qwen/Qwen2.5-VL-7B-Instruct
+layout:
+  parser: json
+  max_tokens: 4096
+prompts:
+  system: Return JSON blocks only.
+  page: Extract layout blocks as JSON.
+output:
+  label_map:
+    heading: section_header
+""".strip(),
+        encoding="utf-8",
+    )
+    response = json.dumps(
+        [
+            {"label": "heading", "bbox": [100, 50, 900, 120], "text": "1. Intro"},
+            {"label": "text", "bbox": [100, 150, 900, 300], "text": "Body text."},
+        ]
+    )
+    seen = []
+
+    def handler(payload):
+        seen.append(payload)
+        return f"```json\n{response}\n```", "stop"
+
+    runner = create_vlm_runner(
+        cfg, "http://mock.local/v1", client=_mock_client(handler)
+    )
+    ir = PdfAdapter(runner=runner, extract_diagrams=False).parse(
+        _sample_pdf(tmp_path, "1. Intro")
+    )
+    validate_ir_contract(ir)
+    assert seen[0]["model"] == "Qwen/Qwen2.5-VL-7B-Instruct"
+    assert "repetition_penalty" not in seen[0]
+    assert ir.metadata.parser == "qwen25-vl-7b"
+    assert [e.type for e in ir.elements] == ["section_header", "text"]
+
+
+def test_detector_then_vlm_runner_paddleocr_profile():
+    prompts_seen = []
+
+    def handler(payload):
+        prompt = payload["messages"][-1]["content"][1]["text"]
+        prompts_seen.append(prompt)
+        if prompt == "Table Recognition:":
+            return "<ched/>Key<ched/>Val<nl/><fcel/>A<fcel/>1<nl/>", "stop"
+        if prompt == "Formula Recognition:":
+            return r"\frac{1}{2}", "stop"
+        return "Hello Paddle", "stop"
+
+    def mock_detector(_image: Image.Image) -> list[LayoutBlock]:
+        return [
+            LayoutBlock("paragraph_title", (0.1, 0.1, 0.9, 0.2)),
+            LayoutBlock("table", (0.1, 0.25, 0.9, 0.55)),
+            LayoutBlock("display_formula", (0.1, 0.6, 0.5, 0.7)),
+        ]
+
+    runner = create_vlm_runner(
+        "paddleocr_vl_16",
+        VlmConfig(
+            "http://mock.local/v1", model="PaddleOCR-VL-1.6-0.9B", crop_batch_size=1
+        ),
+        detector=mock_detector,
+        client=_mock_client(handler),
+    )
+    blocks = runner.parse_page_image(
+        Image.new("RGB", (400, 600), "white"), (400.0, 600.0)
+    )
+    assert prompts_seen == ["OCR:", "Table Recognition:", "Formula Recognition:"]
+    assert [b.label for b in blocks] == ["section_header", "table", "formula"]
+    table = parse_table(blocks[1].text)
+    assert table is not None and (table.num_rows, table.num_cols) == (2, 2)
+
+
+def test_register_custom_page_parser(tmp_path: Path):
+    def custom_parser(text, page_size, _label_map):
+        return [VlmBlock("text", (0.0, 0.0, page_size[0], page_size[1]), text)]
+
+    register_page_parser("demo_custom_parser", custom_parser)
+    cfg = tmp_path / "custom.yaml"
+    cfg.write_text(
+        """
+name: demo-vlm
+driver: single_pass
+model: demo/vlm
+layout:
+  parser: demo_custom_parser
+prompts:
+  page: parse
+""".strip(),
+        encoding="utf-8",
+    )
+    runner = create_vlm_runner(
+        cfg,
+        "http://mock.local/v1",
+        client=_mock_client(lambda _payload: ("custom parsed text", "stop")),
+    )
+    blocks = runner.parse_page_image(
+        Image.new("RGB", (200, 200), "white"), (200.0, 200.0)
+    )
+    assert len(blocks) == 1 and blocks[0].text == "custom parsed text"
+
+
+def test_vlm_config_without_model_uses_profile_model():
+    seen = []
+
+    def handler(payload):
+        seen.append(payload["model"])
+        return "<x_0.1><y_0.1>Body<x_0.9><y_0.2><class_Text>", "stop"
+
+    runner = create_vlm_runner(
+        "nemotron_parse",
+        VlmConfig("http://mock.local/v1", crop_batch_size=2),
+        client=_mock_client(handler),
+    )
+    runner.parse_page_image(Image.new("RGB", (100, 100), "white"), (100.0, 100.0))
+    assert runner.model_name == seen[0] == "nvidia/Nemotron-3.5-Parse"
+    assert all(
+        block.source == "vlm_sangfor"
+        for block in runner.parse_page_image(
+            Image.new("RGB", (100, 100), "white"), (100.0, 100.0)
+        )
+    )
+
+
+def test_heron_detector_returns_blocks_in_reading_order(monkeypatch):
+    items = [
+        SimpleNamespace(label="Text", bbox=(320.0, 100.0, 580.0, 300.0), score=0.9),
+        SimpleNamespace(
+            label="Section-header", bbox=(20.0, 20.0, 580.0, 60.0), score=0.9
+        ),
+        SimpleNamespace(label="Text", bbox=(20.0, 100.0, 280.0, 300.0), score=0.9),
+        SimpleNamespace(label="Text", bbox=(20.0, 400.0, 280.0, 420.0), score=0.1),
+    ]
+    backend = SimpleNamespace(detect=lambda _image: items)
+    monkeypatch.setattr("pdf.backends.registry.get", lambda kind, name: backend)
+    profile = load_profile("paddleocr_vl_16").model_copy(deep=True)
+    profile.layout.detector = "heron"
+    runner = DetectorVlmRunner(profile, VlmConfig("http://mock.local/v1"))
+    blocks = runner._detect(Image.new("RGB", (600, 800), "white"))
+    assert [block.label for block in blocks] == ["Section-header", "Text", "Text"]
+    assert [round(block.bbox[0], 3) for block in blocks] == [0.033, 0.033, 0.533]
+
+
+def test_paddle_detector_keeps_list_slots_and_drops_inline_formulas(monkeypatch):
+    def box(label, coordinate, order=None, score=0.9):
+        return {
+            "label": label,
+            "score": score,
+            "coordinate": coordinate,
+            "order": order,
+        }
+
+    boxes = [
+        box("header", [50, 10, 550, 30]),
+        box("text", [50, 300, 550, 400], 2),
+        box("table", [50, 150, 550, 280]),
+        box("inline_formula", [100, 320, 150, 340], 3),
+        box("paragraph_title", [50, 60, 550, 120], 1),
+        box("text", [50, 700, 550, 750], 4, score=0.1),
+    ]
+    calls = []
+
+    class LayoutDetection:
+        def __init__(self, model_name):
+            calls.append(model_name)
+
+        def predict(self, image, threshold, **options):
+            assert image.shape == (800, 600, 3)
+            assert (
+                options["layout_nms"]
+                and options["layout_merge_bboxes_mode"][3] == "large"
+            )
+            return [SimpleNamespace(json={"res": {"boxes": boxes}})]
+
+    monkeypatch.setitem(
+        sys.modules, "paddleocr", SimpleNamespace(LayoutDetection=LayoutDetection)
+    )
+    runner = create_vlm_runner("paddleocr_vl_18", "http://mock.local/v1")
+    blocks = runner._detect(Image.new("RGB", (600, 800), "white"))
+    assert calls == [runner.profile.layout.detector]
+    assert [block.label for block in blocks] == [
+        "header",
+        "paragraph_title",
+        "table",
+        "text",
+    ]
+
+
+def test_detector_runner_rejects_unknown_detector():
+    profile = load_profile("paddleocr_vl_16").model_copy(deep=True)
+    profile.layout.detector = "unknown"
+    runner = DetectorVlmRunner(profile, VlmConfig("http://mock.local/v1"))
+    with pytest.raises(VlmError, match="requires passing a LayoutDetector"):
+        runner._detect(Image.new("RGB", (10, 10), "white"))
+
+
+def test_single_pass_keeps_repeated_table_tokens_and_truncates_loops():
+    table = (
+        r"<x_0.1><y_0.1>\begin{tabular}{llll} a & b & c & d \ "
+        + "<ecel><ecel><ecel><ecel><ecel>"
+        + r"\end{tabular}<x_0.9><y_0.5><class_Table>"
+    )
+    seen = []
+
+    def clean(payload):
+        seen.append(payload)
+        return table, "stop"
+
+    image = Image.new("RGB", (100, 100), "white")
+    runner = create_vlm_runner(
+        "nemotron_parse", "http://mock.local/v1", client=_mock_client(clean)
+    )
+    blocks = runner.parse_page_image(image, (100.0, 100.0))
+    assert len(seen) == 1 and "vlm_repetition_truncated" not in blocks[0].warnings
+
+    loop = (
+        "<x_0.1><y_0.1>Intro<x_0.9><y_0.2><class_Text>"
+        + "<x_0.1><y_0.3>"
+        + "same words again " * 40
+        + "<x_0.9><y_0.9><class_Text>"
+    )
+    runner = create_vlm_runner(
+        "nemotron_parse",
+        "http://mock.local/v1",
+        client=_mock_client(lambda _payload: (loop, "stop")),
+    )
+    blocks = runner.parse_page_image(image, (100.0, 100.0))
+    assert [block.text for block in blocks] == ["Intro"]
+    assert blocks[0].confidence == 0.45
+    assert "vlm_repetition_truncated" in blocks[0].warnings
+
+
+def test_length_stop_without_loop_retries_with_larger_budget():
+    budgets = []
+
+    def handler(payload):
+        budgets.append(payload["max_tokens"])
+        if len(budgets) == 1:
+            return "Notice to Alice Brown, Carol Diaz, Evan Fox and", "length"
+        return "Notice to Alice Brown, Carol Diaz, Evan Fox and Gina Hall.", "stop"
+
+    runner = create_vlm_runner(
+        "paddleocr_vl_18",
+        "http://mock.local/v1",
+        detector=lambda _image: [LayoutBlock("text", (0.1, 0.1, 0.2, 0.5))],
+        client=_mock_client(handler),
+    )
+    blocks = runner.parse_page_image(
+        Image.new("RGB", (400, 600), "white"), (400.0, 600.0)
+    )
+    assert budgets == [256, 4096]
+    assert blocks[0].text.endswith("Gina Hall.") and blocks[0].confidence == 0.95
+    assert not blocks[0].warnings

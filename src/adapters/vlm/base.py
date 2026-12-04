@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import base64
+import io
+import math
+import re
+import zlib
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from time import monotonic
+from time import sleep as _default_sleep
+from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+
+from PIL import Image
+
+from pdf.models import BBox
+from src.adapters.routing import PdfPreflightProfile
+
+if TYPE_CHECKING:
+    import httpx
+
+_HTML_TAG = re.compile(r"<[^>]*>")
+_REPEATED_TEXT = re.compile(r"(.{6,}?)\1{3,}")
+_ROWS = re.compile(r"<tr\b[^>]*>.*?</tr\s*>", re.IGNORECASE | re.DOTALL)
+_OTSL_ROWS = re.compile(r".*?<nl\s*/?>", re.DOTALL)
+
+CONTAINER_LABELS = {"list", "equation_block", "image_block"}
+FORMULA_LABELS = {"equation", "interline_equation", "formula"}
+IMAGE_LABELS = {"image", "picture", "figure", "unknown"}
+
+
+class VlmError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class VlmConfig:
+    base_url: str
+    model: str | None = None
+    api_key: str | None = None
+    layout_batch_size: int = 4
+    crop_batch_size: int = 8
+    step1_timeout_sec: float = 30
+    step2_crop_timeout_sec: float = 45
+    page_timeout_sec: float = 120
+
+    def __post_init__(self) -> None:
+        if min(self.layout_batch_size, self.crop_batch_size) < 1:
+            raise ValueError("VLM batch sizes must be positive")
+        for timeout in (
+            self.step1_timeout_sec,
+            self.step2_crop_timeout_sec,
+            self.page_timeout_sec,
+        ):
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("VLM timeouts must be finite and positive")
+
+
+@dataclass(frozen=True)
+class VlmBlock:
+    label: str
+    bbox: BBox
+    text: str = ""
+    confidence: float = 0.95
+    source: str = "vlm_sangfor"
+    warnings: tuple[str, ...] = ()
+    merge_prev: bool = False
+
+
+@dataclass(frozen=True)
+class LayoutBlock:
+    label: str
+    bbox: BBox
+    angle: int = 0
+    merge_prev: bool = False
+
+
+@dataclass(frozen=True)
+class Completion:
+    text: str
+    finish_reason: str | None = None
+
+
+type VerticalOcr = Callable[[Image.Image, BBox], str | None]
+# Returns normalized blocks already in reading order.
+type LayoutDetector = Callable[[Image.Image], Sequence[LayoutBlock]]
+type SleepFn = Callable[[float], None]
+
+
+@runtime_checkable
+class VlmPageRunner(Protocol):
+    @property
+    def parser_name(self) -> str: ...
+
+    @property
+    def model_name(self) -> str: ...
+
+    def parse_page_image(
+        self,
+        image: Image.Image,
+        page_size_pt: tuple[float, float],
+        preflight: PdfPreflightProfile | None = None,
+        *,
+        text_layer: VerticalOcr | None = None,
+    ) -> list[VlmBlock]: ...
+
+    def parse_page_images(
+        self,
+        pages: Sequence[tuple[Image.Image, tuple[float, float]]],
+    ) -> list[list[VlmBlock] | VlmError]: ...
+
+    def close(self) -> None: ...
+
+    def __enter__(self) -> Self: ...
+
+    def __exit__(self, *_exc: object) -> None: ...
+
+
+def repeat_start(text: str, *, table: bool = False) -> int | None:
+    lines = (
+        (list(_ROWS.finditer(text)) or list(_OTSL_ROWS.finditer(text)))
+        if table
+        else list(re.finditer(r"[^\n]+", text))
+    )
+    previous = ""
+    count = 0
+    second = 0
+    for line in lines:
+        value = " ".join(line[0].split())
+        if value and value == previous:
+            count += 1
+            if count == 2:
+                second = line.start()
+            if count == 5 and (not table or _HTML_TAG.sub("", value).strip()):
+                return second
+        else:
+            previous, count = value, 1
+
+    if table:
+        regions = (m.span(1) for m in re.finditer(r">([^<>]+)<", text))
+    else:
+        regions = ((0, len(text)),)
+    for start, end in regions:
+        positions = [index for index in range(start, end) if not text[index].isspace()]
+        compact = "".join(text[index] for index in positions)
+        if match := _REPEATED_TEXT.search(compact):
+            return positions[match.start() + len(match[1])]
+    return None
+
+
+def repetition_detected(
+    text: str, finish_reason: str | None = None, *, table: bool = False
+) -> bool:
+    if finish_reason == "length" or repeat_start(text, table=table) is not None:
+        return True
+    visible = _HTML_TAG.sub("", text) if table else text
+    data = visible.encode()
+    return len(visible) >= 160 and len(zlib.compress(data)) / len(data) < 0.22
+
+
+def clip_layout(
+    label: str, bbox: Sequence[float], angle: int = 0, merge_prev: bool = False
+) -> LayoutBlock | None:
+    if len(bbox) != 4 or not all(math.isfinite(value) for value in bbox):
+        return None
+    edges = [max(0.0, min(float(value), 1.0)) for value in bbox]
+    x0, x1 = sorted(edges[::2])
+    y0, y1 = sorted(edges[1::2])
+    return (
+        LayoutBlock(label, (x0, y0, x1, y1), angle, merge_prev)
+        if x0 < x1 and y0 < y1
+        else None
+    )
+
+
+def pixel_crop(image: Image.Image, box: BBox, angle: int = 0) -> Image.Image:
+    x0, y0, x1, y1 = box
+    crop = image.crop(
+        (
+            max(0, math.floor(x0 * image.width) - 4),
+            max(0, math.floor(y0 * image.height) - 4),
+            min(image.width, math.ceil(x1 * image.width) + 4),
+            min(image.height, math.ceil(y1 * image.height) + 4),
+        )
+    )
+    if angle:
+        crop = crop.rotate(angle, expand=True)
+    short = min(crop.size)
+    if short < 48:
+        crop = crop.resize(
+            tuple(round(edge * 64 / short) for edge in crop.size),
+            Image.Resampling.BICUBIC,
+        )
+    return crop
+
+
+def to_points(box: BBox, page_size: tuple[float, float]) -> BBox:
+    width, height = page_size
+    return tuple(
+        min(round(value * edge, 2), edge)
+        for value, edge in zip(box, (width, height) * 2, strict=True)
+    )
+
+
+def ensure_rgb(image: Image.Image) -> Image.Image:
+    if image.mode == "RGB":
+        return image
+    rgba = image.convert("RGBA")
+    background = Image.new("RGB", image.size, "white")
+    background.paste(rgba, mask=rgba.getchannel("A"))
+    return background
+
+
+def encode_png_data_url(image: Image.Image) -> str:
+    with io.BytesIO() as buffer:
+        image.save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+class OpenAIVlmClient:
+    def __init__(
+        self,
+        config: VlmConfig,
+        *,
+        client: httpx.Client | None = None,
+        sleep_fn: SleepFn | None = None,
+    ) -> None:
+        import httpx
+
+        self.config = config
+        self._client = client or httpx.Client(
+            limits=httpx.Limits(
+                max_connections=config.layout_batch_size + config.crop_batch_size
+            )
+        )
+        self._owns_client = client is None
+        self._sleep = sleep_fn
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _endpoint(self) -> str:
+        base = self.config.base_url.rstrip("/")
+        return (
+            f"{base}/chat/completions"
+            if base.endswith("/v1")
+            else f"{base}/v1/chat/completions"
+        )
+
+    def _headers(self) -> dict[str, str]:
+        return (
+            {"Authorization": f"Bearer {self.config.api_key}"}
+            if self.config.api_key
+            else {}
+        )
+
+    def _post(
+        self,
+        payload: dict[str, Any],
+        limit: float,
+        deadline: float,
+    ) -> httpx.Response:
+        import httpx
+
+        endpoint = self._endpoint()
+        headers = self._headers()
+        wait = self._sleep or _default_sleep
+        for delay in (0, 2, 5):
+            if deadline - monotonic() <= delay:
+                raise VlmError("VLM page timeout")
+            if delay:
+                wait(delay)
+            try:
+                response = self._client.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=min(limit, max(0.001, deadline - monotonic())),
+                )
+                response.raise_for_status()
+                return response
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code < 500 or delay == 5:
+                    raise VlmError(
+                        f"VLM returned HTTP {error.response.status_code}"
+                    ) from error
+            except httpx.TimeoutException as error:
+                if delay == 5:
+                    raise VlmError("VLM request timed out") from error
+            except httpx.RequestError as error:
+                if delay == 5:
+                    raise VlmError("Could not connect to VLM") from error
+        raise VlmError("VLM request failed")
+
+    def complete_image(
+        self,
+        image: Image.Image,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        image_first: bool = True,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        repetition_penalty: float | None = None,
+        max_tokens: int = 2048,
+        extra_body: dict[str, Any] | None = None,
+        limit: float,
+        deadline: float,
+    ) -> Completion:
+        image_part = {
+            "type": "image_url",
+            "image_url": {"url": encode_png_data_url(image)},
+        }
+        text_part = {"type": "text", "text": prompt}
+        content = [image_part, text_part] if image_first else [text_part, image_part]
+        messages: list[dict[str, Any]] = []
+        if system_prompt is not None:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": content})
+
+        payload: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": messages,
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_tokens": max_tokens,
+        }
+        if repetition_penalty is not None:
+            payload["repetition_penalty"] = repetition_penalty
+        if extra_body:
+            payload.update(extra_body)
+
+        try:
+            response = self._post(payload, limit, deadline)
+            choice = response.json()["choices"][0]
+            text = choice["message"]["content"]
+            if not isinstance(text, str):
+                raise TypeError("completion content must be text")
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            raise VlmError(
+                "VLM request failed or returned an invalid response"
+            ) from error
+        if monotonic() > deadline:
+            raise VlmError("VLM page timeout")
+        return Completion(text, choice.get("finish_reason"))

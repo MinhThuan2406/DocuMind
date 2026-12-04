@@ -1,0 +1,694 @@
+from __future__ import annotations
+
+import math
+import threading
+from abc import ABC, abstractmethod
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from time import monotonic
+from typing import TYPE_CHECKING, Any, Self
+
+from PIL import Image
+
+from pdf.text import xy_cut_order
+from src.adapters.routing import PdfPreflightProfile, crop_is_vertical
+from src.adapters.vlm.base import (
+    CONTAINER_LABELS,
+    FORMULA_LABELS,
+    IMAGE_LABELS,
+    Completion,
+    LayoutBlock,
+    LayoutDetector,
+    OpenAIVlmClient,
+    SleepFn,
+    VerticalOcr,
+    VlmBlock,
+    VlmConfig,
+    VlmError,
+    VlmPageRunner,
+    clip_layout,
+    ensure_rgb,
+    pixel_crop,
+    repeat_start,
+    repetition_detected,
+    to_points,
+)
+from src.adapters.vlm.parsers import parse_layout, parse_page_output
+from src.adapters.vlm.profile import VlmProfile, load_profile
+from src.adapters.vlm_content import normalize_text
+
+if TYPE_CHECKING:
+    import httpx
+
+
+def _resolve_prompts(profile: VlmProfile) -> tuple[str | None, dict[str, str]]:
+    prompts = profile.prompts
+    system = prompts.system
+    resolved: dict[str, str] = {}
+    if prompts.preset == "mineru_default":
+        from mineru_vl_utils.mineru_client import DEFAULT_PROMPTS
+        from mineru_vl_utils.vlm_client import DEFAULT_SYSTEM_PROMPT
+
+        if system is None:
+            system = DEFAULT_SYSTEM_PROMPT
+        resolved.update(
+            {
+                "layout": DEFAULT_PROMPTS["[layout]"],
+                "text": DEFAULT_PROMPTS["[default]"],
+                "table": DEFAULT_PROMPTS["table"],
+                "formula": DEFAULT_PROMPTS["equation"],
+                "chart": DEFAULT_PROMPTS["chart"],
+            }
+        )
+    for key in ("page", "layout", "text", "table", "formula", "chart"):
+        value = getattr(prompts, key)
+        if value is not None:
+            resolved[key] = value
+    return system, resolved
+
+
+def _map_label(label: str, profile: VlmProfile) -> str:
+    key = label.strip().lower().replace("-", "_").replace(" ", "_")
+    return profile.output.label_map.get(label, profile.output.label_map.get(key, key))
+
+
+class BaseVlmRunner(ABC):
+    def __init__(
+        self,
+        profile: VlmProfile,
+        config: VlmConfig,
+        *,
+        client: httpx.Client | None = None,
+        vertical_ocr: VerticalOcr | None = None,
+        sleep_fn: SleepFn | None = None,
+    ) -> None:
+        self.profile = profile
+        self.config = config if config.model else replace(config, model=profile.model)
+        self._http = OpenAIVlmClient(self.config, client=client, sleep_fn=sleep_fn)
+        self._vertical_ocr = vertical_ocr
+
+    @property
+    def parser_name(self) -> str:
+        return self.profile.name
+
+    @property
+    def model_name(self) -> str:
+        return self.config.model or self.profile.model
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _complete(
+        self,
+        image: Image.Image,
+        prompt: str,
+        *,
+        system_prompt: str | None,
+        deadline: float,
+        limit: float,
+        penalty: float | None,
+        max_tokens: int,
+    ) -> Completion:
+        decoding = self.profile.decoding
+        return self._http.complete_image(
+            image,
+            prompt,
+            system_prompt=system_prompt,
+            image_first=self.profile.prompts.image_first,
+            temperature=decoding.temperature,
+            top_p=decoding.top_p,
+            repetition_penalty=penalty,
+            max_tokens=max_tokens,
+            extra_body=decoding.extra_body,
+            limit=limit,
+            deadline=deadline,
+        )
+
+    def _strip_columns(
+        self,
+        image: Image.Image,
+        text_prompt: str,
+        system_prompt: str | None,
+        max_tokens: int,
+        penalty: float | None,
+        deadline: float,
+    ) -> str:
+        width, height = image.size
+        strip_width = max(1.0, height / 2.5)
+        count = max(2, math.ceil(width / strip_width))
+        texts = []
+        for index in range(count - 1, -1, -1):
+            crop = pixel_crop(image, (index / count, 0.0, (index + 1) / count, 1.0))
+            result = self._complete(
+                crop,
+                text_prompt,
+                system_prompt=system_prompt,
+                deadline=deadline,
+                limit=self.config.step2_crop_timeout_sec,
+                penalty=penalty,
+                max_tokens=max_tokens,
+            )
+            if not result.text.strip() or repetition_detected(
+                result.text, result.finish_reason
+            ):
+                return ""
+            texts.append(result.text)
+        return normalize_text("\n".join(texts))
+
+    def _recognize_crop(
+        self,
+        image: Image.Image,
+        layout: LayoutBlock,
+        page_size: tuple[float, float],
+        preflight: PdfPreflightProfile | None,
+        text_layer: VerticalOcr | None,
+        system_prompt: str | None,
+        prompts: dict[str, str],
+        deadline: float,
+    ) -> VlmBlock:
+        label = _map_label(layout.label, self.profile)
+        box = layout.bbox
+        points = to_points(box, page_size)
+        if label in IMAGE_LABELS or label in CONTAINER_LABELS:
+            return VlmBlock(label, points)
+
+        crop = pixel_crop(image, box, layout.angle)
+        area = (box[2] - box[0]) * (box[3] - box[1])
+        decoding = self.profile.decoding
+        default_penalty = decoding.repetition_penalty
+        formula_penalty = (
+            decoding.formula_repetition_penalty
+            if decoding.formula_repetition_penalty is not None
+            else default_penalty
+        )
+
+        max_tokens = min(2048, max(256, math.ceil(area * 4096)))
+        token_cap = decoding.text_max_tokens
+        initial = default_penalty
+        if label == "table":
+            prompt_key = "table"
+            max_tokens = token_cap = decoding.table_max_tokens
+        elif label in FORMULA_LABELS:
+            prompt_key = "formula"
+            max_tokens = token_cap = decoding.formula_max_tokens
+            initial = formula_penalty
+        elif label == "chart":
+            prompt_key = "chart"
+        else:
+            prompt_key = "text"
+
+        prompt = prompts.get(prompt_key) or prompts.get("text")
+        if prompt is None:
+            raise VlmError(
+                f"Profile '{self.profile.name}' has no prompt for '{prompt_key}'"
+            )
+
+        penalties: tuple[float | None, ...] = (initial, *decoding.retry_penalties)
+        completed = Completion("")
+        index = 0
+        while index < len(penalties):
+            completed = self._complete(
+                crop,
+                prompt,
+                system_prompt=system_prompt,
+                deadline=deadline,
+                limit=self.config.step2_crop_timeout_sec,
+                penalty=penalties[index],
+                max_tokens=max_tokens,
+            )
+            if prompt_key == "formula" and completed.finish_reason != "length":
+                return VlmBlock(
+                    label,
+                    points,
+                    completed.text,
+                    0.95 if index == 0 else 0.80,
+                )
+            if not repetition_detected(
+                completed.text, completed.finish_reason, table=label == "table"
+            ):
+                return VlmBlock(
+                    label,
+                    points,
+                    completed.text,
+                    0.95 if index == 0 else 0.80,
+                    merge_prev=layout.merge_prev,
+                )
+            # A length stop without a loop means the area-based budget was too small.
+            if (
+                completed.finish_reason == "length"
+                and max_tokens < token_cap
+                and repeat_start(completed.text, table=label == "table") is None
+            ):
+                max_tokens = token_cap
+                continue
+            index += 1
+
+        warnings: list[str] = []
+        vertical = (
+            preflight is not None and preflight.vertical_text_risk
+        ) or crop_is_vertical(
+            completed.text, points[2] - points[0], points[3] - points[1]
+        )
+        if vertical and prompt_key == "text":
+            warnings.append("vertical_text_risk")
+            for fallback in (self._vertical_ocr, text_layer):
+                if fallback is None:
+                    continue
+                text = fallback(crop, points)
+                if text and not repetition_detected(text):
+                    return VlmBlock(
+                        label,
+                        points,
+                        text,
+                        0.50,
+                        "ocr_fallback",
+                        (*warnings, "vlm_fallback_used"),
+                    )
+            strip_penalty = penalties[-1]
+            if text := self._strip_columns(
+                crop, prompt, system_prompt, max_tokens, strip_penalty, deadline
+            ):
+                return VlmBlock(
+                    label,
+                    points,
+                    text,
+                    0.80,
+                    warnings=tuple(warnings),
+                    merge_prev=layout.merge_prev,
+                )
+
+        start = repeat_start(completed.text, table=label == "table")
+        text = (
+            completed.text[:start].strip()
+            if start is not None
+            else completed.text.strip()
+        )
+        return VlmBlock(
+            label,
+            points,
+            text,
+            0.45,
+            warnings=(*warnings, "vlm_repetition_truncated"),
+            merge_prev=layout.merge_prev,
+        )
+
+    @abstractmethod
+    def _parse_page(
+        self,
+        image: Image.Image,
+        page_size: tuple[float, float],
+        preflight: PdfPreflightProfile | None,
+        text_layer: VerticalOcr | None,
+        executor: ThreadPoolExecutor,
+    ) -> list[VlmBlock]: ...
+
+    def parse_page_image(
+        self,
+        image: Image.Image,
+        page_size_pt: tuple[float, float],
+        preflight: PdfPreflightProfile | None = None,
+        *,
+        text_layer: VerticalOcr | None = None,
+    ) -> list[VlmBlock]:
+        with ThreadPoolExecutor(max_workers=self.config.crop_batch_size) as crops:
+            return self._parse_page(image, page_size_pt, preflight, text_layer, crops)
+
+    def parse_page_images(
+        self,
+        pages: Sequence[tuple[Image.Image, tuple[float, float]]],
+    ) -> list[list[VlmBlock] | VlmError]:
+        def parse(
+            page: tuple[Image.Image, tuple[float, float]],
+        ) -> list[VlmBlock] | VlmError:
+            try:
+                return self._parse_page(*page, None, None, crops)
+            except VlmError as error:
+                return error
+
+        with (
+            ThreadPoolExecutor(max_workers=self.config.crop_batch_size) as crops,
+            ThreadPoolExecutor(max_workers=self.config.layout_batch_size) as layouts,
+        ):
+            return list(layouts.map(parse, pages))
+
+
+class TwoStepVlmRunner(BaseVlmRunner):
+    def _parse_page(
+        self,
+        image: Image.Image,
+        page_size: tuple[float, float],
+        preflight: PdfPreflightProfile | None,
+        text_layer: VerticalOcr | None,
+        executor: ThreadPoolExecutor,
+    ) -> list[VlmBlock]:
+        if any(not math.isfinite(edge) or edge <= 0 for edge in page_size):
+            raise ValueError("Page dimensions must be finite and positive")
+        system_prompt, prompts = _resolve_prompts(self.profile)
+        layout_prompt = prompts.get("layout")
+        if layout_prompt is None:
+            raise VlmError(f"Profile '{self.profile.name}' has no layout prompt")
+
+        deadline = monotonic() + self.config.page_timeout_sec
+        image = ensure_rgb(image)
+        layout_cfg = self.profile.layout
+        layout_image = (
+            image.resize(layout_cfg.size, Image.Resampling.BICUBIC)
+            if layout_cfg.size
+            else image
+        )
+        layout_penalty = (
+            1.0 if self.profile.decoding.repetition_penalty is not None else None
+        )
+        layout = self._complete(
+            layout_image,
+            layout_prompt,
+            system_prompt=system_prompt,
+            deadline=deadline,
+            limit=self.config.step1_timeout_sec,
+            penalty=layout_penalty,
+            max_tokens=layout_cfg.max_tokens,
+        )
+        if layout.finish_reason == "length" and layout_cfg.retry_max_tokens:
+            layout = self._complete(
+                layout_image,
+                layout_prompt,
+                system_prompt=system_prompt,
+                deadline=deadline,
+                limit=self.config.page_timeout_sec,
+                penalty=layout_penalty,
+                max_tokens=layout_cfg.retry_max_tokens,
+            )
+        blocks = parse_layout(layout_cfg.parser, layout.text)
+        if not blocks and (
+            layout.finish_reason == "length"
+            or layout.text.strip()
+            or preflight is not None
+        ):
+            raise VlmError(
+                "VLM layout exceeded its token budget"
+                if layout.finish_reason == "length"
+                else "VLM returned no valid layout blocks"
+            )
+        futures = [
+            executor.submit(
+                self._recognize_crop,
+                image,
+                block,
+                page_size,
+                preflight,
+                text_layer,
+                system_prompt,
+                prompts,
+                deadline,
+            )
+            for block in blocks
+        ]
+        try:
+            return [future.result() for future in futures]
+        finally:
+            for future in futures:
+                future.cancel()
+
+
+class SinglePassVlmRunner(BaseVlmRunner):
+    def _parse_page(
+        self,
+        image: Image.Image,
+        page_size: tuple[float, float],
+        preflight: PdfPreflightProfile | None,
+        text_layer: VerticalOcr | None,
+        executor: ThreadPoolExecutor,
+    ) -> list[VlmBlock]:
+        del text_layer, executor
+        if any(not math.isfinite(edge) or edge <= 0 for edge in page_size):
+            raise ValueError("Page dimensions must be finite and positive")
+        system_prompt, prompts = _resolve_prompts(self.profile)
+        page_prompt = prompts.get("page")
+        if page_prompt is None:
+            raise VlmError(f"Profile '{self.profile.name}' has no page prompt")
+
+        deadline = monotonic() + self.config.page_timeout_sec
+        image = ensure_rgb(image)
+        layout_cfg = self.profile.layout
+        page_image = (
+            image.resize(layout_cfg.size, Image.Resampling.BICUBIC)
+            if layout_cfg.size
+            else image
+        )
+        decoding = self.profile.decoding
+        penalties: tuple[float | None, ...] = (
+            decoding.repetition_penalty,
+            *decoding.retry_penalties,
+        )
+        completed = Completion("")
+        truncated = False
+        for index, penalty in enumerate(penalties):
+            budget = (
+                layout_cfg.retry_max_tokens
+                if index > 0 and layout_cfg.retry_max_tokens
+                else layout_cfg.max_tokens
+            )
+            completed = self._complete(
+                page_image,
+                page_prompt,
+                system_prompt=system_prompt,
+                deadline=deadline,
+                limit=self.config.page_timeout_sec,
+                penalty=penalty,
+                max_tokens=budget,
+            )
+            if not repetition_detected(
+                completed.text, completed.finish_reason, table=True
+            ):
+                truncated = False
+                break
+            truncated = True
+
+        text = completed.text
+        if truncated and (start := repeat_start(text, table=True)) is not None:
+            text = text[:start]
+        blocks = parse_page_output(
+            layout_cfg.parser, text, page_size, self.profile.output.label_map
+        )
+        if not blocks and (
+            completed.finish_reason == "length" or text.strip() or preflight is not None
+        ):
+            raise VlmError(
+                "VLM single-pass output exceeded its token budget"
+                if completed.finish_reason == "length"
+                else "VLM returned no valid page blocks"
+            )
+        if not truncated:
+            return blocks
+        return [
+            replace(
+                block,
+                confidence=min(block.confidence, 0.45),
+                warnings=(*block.warnings, "vlm_repetition_truncated"),
+            )
+            for block in blocks
+        ]
+
+
+def _normalized(
+    boxes: Iterable[tuple[str, Sequence[float]]], width: int, height: int
+) -> list[LayoutBlock]:
+    blocks = []
+    for label, (x0, y0, x1, y1) in boxes:
+        block = clip_layout(label, (x0 / width, y0 / height, x1 / width, y1 / height))
+        if block:
+            blocks.append(block)
+    return blocks
+
+
+def _contains(outer: Sequence[float], inner: Sequence[float]) -> bool:
+    x, y = (inner[0] + inner[2]) / 2, (inner[1] + inner[3]) / 2
+    return outer[0] <= x <= outer[2] and outer[1] <= y <= outer[3]
+
+
+def _heron_detector(name: str, threshold: float) -> LayoutDetector:
+    from pdf.backends.registry import get
+
+    backend = get("detector", name)
+
+    def detect(image: Image.Image) -> list[LayoutBlock]:
+        width, height = image.size
+        items = [item for item in backend.detect(image) if item.score >= threshold]
+        ordered = xy_cut_order(
+            items, lambda item: item.bbox, page_rect=(0, 0, width, height)
+        )
+        return _normalized(
+            ((str(item.label), item.bbox) for item in ordered), width, height
+        )
+
+    return detect
+
+
+def _paddle_detector(
+    name: str, threshold: float, options: dict[str, Any]
+) -> LayoutDetector:
+    import numpy as np
+    from paddleocr import LayoutDetection
+
+    model = LayoutDetection(model_name=name)
+
+    def detect(image: Image.Image) -> list[LayoutBlock]:
+        width, height = image.size
+        bgr = np.asarray(image)[:, :, ::-1]
+        result = next(iter(model.predict(bgr, threshold=threshold, **options)))
+        return _order_paddle_boxes(
+            result.json.get("res", result.json)["boxes"], width, height, threshold
+        )
+
+    return detect
+
+
+def _order_paddle_boxes(
+    boxes: Sequence[dict], width: int, height: int, threshold: float
+) -> list[LayoutBlock]:
+    boxes = [box for box in boxes if box["score"] >= threshold]
+    regions = [box["coordinate"] for box in boxes if box["label"] != "inline_formula"]
+    boxes = [
+        box
+        for box in boxes
+        if box["label"] != "inline_formula"
+        or not any(_contains(region, box["coordinate"]) for region in regions)
+    ]
+    # Unordered boxes already sit at their reading position in Paddle's list.
+    ranked = iter(
+        sorted(
+            (box for box in boxes if box.get("order") is not None),
+            key=lambda box: box["order"],
+        )
+    )
+    ordered = [next(ranked) if box.get("order") is not None else box for box in boxes]
+    return _normalized(
+        ((box["label"], box["coordinate"]) for box in ordered), width, height
+    )
+
+
+class DetectorVlmRunner(BaseVlmRunner):
+    def __init__(
+        self,
+        profile: VlmProfile,
+        config: VlmConfig,
+        *,
+        detector: LayoutDetector | None = None,
+        client: httpx.Client | None = None,
+        vertical_ocr: VerticalOcr | None = None,
+        sleep_fn: SleepFn | None = None,
+    ) -> None:
+        super().__init__(
+            profile,
+            config,
+            client=client,
+            vertical_ocr=vertical_ocr,
+            sleep_fn=sleep_fn,
+        )
+        self._detector = detector
+        self._detector_lock = threading.Lock()
+
+    def _detect(self, image: Image.Image) -> list[LayoutBlock]:
+        with self._detector_lock:
+            if self._detector is None:
+                name = self.profile.layout.detector or ""
+                threshold = self.profile.layout.threshold
+                if name in {"heron", "heron-onnx"}:
+                    self._detector = _heron_detector(name, threshold)
+                elif name.startswith("PP-DocLayout"):
+                    self._detector = _paddle_detector(
+                        name, threshold, self.profile.layout.detector_options
+                    )
+                else:
+                    raise VlmError(
+                        f"Detector '{name}' requires passing a LayoutDetector to create_vlm_runner()"
+                    )
+            return list(self._detector(image))
+
+    def _parse_page(
+        self,
+        image: Image.Image,
+        page_size: tuple[float, float],
+        preflight: PdfPreflightProfile | None,
+        text_layer: VerticalOcr | None,
+        executor: ThreadPoolExecutor,
+    ) -> list[VlmBlock]:
+        if any(not math.isfinite(edge) or edge <= 0 for edge in page_size):
+            raise ValueError("Page dimensions must be finite and positive")
+        system_prompt, prompts = _resolve_prompts(self.profile)
+        deadline = monotonic() + self.config.page_timeout_sec
+        image = ensure_rgb(image)
+        blocks = self._detect(image)
+        if not blocks and preflight is not None:
+            raise VlmError("Layout detector returned no valid blocks")
+        futures = [
+            executor.submit(
+                self._recognize_crop,
+                image,
+                block,
+                page_size,
+                preflight,
+                text_layer,
+                system_prompt,
+                prompts,
+                deadline,
+            )
+            for block in blocks
+        ]
+        try:
+            return [future.result() for future in futures]
+        finally:
+            for future in futures:
+                future.cancel()
+
+
+def create_vlm_runner(
+    profile: str | Path | VlmProfile,
+    config: VlmConfig | str,
+    *,
+    api_key: str | None = None,
+    client: httpx.Client | None = None,
+    vertical_ocr: VerticalOcr | None = None,
+    detector: LayoutDetector | None = None,
+    sleep_fn: SleepFn | None = None,
+) -> VlmPageRunner:
+    loaded = load_profile(profile)
+    if isinstance(config, str):
+        resolved_config = VlmConfig(config, model=loaded.model, api_key=api_key)
+    else:
+        resolved_config = config
+
+    if loaded.driver == "vlm_two_step":
+        return TwoStepVlmRunner(
+            loaded,
+            resolved_config,
+            client=client,
+            vertical_ocr=vertical_ocr,
+            sleep_fn=sleep_fn,
+        )
+    if loaded.driver == "single_pass":
+        return SinglePassVlmRunner(
+            loaded,
+            resolved_config,
+            client=client,
+            vertical_ocr=vertical_ocr,
+            sleep_fn=sleep_fn,
+        )
+    if loaded.driver == "detector_then_vlm":
+        return DetectorVlmRunner(
+            loaded,
+            resolved_config,
+            detector=detector,
+            client=client,
+            vertical_ocr=vertical_ocr,
+            sleep_fn=sleep_fn,
+        )
+    raise ValueError(f"Unsupported VLM driver: {loaded.driver}")

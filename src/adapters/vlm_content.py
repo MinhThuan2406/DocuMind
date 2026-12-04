@@ -18,7 +18,18 @@ _GLYPH = re.compile(r"\(cid:\d+\)|[\ue000-\uf8ff\U000f0000-\U0010fffd]", re.IGNO
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f]")
 _DITTO = frozenset({"↑", "〃", "同上", "同左", '"', "”"})
 _CONTINUED = re.compile(r"[（(]\s*(?:続き?|continued)\s*[)）]", re.IGNORECASE)
-_OTSL_CELL = re.compile(r"<[felux]cel>")
+_OTSL_CELL = re.compile(r"<(?:[felux]cel|ched|rhed|srow)\s*/?>", re.IGNORECASE)
+_OTSL_TOKEN = re.compile(
+    r"<(fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|nl)\s*/?>", re.IGNORECASE
+)
+_LATEX_TABULAR = re.compile(
+    r"\\begin\{tabular\*?\}(?:\{[^}]*\})?\{[^}]*\}([\s\S]*?)\\end\{tabular\*?\}"
+)
+_LATEX_MULTICOL = re.compile(r"\\multicolumn\{(\d+)\}\{[^}]*\}\{([\s\S]*)\}")
+_LATEX_MULTIROW = re.compile(r"\\multirow\{(\d+)\}\{[^}]*\}\{([\s\S]*)\}")
+_LATEX_RULE = re.compile(
+    r"\\(?:hline|toprule|midrule|bottomrule|cline\{[^}]*\}|cmidrule(?:\([^)]*\))?\{[^}]*\})"
+)
 
 
 def has_unmapped_glyph(text: str) -> bool:
@@ -105,17 +116,88 @@ def _cell_text(cell: html.HtmlElement) -> str:
     return normalize_text(text)
 
 
-def parse_table(text: str, *, table_id: str = "") -> Table | None:
-    if "<table" not in text.casefold() and (start := _OTSL_CELL.search(text)):
-        try:
-            from mineru_vl_utils.post_process.otsl2html import convert_otsl_to_html
+def _otsl_to_html(text: str) -> str:
+    payload = re.split(r"</otsl>|<\|[^|]+\|>", text, maxsplit=1)[0]
+    matches = list(_OTSL_TOKEN.finditer(payload))
+    if not matches:
+        return ""
+    rows: list[list[tuple[str, str]]] = [[]]
+    for index, match in enumerate(matches):
+        token = match[1].lower()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(payload)
+        if token == "nl":
+            if rows[-1]:
+                rows.append([])
+            continue
+        cell_text = payload[match.end() : end].strip()
+        rows[-1].append((token, "" if token == "ecel" else cell_text))
+    rows = [row for row in rows if row]
+    if not rows:
+        return ""
 
-            payload = re.split(
-                r"</otsl>|<\|[^|]+\|>", text[start.start() :], maxsplit=1
-            )[0]
-            text = convert_otsl_to_html(payload)
-        except (ImportError, IndexError, TypeError, ValueError):
-            return None
+    num_cols = max(len(row) for row in rows)
+    grid = [row + [("ecel", "")] * (num_cols - len(row)) for row in rows]
+    origin_tokens = {"fcel", "ecel", "ched", "rhed", "srow"}
+    html_rows: list[str] = []
+    for r, row in enumerate(grid):
+        cells_html: list[str] = []
+        for c, (token, content) in enumerate(row):
+            if token not in origin_tokens:
+                continue
+            colspan = 1
+            while c + colspan < num_cols and row[c + colspan][0] == "lcel":
+                colspan += 1
+            rowspan = 1
+            while r + rowspan < len(grid) and grid[r + rowspan][c][0] == "ucel":
+                rowspan += 1
+            tag = "th" if token in {"ched", "rhed", "srow"} else "td"
+            attrs = ""
+            if rowspan > 1:
+                attrs += f' rowspan="{rowspan}"'
+            if colspan > 1:
+                attrs += f' colspan="{colspan}"'
+            cells_html.append(f"<{tag}{attrs}>{escape(content)}</{tag}>")
+        if cells_html:
+            html_rows.append("<tr>" + "".join(cells_html) + "</tr>")
+    return "<table>" + "".join(html_rows) + "</table>" if html_rows else ""
+
+
+def _latex_table_to_html(text: str) -> str:
+    match = _LATEX_TABULAR.search(text)
+    if not match:
+        return ""
+    body = _LATEX_RULE.sub("", match[1]).strip()
+    raw_rows = [row.strip() for row in re.split(r"\\\\", body) if row.strip()]
+    html_rows: list[str] = []
+    for row_index, raw_row in enumerate(raw_rows):
+        cols = [col.strip() for col in re.split(r"(?<!\\)&", raw_row)]
+        tag = "th" if row_index == 0 else "td"
+        cells_html: list[str] = []
+        for col in cols:
+            colspan, rowspan = 1, 1
+            cell_text = col
+            if m_col := _LATEX_MULTICOL.fullmatch(cell_text):
+                colspan, cell_text = int(m_col[1]), m_col[2].strip()
+            if m_row := _LATEX_MULTIROW.fullmatch(cell_text):
+                rowspan, cell_text = int(m_row[1]), m_row[2].strip()
+            attrs = ""
+            if rowspan > 1:
+                attrs += f' rowspan="{rowspan}"'
+            if colspan > 1:
+                attrs += f' colspan="{colspan}"'
+            cells_html.append(f"<{tag}{attrs}>{escape(cell_text)}</{tag}>")
+        if cells_html:
+            html_rows.append("<tr>" + "".join(cells_html) + "</tr>")
+    return "<table>" + "".join(html_rows) + "</table>" if html_rows else ""
+
+
+def parse_table(text: str, *, table_id: str = "") -> Table | None:
+    lowered = text.casefold()
+    if "<table" not in lowered:
+        if start := _OTSL_CELL.search(text):
+            text = _otsl_to_html(text[start.start() :])
+        elif r"\begin{tabular" in text:
+            text = _latex_table_to_html(text)
     try:
         root = html.fragment_fromstring(text, create_parent=True)
     except (etree.Error, ValueError):
