@@ -156,13 +156,10 @@ export function App() {
           <div className="flex h-full flex-col items-center justify-center bg-[#f7f7f8] p-6 text-center">
             <GitCompareArrows className="h-8 w-8 text-[#777777]" />
             <p className="mt-3 text-sm font-medium text-[#171717]">
-              Cross-Document Conflict Dashboard
+              Conflict Dashboard
             </p>
             <p className="mt-1 max-w-md text-xs text-[#777777]">
-              The current <code className="rounded bg-white px-1 py-0.5">demo</code> backend
-              currently serves the Parsing API (<code className="rounded bg-white px-1 py-0.5">/api/documents</code>).
-              Once <code className="rounded bg-white px-1 py-0.5">src/backend/indexing/</code> and
-              consistency endpoints are added, cross-document conflicts will appear here.
+              Conflict checking is not connected yet.
             </p>
           </div>
         )}

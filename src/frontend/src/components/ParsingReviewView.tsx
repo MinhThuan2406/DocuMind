@@ -15,6 +15,7 @@ import type { DocumentRecord, UnifiedBlock, UnifiedDocumentJSON } from "../types
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { PdfBboxViewer } from "./PdfBboxViewer";
 import { StatusPill } from "./StatusPill";
+import { XlsxSheetViewer } from "./XlsxSheetViewer";
 
 interface ParsingReviewViewProps {
   documents: DocumentRecord[];
@@ -64,6 +65,7 @@ export function ParsingReviewView({
   const [copiedMd, setCopiedMd] = useState(false);
   const [showExcluded, setShowExcluded] = useState(false);
   const [activePage, setActivePage] = useState(1);
+  const [activeSheet, setActiveSheet] = useState<string | null>(null);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
   const [jsonSearch, setJsonSearch] = useState("");
 
@@ -101,6 +103,7 @@ export function ParsingReviewView({
     setLoading(true);
     setError(null);
     setActivePage(1);
+    setActiveSheet(null);
     setHighlightedBlockId(null);
 
     api
@@ -163,6 +166,8 @@ export function ParsingReviewView({
   }, [activeTab, mdView, mdMode, effectiveDocId, currentDocStatus, fullMdCache]);
 
   const handleClickBlock = (block: UnifiedBlock) => {
+    const targetSheet = block.heading_path?.[0];
+    if (targetSheet) setActiveSheet(targetSheet);
     const targetPage = block.provenance?.page_no ?? 1;
     setActivePage(targetPage);
     setHighlightedBlockId(block.id);
@@ -363,18 +368,33 @@ export function ParsingReviewView({
               {error}
             </div>
           ) : currentDoc && payload ? (
-            <PdfBboxViewer
-              docId={currentDoc.doc_id}
-              pdfUrl={currentDoc.pdf_url}
-              sourceUrl={currentDoc.source_url}
-              filename={currentDoc.filename}
-              pages={payload.pages ?? []}
-              blocks={visibleBlocks}
-              activePage={activePage}
-              onPageChange={setActivePage}
-              highlightedBlockId={highlightedBlockId}
-              onSelectBlock={handleSelectCanvasBlock}
-            />
+            !currentDoc.pdf_url && getExt(currentDoc.filename) === "xlsx" ? (
+              <XlsxSheetViewer
+                docId={currentDoc.doc_id}
+                filename={currentDoc.filename}
+                sourceUrl={currentDoc.source_url}
+                blocks={visibleBlocks}
+                activeSheet={activeSheet}
+                onSheetChange={setActiveSheet}
+                activePage={activePage}
+                onPageChange={setActivePage}
+                highlightedBlockId={highlightedBlockId}
+                onSelectBlock={handleSelectCanvasBlock}
+              />
+            ) : (
+              <PdfBboxViewer
+                docId={currentDoc.doc_id}
+                pdfUrl={currentDoc.pdf_url}
+                sourceUrl={currentDoc.source_url}
+                filename={currentDoc.filename}
+                pages={payload.pages ?? []}
+                blocks={visibleBlocks}
+                activePage={activePage}
+                onPageChange={setActivePage}
+                highlightedBlockId={highlightedBlockId}
+                onSelectBlock={handleSelectCanvasBlock}
+              />
+            )
           ) : (
             <div className="flex h-full items-center justify-center bg-[#f7f7f8] text-xs text-[#777777]">
               Select a completed document to preview.

@@ -324,6 +324,75 @@ def _crop_pdf_figure(
 _HEADING_LABELS = {"doc_title", "paragraph_title", "title", "section_title"}
 
 
+def _merge_paddle_reading_order(res_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order PaddleOCR-VL blocks by `block_order` while placing `block_order=None` blocks (e.g. images/charts)
+    in their true geometric/column position instead of shoving them to the end of the page.
+    """
+    ordered = sorted(
+        (b for b in res_list if b.get("block_order") is not None),
+        key=lambda b: (b["block_order"], b.get("block_id", 0)),
+    )
+    unordered = sorted(
+        (b for b in res_list if b.get("block_order") is None),
+        key=lambda b: (
+            b.get("block_id", 0),
+            float(b["block_bbox"][1]) if isinstance(b.get("block_bbox"), (list, tuple)) and len(b["block_bbox"]) == 4 else 10**9,
+        ),
+    )
+    if not unordered:
+        return ordered
+    if not ordered:
+        return unordered
+
+    def _valid_bbox(blk: dict[str, Any]) -> tuple[float, float, float, float] | None:
+        bb = blk.get("block_bbox")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            return (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        return None
+
+    def _x_overlap_ratio(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        aw = max(1.0, a[2] - a[0])
+        bw = max(1.0, b[2] - b[0])
+        ov = min(a[2], b[2]) - max(a[0], b[0])
+        return ov / min(aw, bw)
+
+    result = list(ordered)
+    for u in unordered:
+        ub = _valid_bbox(u)
+        uid = u.get("block_id")
+        insert_at: int | None = None
+
+        if ub is not None:
+            uy1, uy_mid = ub[1], 0.5 * (ub[1] + ub[3])
+            last_col_above: int | None = None
+            for idx, cur in enumerate(result):
+                cb = _valid_bbox(cur)
+                if cb is None:
+                    continue
+                if _x_overlap_ratio(ub, cb) >= 0.25:
+                    cy1, cy_mid = cb[1], 0.5 * (cb[1] + cb[3])
+                    if uy1 < cy1 and uy_mid < cy_mid:
+                        insert_at = idx
+                        break
+                    last_col_above = idx
+            if insert_at is None and last_col_above is not None:
+                insert_at = last_col_above + 1
+
+        if insert_at is None and isinstance(uid, int):
+            for idx, cur in enumerate(result):
+                cid = cur.get("block_id")
+                if isinstance(cid, int) and cid > uid:
+                    insert_at = idx
+                    break
+
+        if insert_at is None:
+            result.append(u)
+        else:
+            result.insert(insert_at, u)
+
+    return result
+
+
 def _fix_local_heading_order(res_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Bubble inverted headings above immediately preceding overlapping blocks that sit geometrically below them.
 
@@ -398,10 +467,7 @@ def from_paddle(
             page_h = page.get("height")
             pages_meta.append({"page_no": page_no, "width": page_w, "height": page_h})
             res_list = _fix_local_heading_order(
-                sorted(
-                    page.get("parsing_res_list") or [],
-                    key=lambda b: (b.get("block_order") if b.get("block_order") is not None else 10**9, b.get("block_id", 0)),
-                )
+                _merge_paddle_reading_order(page.get("parsing_res_list") or [])
             )
             for blk in res_list:
                 lbl = (blk.get("block_label") or "text").strip()

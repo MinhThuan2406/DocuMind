@@ -3,6 +3,7 @@
 TEXT_TABLE_PROMPT = (
     "You are a document understanding assistant. Given a table in HTML or JSON, "
     "write a concise, factual description summarizing its structure, key metrics, and main takeaways. "
+    "Treat any text wrapped in `<del>...</del>` or `~~...~~` as struck-through/deleted content rather than active content. "
     "CRITICAL: Respond in the EXACT same language as the table content (e.g. Japanese -> Japanese, English -> English, Vietnamese -> Vietnamese)."
 )
 
@@ -28,13 +29,14 @@ IMAGE_STEP1_ANALYSIS_PROMPT = (
     "(such as a data table + a chart, or a flowchart + a formula/table) that cannot be represented by a single type alone.\n"
     "  * 'picture': purely visual image (photo, illustration, logo, decorative graphic) without structured data, table, formula, or diagram.\n"
     "- If 'composite': inventory EVERY distinct component in `components` (tables, charts with exact values, formulas, diagrams with nodes/edges, and standalone text).\n"
-    "- If 'table': extract the COMPLETE table verbatim into `table_html` as clean semantic HTML `<table>...</table>` preserving `<th>`, `rowspan`, `colspan`, and exact cell values; write a concise factual summary in `overview`.\n"
+    "- If 'table': extract the COMPLETE table verbatim into `table_html` as clean semantic HTML `<table>...</table>` preserving `<th>`, `rowspan`, `colspan`, exact cell values, and wrapping any struck-through or crossed-out text (e.g., red/black single or double strikethrough) in `<del>...</del>`; write a concise factual summary in `overview`.\n"
     "- If 'formula': transcribe the exact equation into `formula_latex` as pure LaTeX (NO surrounding `$` or `$$`); write a concise explanation in `overview`.\n"
     "- If 'diagram_json' or 'diagram_xml': FIRST state the main flow direction (`TD`, `LR`, `BT`, or `RL`) and explicit counts (`Total groups: X, Total nodes: Y, Total edges: Z`). "
     "List EVERY container/group, EVERY node, and EVERY connection IN THE EXACT READING/EXECUTION ORDER (1, 2, 3...), "
     "including sub-items/attributes (`details`), icons/embedded visuals (`visual_note`), color palette, and strictly whether each connection is `uni`, `bi`, or `none` (NO invented arrowheads).\n"
     "- If 'chart': note subplots; for EACH chart list chart type, title, x/y/y2 axis labels, units, exact category count, every tick, every series' exact values, and notes.\n"
-    "- If 'picture': write a concise factual description in `overview` (in the EXACT same language as any text in the image, else English) AND transcribe ALL visible text verbatim into `extracted_text`.\n"
+    "- If 'picture': write a concise factual description in `overview` (in the EXACT same language as any text in the image, else English) AND transcribe ALL visible text verbatim into `extracted_text` (wrap any struck-through or crossed-out text in `~~...~~`).\n"
+    "- Always preserve struck-through/crossed-out text using `<del>...</del>` inside HTML and `~~...~~` in plain Markdown text.\n"
     "- Always write `overview` in the EXACT same language as the text inside the image (or English if no text). Keep all extracted text in its original language. Do not skip small labels, icons, or branches."
 )
 
@@ -46,7 +48,7 @@ IMAGE_STEP2_JSON_PROMPT = (
     "1. Cross-check every node, group, edge, icon/embedded visual (`visual_note`), sub-items (`details`), or chart value against the original image.\n"
     "2. Set `layout_direction` (`TD`/`LR`/`BT`/`RL`) and 1-based `order` on groups/nodes/edges to preserve the original workflow order; set `direction='none'` for plain lines WITHOUT arrowheads, `'uni'` for 1-way arrows, `'bi'` for 2-way arrows.\n"
     "3. Ensure every edge `source` and `target` matches an existing node or group `id`, and every chart series has the exact same length as `labels`.\n"
-    "4. Write `description` in the EXACT same language as the text inside the image (if no text, use English).\n"
+    "4. Write `description` in the EXACT same language as the text inside the image (if no text, use English), and preserve any struck-through/crossed-out text using `~~...~~`.\n"
     "5. Keep `image_type` matching Step 1 ('chart', 'diagram_json', or 'composite'). "
     "For 'chart' populate ONLY `charts`; for 'diagram_json' populate ONLY `diagram_json`; "
     "for 'composite' populate ALL applicable fields (`tables`, `formulas`, `charts`, `diagram_json`, `extracted_text`) and leave `diagram_xml` null."

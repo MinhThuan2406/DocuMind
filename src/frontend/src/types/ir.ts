@@ -307,3 +307,26 @@ export interface UnifiedDocumentJSON {
   blocks: UnifiedBlock[];
 }
 
+export interface XlsxSheetMerge {
+  row: number;
+  col: number;
+  rowspan: number;
+  colspan: number;
+}
+
+export interface XlsxSheetInfo {
+  name: string;
+  mode: "grid" | "pdf";
+  pdf_url?: string;
+  pages?: UnifiedPage[];
+  rows?: string[][];
+  merges?: XlsxSheetMerge[];
+  total_rows?: number;
+  total_cols?: number;
+}
+
+export interface XlsxSheetsResponse {
+  doc_id: string;
+  sheets: XlsxSheetInfo[];
+}
+

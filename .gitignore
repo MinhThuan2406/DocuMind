@@ -35,3 +35,10 @@ docs/
 feat/
 outputs/
 
+# Runtime uploads & outputs (keep prepared fixtures and .gitkeep)
+data/inputs/uploads/*
+!data/inputs/uploads/.gitkeep
+data/outputs/runs/*
+!data/outputs/runs/.gitkeep
+~$*
+
