@@ -1,8 +1,8 @@
 services:
   backend:
     build:
-      context: .
-      dockerfile: src/backend/Dockerfile
+      context: ./src/backend
+      dockerfile: Dockerfile
     container_name: documind-backend
     ports:
       - "8000:8000"

@@ -14,7 +14,11 @@ __pycache__/
 # Frontend / Node
 node_modules/
 dist/
+dist-ssr/
 .next/
+*.local
+logs/
+*.log
 
 # IDE / OS
 .DS_Store
