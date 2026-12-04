@@ -1,17 +1,13 @@
 import {
   ChevronDown,
   ChevronUp,
-  FileSpreadsheet,
-  FileText,
-  Image as ImageIcon,
-  Layers,
-  Presentation,
   RefreshCw,
   Trash2,
   UploadCloud,
 } from "lucide-react";
 import { useRef, useState } from "react";
 import type { DocumentRecord } from "../types/ir";
+import { FileFormatIcon } from "./FileFormatIcon";
 import { StatusPill } from "./StatusPill";
 
 interface UploadViewProps {
@@ -26,23 +22,6 @@ interface UploadViewProps {
 
 const ACCEPTED =
   ".pdf,.docx,.pptx,.xlsx,.doc,.ppt,.xls,.odt,.odp,.ods,.rtf,.csv,.tsv,.txt,.md,.html,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff";
-
-function FormatIcon({ filename }: { filename?: string | null }) {
-  const lower = (filename ?? "").toLowerCase();
-  if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".ods") || lower.endsWith(".csv")) {
-    return <FileSpreadsheet className="h-4 w-4 text-[#27934a]" />;
-  }
-  if (lower.endsWith(".pptx") || lower.endsWith(".ppt") || lower.endsWith(".odp")) {
-    return <Presentation className="h-4 w-4 text-[#e99a22]" />;
-  }
-  if (lower.endsWith(".docx") || lower.endsWith(".doc") || lower.endsWith(".odt") || lower.endsWith(".rtf")) {
-    return <FileText className="h-4 w-4 text-[#2563eb]" />;
-  }
-  if (/\.(png|jpe?g|webp|bmp|tiff?)$/.test(lower)) {
-    return <ImageIcon className="h-4 w-4 text-[#0ea5e9]" />;
-  }
-  return <Layers className="h-4 w-4 text-[#7b35d8]" />;
-}
 
 function StageStepper({ doc }: { doc: DocumentRecord }) {
   const stages = ["pre", "core", "post", "done"] as const;
@@ -119,16 +98,10 @@ export function UploadView({
       <div className="mx-auto max-w-5xl space-y-5">
         {/* Upload Card */}
         <div className="rounded-xl border border-[#e7e7e7] bg-white p-6 shadow-xs">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
-              <h1 className="text-base font-semibold text-[#171717]">
-                Document Ingestion & Pipeline Monitor
-              </h1>
-              <p className="mt-1 text-xs text-[#777777]">
-                Upload documents (PDF, DOCX, XLSX, PPTX, images, Markdown, HTML) to run the{" "}
-                <span className="font-medium text-[#171717]">pre → core → post</span> parsing pipeline.
-              </p>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <h1 className="text-base font-semibold text-[#171717]">
+              Upload Documents
+            </h1>
             <button
               type="button"
               onClick={onRefresh}
@@ -159,10 +132,10 @@ export function UploadView({
           >
             <UploadCloud className="h-8 w-8 text-[#7b35d8]" />
             <p className="mt-2 text-sm font-medium text-[#171717]">
-              Drop PDF, DOCX, XLSX, PPTX, or image files here, or click to browse
+              Drop files here or click to browse
             </p>
             <p className="mt-1 text-xs text-[#777777]">
-              Supports Docling CPU (clean XML/text) and PaddleOCR-VL GPU (PDF / complex Office)
+              PDF, DOCX, XLSX, PPTX, images, Markdown, HTML
             </p>
             <input
               ref={inputRef}
@@ -183,9 +156,9 @@ export function UploadView({
                 onChange={(e) => setDoEnrich(e.target.checked)}
                 className="h-3.5 w-3.5 rounded accent-[#7b35d8]"
               />
-              <span className="font-medium">Gemini VLM Enrichment</span>
+              <span className="font-medium">VLM Enrichment</span>
               <span className="text-[#777777]">
-                (optional — enable to enrich tables, charts & diagrams via Gemini API)
+                (charts, diagrams & table summaries)
               </span>
             </label>
 
@@ -203,7 +176,7 @@ export function UploadView({
                   disabled={isUploading}
                   className="rounded-lg bg-[#171717] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#2d2d2d] disabled:opacity-50"
                 >
-                  {isUploading ? "Uploading..." : "Start Processing"}
+                  {isUploading ? "Uploading..." : "Start"}
                 </button>
               </div>
             )}
@@ -220,7 +193,7 @@ export function UploadView({
         <div className="rounded-xl border border-[#e7e7e7] bg-white shadow-xs">
           <div className="flex items-center justify-between border-b border-[#e7e7e7] px-5 py-3.5">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-[#171717]">Processed Documents</h2>
+              <h2 className="text-sm font-semibold text-[#171717]">Documents</h2>
               <span className="rounded-full bg-[#f7f7f8] px-2 py-0.5 text-[11px] font-medium text-[#777777]">
                 {documents.length}
               </span>
@@ -229,7 +202,7 @@ export function UploadView({
 
           {documents.length === 0 ? (
             <div className="px-5 py-10 text-center text-xs text-[#777777]">
-              No documents yet. Upload a file above to start parsing.
+              No documents yet.
             </div>
           ) : (
             <div className="divide-y divide-[#e7e7e7]">
@@ -250,7 +223,7 @@ export function UploadView({
                     <div className="flex flex-wrap items-center justify-between gap-4">
                       <div className="flex min-w-[240px] flex-1 items-start gap-3">
                         <div className="mt-0.5">
-                          <FormatIcon filename={doc.filename || doc.doc_id} />
+                          <FileFormatIcon filename={doc.filename || doc.doc_id} />
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
@@ -286,7 +259,7 @@ export function UploadView({
                             {totalTokens ? (
                               <div>
                                 {totalTokens.toLocaleString()} tok
-                                {costUsd !== undefined ? ` · $${costUsd.toFixed(4)}` : ""}
+                                {costUsd && costUsd > 0 ? ` · $${costUsd.toFixed(4)}` : ""}
                               </div>
                             ) : null}
                           </div>

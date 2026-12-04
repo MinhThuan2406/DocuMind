@@ -80,7 +80,10 @@ async def _enrich_text_block_async(
     tracker: _UsageTracker | None = None,
 ) -> dict[str, Any]:
     owns_client = client is None
-    cli = client or genai.Client(api_key=_resolve_api_key(api_key))
+    cli = client or genai.Client(
+        api_key=_resolve_api_key(api_key),
+        http_options=types.HttpOptions(api_version=os.getenv("GEMINI_API_VERSION", "v1beta")),
+    )
     try:
         target_model = _resolve_model(model)
         contents = [prompt]
@@ -221,7 +224,10 @@ async def enrich_image_async(
 ) -> dict[str, Any]:
     """Run Step 1 Analysis & Routing, then dispatch to the matching branch asynchronously."""
     owns_client = client is None
-    cli = client or genai.Client(api_key=_resolve_api_key(api_key))
+    cli = client or genai.Client(
+        api_key=_resolve_api_key(api_key),
+        http_options=types.HttpOptions(api_version=os.getenv("GEMINI_API_VERSION", "v1beta")),
+    )
     try:
         pil_img = Image.open(image).convert("RGB") if not isinstance(image, Image.Image) else image.convert("RGB")
         ctx_part = f"Document context (heading/caption/OCR): {context}" if context else ""
@@ -416,8 +422,13 @@ async def enrich_async(
         f"and {len(figure_blocks)} figure(s) concurrently (max={max_concurrency})..."
     )
     sem = asyncio.Semaphore(max(1, max_concurrency))
-    cli = genai.Client(api_key=_resolve_api_key(api_key))
+    cli = genai.Client(
+        api_key=_resolve_api_key(api_key),
+        http_options=types.HttpOptions(api_version=os.getenv("GEMINI_API_VERSION", "v1beta")),
+    )
     done_count = 0
+    # [EXPERIMENTAL] Cache rendered PDF pages for formula_vision (remove with formula_vision.py)
+    formula_page_cache: dict[int, Any] = {}
 
     async def _run_table(idx: int, blk: dict[str, Any]) -> None:
         nonlocal done_count
@@ -443,9 +454,31 @@ async def enrich_async(
         latex_src = (payload.get("latex") or blk.get("text") or "").strip()
         async with sem:
             try:
-                blk["enrichment"] = await enrich_formula_async(
-                    latex_src, context=heading_ctx, model=model, max_retries=max_retries, client=cli, tracker=tracker
+                # [EXPERIMENTAL] Vision-grounded formula verification — remove this block (and formula_vision.py) to revert
+                from backend.parsing.post_processing.enrich import formula_vision
+
+                crop_img = (
+                    formula_vision.crop_formula_image(doc_dir, doc, blk, formula_page_cache)
+                    if formula_vision.is_enabled()
+                    else None
                 )
+                if crop_img is not None:
+                    fixed_latex, enr = await formula_vision.verify_formula_with_vision_async(
+                        cli,
+                        pil_img=crop_img,
+                        draft_latex=latex_src,
+                        context=heading_ctx,
+                        model=model,
+                        max_retries=max_retries,
+                        tracker=tracker,
+                    )
+                    if fixed_latex and isinstance(blk.get("payload"), dict):
+                        blk["payload"]["latex"] = fixed_latex
+                    blk["enrichment"] = enr
+                else:
+                    blk["enrichment"] = await enrich_formula_async(
+                        latex_src, context=heading_ctx, model=model, max_retries=max_retries, client=cli, tracker=tracker
+                    )
                 done_count += 1
                 _emit(f"Enriched {done_count}/{total}: formula {idx}/{len(formula_blocks)}")
             except Exception as exc:

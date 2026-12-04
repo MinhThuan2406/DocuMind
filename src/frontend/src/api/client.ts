@@ -5,6 +5,7 @@ import type {
   DocumentRecord,
   Finding,
   UnifiedDocumentJSON,
+  XlsxSheetsResponse,
 } from "../types/ir";
 
 export class ApiError extends Error {
@@ -62,6 +63,11 @@ export const api = {
   getDocumentIndex: (docId: string) =>
     requestJson<{ doc_id: string; content: string }>(
       `/api/documents/${encodeURIComponent(docId)}/index`,
+    ),
+
+  getDocumentSheets: (docId: string) =>
+    requestJson<XlsxSheetsResponse>(
+      `/api/documents/${encodeURIComponent(docId)}/sheets`,
     ),
 
   deleteDocument: (docId: string) =>
