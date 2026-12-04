@@ -1,4 +1,4 @@
-"""Figure rendering for `post/render` (`chart`, `diagram_json`, `diagram_xml`, `picture`)."""
+"""Figure rendering for `post_processing/render` (`table`, `formula`, `chart`, `diagram_json`, `diagram_xml`, `picture`, `composite`)."""
 
 from __future__ import annotations
 
@@ -139,83 +139,128 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
     itype = enrichment.get("image_type", "picture")
     desc = (enrichment.get("description") or "").strip()
 
-    if itype == "table":
-        tbl_html = (enrichment.get("table_html") or "").strip()
-        if tbl_html:
-            has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
-            return render_table(
-                {"caption": caption, "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
-                {"description": desc} if desc else None,
-                mode,
-            )
-        return f"![{caption}]({img_path})" if (mode == "preview" and img_path) else desc
-
-    if itype == "formula":
-        latex = re.sub(r"\\label\{[^}]*\}", "", (enrichment.get("formula_latex") or "").strip()).strip()
-        if latex:
-            if mode == "index":
-                if caption:
-                    parts.append(f"**{caption}**")
-                if desc:
-                    parts.append(desc)
-                parts.append(f"$$\n{latex}\n$$")
-                return "\n\n".join(parts)
-            return f"$$\n{latex}\n$$"
-        return f"![{caption}]({img_path})" if (mode == "preview" and img_path) else desc
-
     if mode == "index":
         if caption:
             parts.append(f"**{caption}**")
         if desc:
             parts.append(desc)
+
+        if itype == "table":
+            tbl_html = (enrichment.get("table_html") or "").strip()
+            if tbl_html:
+                has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
+                tbl_md = render_table(
+                    {"caption": "", "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
+                    None,
+                    "index",
+                )
+                if tbl_md:
+                    parts.append(tbl_md)
+
+        if itype == "formula":
+            latex = re.sub(r"\\label\{[^}]*\}", "", (enrichment.get("formula_latex") or "").strip().strip("$").strip()).strip()
+            if latex:
+                parts.append(f"$$\n{latex}\n$$")
+
         if itype == "chart":
             for ch in enrichment.get("charts") or []:
                 parts.append(_chart_to_md_table(ch))
-        elif itype in ("diagram_json", "diagram_xml"):
+
+        if itype in ("diagram_json", "diagram_xml"):
             diag = enrichment.get("diagram_json")
             if isinstance(diag, dict):
                 diag_md = _diagram_to_indexing_md(diag)
                 if diag_md:
                     parts.append(diag_md)
-        elif itype == "picture":
+
+        if itype == "picture":
             ext_txt = (enrichment.get("extracted_text") or "").strip()
             if ext_txt:
                 parts.append(f"**Extracted Text:**\n{ext_txt}")
+
+        if itype == "composite":
+            all_tables = list(enrichment.get("tables") or [])
+            if (enrichment.get("table_html") or "").strip():
+                all_tables.insert(0, enrichment["table_html"])
+            for tbl_html in all_tables:
+                th = (tbl_html or "").strip()
+                if th:
+                    has_merged = "rowspan" in th.lower() or "colspan" in th.lower()
+                    tbl_md = render_table({"caption": "", "html": th, "markdown": "", "has_merged_cells": has_merged}, None, "index")
+                    if tbl_md:
+                        parts.append(tbl_md)
+            all_formulas = list(enrichment.get("formulas") or [])
+            if (enrichment.get("formula_latex") or "").strip():
+                all_formulas.insert(0, enrichment["formula_latex"])
+            for raw_f in all_formulas:
+                latex = re.sub(r"\\label\{[^}]*\}", "", (raw_f or "").strip().strip("$").strip()).strip()
+                if latex:
+                    parts.append(f"$$\n{latex}\n$$")
+            for ch in enrichment.get("charts") or []:
+                parts.append(_chart_to_md_table(ch))
+            diag = enrichment.get("diagram_json")
+            if isinstance(diag, dict):
+                diag_md = _diagram_to_indexing_md(diag)
+                if diag_md:
+                    parts.append(diag_md)
+            ext_txt = (enrichment.get("extracted_text") or "").strip()
+            if ext_txt:
+                parts.append(f"**Extracted Text:**\n{ext_txt}")
+
         return "\n\n".join(parts)
 
-    # mode == "preview" (no AI description; visual-first without redundant image/table)
-    if itype == "chart":
-        charts = enrichment.get("charts") or []
-        mmds = enrichment.get("chart_mermaid") or []
-        rendered_mmds = [f"```mermaid\n{m}\n```" for m in mmds if m]
-        if rendered_mmds and len(rendered_mmds) == len(charts):
-            parts.extend(rendered_mmds)
-        elif img_path:
+    if mode == "preview":
+        if itype == "table":
+            tbl_html = (enrichment.get("table_html") or "").strip()
+            if tbl_html:
+                has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
+                return render_table(
+                    {"caption": caption, "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
+                    None,
+                    "preview",
+                )
+            return f"![{caption}]({img_path})" if img_path else ""
+
+        if itype == "formula":
+            latex = re.sub(r"\\label\{[^}]*\}", "", (enrichment.get("formula_latex") or "").strip().strip("$").strip()).strip()
+            if latex:
+                return f"$$\n{latex}\n$$"
+            return f"![{caption}]({img_path})" if img_path else ""
+
+        if itype == "chart":
+            charts = enrichment.get("charts") or []
+            mmds = enrichment.get("chart_mermaid") or []
+            rendered_mmds = [f"```mermaid\n{m}\n```" for m in mmds if m]
+            if rendered_mmds and len(rendered_mmds) == len(charts):
+                parts.extend(rendered_mmds)
+            elif img_path:
+                parts.append(f"![{caption}]({img_path})")
+            return "\n\n".join(parts)
+
+        if itype == "diagram_json":
+            mmd = enrichment.get("diagram_mermaid")
+            if mmd:
+                parts.append(f"```mermaid\n{mmd}\n```")
+            elif img_path:
+                parts.append(f"![{caption}]({img_path})")
+            diag = enrichment.get("diagram_json") or {}
+            if diag.get("legend"):
+                parts.append("**Legend:** " + "; ".join(str(x) for x in diag["legend"]))
+            if diag.get("notes"):
+                parts.append("**Notes:** " + "; ".join(str(x) for x in diag["notes"]))
+            return "\n\n".join(parts)
+
+        if itype == "diagram_xml":
+            raw_xml = (enrichment.get("diagram_xml") or "").strip()
+            if raw_xml:
+                parts.append(f"```mxgraph\n{raw_xml}\n```")
+            elif img_path:
+                parts.append(f"![{caption}]({img_path})")
+            return "\n\n".join(parts)
+
+        # picture & composite
+        if img_path:
             parts.append(f"![{caption}]({img_path})")
         return "\n\n".join(parts)
 
-    if itype == "diagram_json":
-        mmd = enrichment.get("diagram_mermaid")
-        if mmd:
-            parts.append(f"```mermaid\n{mmd}\n```")
-        elif img_path:
-            parts.append(f"![{caption}]({img_path})")
-        diag = enrichment.get("diagram_json") or {}
-        if diag.get("legend"):
-            parts.append("**Legend:** " + "; ".join(str(x) for x in diag["legend"]))
-        if diag.get("notes"):
-            parts.append("**Notes:** " + "; ".join(str(x) for x in diag["notes"]))
-        return "\n\n".join(parts)
-
-    if itype == "diagram_xml":
-        raw_xml = (enrichment.get("diagram_xml") or "").strip()
-        if raw_xml:
-            parts.append(f"```mxgraph\n{raw_xml}\n```")
-        elif img_path:
-            parts.append(f"![{caption}]({img_path})")
-        return "\n\n".join(parts)
-
-    # picture
-    if img_path:
-        parts.append(f"![{caption}]({img_path})")
-    return "\n\n".join(parts)
+    return ""

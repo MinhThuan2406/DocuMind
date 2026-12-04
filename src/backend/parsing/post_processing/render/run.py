@@ -45,9 +45,11 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
     elif btype == "table":
         rendered = render_table(payload, enrichment, mode)
     elif btype == "formula":
-        latex = re.sub(r"\\label\{[^}]*\}", "", (payload.get("latex") or text).strip()).strip()
+        latex = re.sub(r"\\label\{[^}]*\}", "", (payload.get("latex") or text).strip().strip("$").strip()).strip()
         if latex:
-            rendered = f"$$\n{latex}\n$$" if payload.get("display", True) else f"${latex}$"
+            math_md = f"$$\n{latex}\n$$" if payload.get("display", True) else f"${latex}$"
+            desc = ((enrichment or {}).get("description") or "").strip() if mode == "index" else ""
+            rendered = f"{desc}\n\n{math_md}" if desc else math_md
     elif btype == "code":
         lang = (payload.get("language") or "").strip()
         raw_code = blk.get("text") or ""

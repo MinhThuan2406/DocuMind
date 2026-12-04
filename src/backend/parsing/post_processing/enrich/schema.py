@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-ImageType = Literal["picture", "table", "formula", "chart", "diagram_json", "diagram_xml"]
+ImageType = Literal["picture", "table", "formula", "chart", "diagram_json", "diagram_xml", "composite"]
 
 
 class Analysis(BaseModel):
@@ -100,6 +100,10 @@ class TableEnrichment(BaseModel):
     description: str = Field(description="Concise, factual summary in the EXACT same language as the document")
 
 
+class FormulaEnrichment(BaseModel):
+    description: str = Field(description="Concise 1-2 sentence explanation of the formula and its key variables")
+
+
 class ImageEnrichment(BaseModel):
     image_type: ImageType
     description: str = Field(
@@ -117,13 +121,21 @@ class ImageEnrichment(BaseModel):
         default="",
         description="Populate ONLY when image_type == 'formula': pure LaTeX expression without surrounding `$`",
     )
+    tables: list[str] = Field(
+        default_factory=list,
+        description="Populate ONLY when image_type == 'composite': list of semantic HTML `<table>...</table>` extracted from the image",
+    )
+    formulas: list[str] = Field(
+        default_factory=list,
+        description="Populate ONLY when image_type == 'composite': list of pure LaTeX expressions (without surrounding `$`) extracted from the image",
+    )
     charts: list[ChartData] = Field(
         default_factory=list,
-        description="Populate ONLY when image_type == 'chart' (1 item for single chart, multiple for subplots)",
+        description="Populate when image_type is 'chart' or 'composite' (1 item per chart/subplot)",
     )
     diagram_json: DiagramData | None = Field(
         default=None,
-        description="Populate ONLY when image_type == 'diagram_json', else null",
+        description="Populate when image_type is 'diagram_json' or 'composite' (if a diagram is present), else null",
     )
     diagram_xml: str | None = Field(
         default=None,

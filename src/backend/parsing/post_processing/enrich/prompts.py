@@ -6,18 +6,28 @@ TEXT_TABLE_PROMPT = (
     "CRITICAL: Respond in the EXACT same language as the table content (e.g. Japanese -> Japanese, English -> English, Vietnamese -> Vietnamese)."
 )
 
+TEXT_FORMULA_PROMPT = (
+    "You are a document understanding assistant. Given a mathematical or domain formula in LaTeX along with its document context, "
+    "write a concise 1-2 sentence factual description explaining what the formula computes and its key variables/meaning. "
+    "Do NOT repeat raw LaTeX unless needed for clarity. "
+    "CRITICAL: Respond in the EXACT same language as the document context (or English if no context language is evident)."
+)
+
 IMAGE_STEP1_ANALYSIS_PROMPT = (
     "You are a visual document analyst (Step 1: Detailed Structural Inventory & Routing). "
     "Carefully inspect the image and produce a thorough `Analysis` JSON:\n"
-    "- Classify strictly into one of 6 routing types:\n"
-    "  * 'table': screenshot or image of a structured data table (rows and columns of cells).\n"
-    "  * 'formula': image of a mathematical, physics, or chemical equation/formula.\n"
+    "- Classify strictly into one of 7 routing types:\n"
+    "  * 'table': screenshot or image of a single structured data table (rows and columns of cells).\n"
+    "  * 'formula': image of a single mathematical, physics, or chemical equation/formula.\n"
     "  * 'chart': quantitative plot/graph encoded on coordinate axes or proportions (bar, line, pie, scatter, heatmap).\n"
     "  * 'diagram_json': clean, standard node-and-edge graph (flowchart, simple system architecture, UML class, ER, sequence, mindmap) "
     "with <= 25 nodes, at most 1-2 levels of nesting, and NO complex academic math/tensors, embedded plots, or freeform bar timelines.\n"
     "  * 'diagram_xml': complex/dense diagrams (> 25 nodes or heavy crossing bus lines), academic/ML architecture figures "
     "(tensors, matrices, math operators, embedded mini-charts/images), or structured visual comparisons/timelines/infographics requiring exact spatial layout.\n"
+    "  * 'composite': mixed/multi-component image (e.g. dashboard screenshot, combined panel) containing 2 or more DISTINCT structured types side-by-side "
+    "(such as a data table + a chart, or a flowchart + a formula/table) that cannot be represented by a single type alone.\n"
     "  * 'picture': purely visual image (photo, illustration, logo, decorative graphic) without structured data, table, formula, or diagram.\n"
+    "- If 'composite': inventory EVERY distinct component in `components` (tables, charts with exact values, formulas, diagrams with nodes/edges, and standalone text).\n"
     "- If 'table': extract the COMPLETE table verbatim into `table_html` as clean semantic HTML `<table>...</table>` preserving `<th>`, `rowspan`, `colspan`, and exact cell values; write a concise factual summary in `overview`.\n"
     "- If 'formula': transcribe the exact equation into `formula_latex` as pure LaTeX (NO surrounding `$` or `$$`); write a concise explanation in `overview`.\n"
     "- If 'diagram_json' or 'diagram_xml': FIRST state the main flow direction (`TD`, `LR`, `BT`, or `RL`) and explicit counts (`Total groups: X, Total nodes: Y, Total edges: Z`). "
@@ -37,7 +47,9 @@ IMAGE_STEP2_JSON_PROMPT = (
     "2. Set `layout_direction` (`TD`/`LR`/`BT`/`RL`) and 1-based `order` on groups/nodes/edges to preserve the original workflow order; set `direction='none'` for plain lines WITHOUT arrowheads, `'uni'` for 1-way arrows, `'bi'` for 2-way arrows.\n"
     "3. Ensure every edge `source` and `target` matches an existing node or group `id`, and every chart series has the exact same length as `labels`.\n"
     "4. Write `description` in the EXACT same language as the text inside the image (if no text, use English).\n"
-    "5. Keep `image_type` matching Step 1 ('chart' or 'diagram_json'). Populate ONLY `charts` (for 'chart') or `diagram_json` (for 'diagram_json'), and leave `extracted_text` empty and `diagram_xml` null."
+    "5. Keep `image_type` matching Step 1 ('chart', 'diagram_json', or 'composite'). "
+    "For 'chart' populate ONLY `charts`; for 'diagram_json' populate ONLY `diagram_json`; "
+    "for 'composite' populate ALL applicable fields (`tables`, `formulas`, `charts`, `diagram_json`, `extracted_text`) and leave `diagram_xml` null."
 )
 
 IMAGE_STEP2_XML_PROMPT = (

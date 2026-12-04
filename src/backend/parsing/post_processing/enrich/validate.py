@@ -90,7 +90,7 @@ def validate_json(res: ImageEnrichment) -> list[str]:
     if not (res.description or "").strip():
         errors.append("`description` must not be empty.")
 
-    if res.image_type == "diagram_json":
+    if res.image_type == "diagram_json" or (res.image_type == "composite" and res.diagram_json is not None):
         if not res.diagram_json:
             errors.append("image_type is 'diagram_json' but `diagram_json` is null.")
             return errors
@@ -130,7 +130,7 @@ def validate_json(res: ImageEnrichment) -> list[str]:
             if e.target not in valid_ids:
                 errors.append(f"Edge target {e.target!r} not found in nodes/groups.")
 
-    elif res.image_type == "chart":
+    if res.image_type == "chart" or (res.image_type == "composite" and res.charts):
         if not res.charts:
             errors.append("image_type is 'chart' but `charts` list is empty.")
         else:
@@ -144,5 +144,12 @@ def validate_json(res: ImageEnrichment) -> list[str]:
                         errors.append(
                             f"Chart #{ci} series {s.name!r} has {len(s.values)} values, expected {n_lbl}."
                         )
+
+    if res.image_type == "composite":
+        has_any = bool(
+            res.tables or res.formulas or res.charts or res.diagram_json or (res.extracted_text or "").strip()
+        )
+        if not has_any:
+            errors.append("image_type is 'composite' but all component fields (`tables`, `formulas`, `charts`, `diagram_json`, `extracted_text`) are empty.")
 
     return errors

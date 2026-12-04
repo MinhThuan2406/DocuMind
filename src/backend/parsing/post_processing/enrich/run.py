@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Callable, Coroutine
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from google import genai
 from google.genai import types
@@ -20,86 +19,27 @@ from backend.parsing.post_processing.enrich.prompts import (
     IMAGE_STEP2_XML_PROMPT,
     IMAGE_STEP3_JSON_REPAIR_PROMPT,
     IMAGE_STEP3_XML_REPAIR_PROMPT,
+    TEXT_FORMULA_PROMPT,
     TEXT_TABLE_PROMPT,
 )
-from backend.parsing.post_processing.enrich.schema import Analysis, ImageEnrichment, TableEnrichment
-from backend.parsing.post_processing.enrich.utils import json_to_mermaid, xml_to_json
+from backend.parsing.post_processing.enrich.schema import (
+    Analysis,
+    FormulaEnrichment,
+    ImageEnrichment,
+    TableEnrichment,
+)
+from backend.parsing.post_processing.enrich.utils import (
+    _UsageTracker,
+    _compact_table_for_enrich,
+    _resolve_api_key,
+    _resolve_model,
+    _run_coro,
+    _should_enrich_formula,
+    _thinking_cfg,
+    json_to_mermaid,
+    xml_to_json,
+)
 from backend.parsing.post_processing.enrich.validate import extract_xml, validate_json, validate_xml
-
-_T = TypeVar("_T")
-
-# USD per 1M tokens: (input_per_1m, output_and_thinking_per_1m)
-_MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "gemini-3-flash-preview": (0.50, 3.00),
-    "gemini-3.1-pro-preview": (2.00, 12.00),
-    "gemini-2.5-flash": (0.30, 2.50),
-    "gemini-2.5-pro": (1.25, 10.00),
-}
-
-
-class _UsageTracker:
-    def __init__(self, default_model: str = "") -> None:
-        self.model = default_model
-        self.calls = 0
-        self.input_tokens = 0
-        self.output_tokens = 0
-        self.thinking_tokens = 0
-        self.cost_usd = 0.0
-
-    def add(self, resp: Any, model: str) -> None:
-        self.calls += 1
-        if model:
-            self.model = model
-        um = getattr(resp, "usage_metadata", None)
-        if um is None:
-            return
-        in_tok = int(getattr(um, "prompt_token_count", 0) or 0)
-        out_tok = int(getattr(um, "candidates_token_count", 0) or 0)
-        thk_tok = int(getattr(um, "thoughts_token_count", 0) or 0)
-        self.input_tokens += in_tok
-        self.output_tokens += out_tok
-        self.thinking_tokens += thk_tok
-        in_rate, out_rate = _MODEL_PRICING_PER_1M.get(model, (0.0, 0.0))
-        self.cost_usd += (in_tok * in_rate + (out_tok + thk_tok) * out_rate) / 1_000_000.0
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "model": self.model,
-            "calls": self.calls,
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "thinking_tokens": self.thinking_tokens,
-            "total_tokens": self.input_tokens + self.output_tokens + self.thinking_tokens,
-            "cost_usd": round(self.cost_usd, 6),
-        }
-
-
-def _resolve_model(model: str | None = None) -> str:
-    target = (model or os.getenv("GEMINI_MODEL", "")).strip()
-    if not target:
-        raise ValueError("Missing `GEMINI_MODEL` in environment or `model` argument.")
-    return target
-
-
-def _resolve_api_key(api_key: str | None = None) -> str:
-    key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
-    if not key:
-        raise ValueError("Missing `GEMINI_API_KEY` in environment or `api_key` argument.")
-    return key
-
-
-def _thinking_cfg(level: str | None) -> types.ThinkingConfig | None:
-    return types.ThinkingConfig(thinking_level=level) if level else None
-
-
-def _run_coro(coro: Coroutine[Any, Any, _T]) -> _T:
-    """Run an async coroutine safely from sync code (works in CLI, FastAPI worker threads, and Jupyter)."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
 
 
 async def _generate_with_retry_async(
@@ -126,6 +66,47 @@ async def _generate_with_retry_async(
     raise last_exc  # type: ignore[misc]
 
 
+async def _enrich_text_block_async(
+    prompt: str,
+    body_text: str,
+    schema_cls: type[TableEnrichment] | type[FormulaEnrichment],
+    *,
+    context: str = "",
+    model: str | None = None,
+    thinking: str | None = "low",
+    max_retries: int = 2,
+    client: genai.Client | None = None,
+    api_key: str | None = None,
+    tracker: _UsageTracker | None = None,
+) -> dict[str, Any]:
+    owns_client = client is None
+    cli = client or genai.Client(api_key=_resolve_api_key(api_key))
+    try:
+        target_model = _resolve_model(model)
+        contents = [prompt]
+        if context:
+            contents.append(f"Document context: {context}")
+        contents.append(body_text)
+
+        resp = await _generate_with_retry_async(
+            cli,
+            model=target_model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=schema_cls,
+                temperature=0.0,
+                thinking_config=_thinking_cfg(thinking),
+            ),
+            max_retries=max_retries,
+            tracker=tracker,
+        )
+        return schema_cls.model_validate_json(resp.text).model_dump()
+    finally:
+        if owns_client:
+            await cli.aio.aclose()
+
+
 async def enrich_table_async(
     table_content: str,
     *,
@@ -138,32 +119,44 @@ async def enrich_table_async(
     tracker: _UsageTracker | None = None,
 ) -> dict[str, Any]:
     """Generate a concise factual description for a table (HTML or Markdown) asynchronously."""
-    owns_client = client is None
-    cli = client or genai.Client(api_key=_resolve_api_key(api_key))
-    try:
-        target_model = _resolve_model(model)
-        contents = [TEXT_TABLE_PROMPT]
-        if context:
-            contents.append(f"Document context: {context}")
-        contents.append(table_content)
+    return await _enrich_text_block_async(
+        TEXT_TABLE_PROMPT,
+        _compact_table_for_enrich(table_content),
+        TableEnrichment,
+        context=context,
+        model=model,
+        thinking=thinking,
+        max_retries=max_retries,
+        client=client,
+        api_key=api_key,
+        tracker=tracker,
+    )
 
-        resp = await _generate_with_retry_async(
-            cli,
-            model=target_model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=TableEnrichment,
-                temperature=0.0,
-                thinking_config=_thinking_cfg(thinking),
-            ),
-            max_retries=max_retries,
-            tracker=tracker,
-        )
-        return TableEnrichment.model_validate_json(resp.text).model_dump()
-    finally:
-        if owns_client:
-            await cli.aio.aclose()
+
+async def enrich_formula_async(
+    formula_latex: str,
+    *,
+    context: str = "",
+    model: str | None = None,
+    thinking: str | None = "low",
+    max_retries: int = 2,
+    client: genai.Client | None = None,
+    api_key: str | None = None,
+    tracker: _UsageTracker | None = None,
+) -> dict[str, Any]:
+    """Generate a concise factual description for a substantive LaTeX formula asynchronously."""
+    return await _enrich_text_block_async(
+        TEXT_FORMULA_PROMPT,
+        f"Formula (LaTeX):\n{formula_latex.strip()}",
+        FormulaEnrichment,
+        context=context,
+        model=model,
+        thinking=thinking,
+        max_retries=max_retries,
+        client=client,
+        api_key=api_key,
+        tracker=tracker,
+    )
 
 
 async def _run_step2_json_async(
@@ -306,6 +299,15 @@ async def enrich_image_async(
             data["chart_mermaid"] = []
             return data
 
+        # Branch 3b (composite): Step 2 multi-component Pydantic JSON -> validate_json -> repair
+        if step1.image_type == "composite":
+            out = await _run_step2_json_async(cli, m2, step2_thinking, step1_json, ctx_part, pil_img, max_repairs, max_retries, tracker=tracker)
+            data = out.model_dump()
+            data["image_type"] = "composite"
+            data["diagram_mermaid"] = None
+            data["chart_mermaid"] = []
+            return data
+
         # Branch 4 (diagram_xml): Step 2 mxGraph XML -> validate_xml -> repair -> xml_to_json
         if step1.image_type == "diagram_xml":
             s2_contents = [IMAGE_STEP2_XML_PROMPT]
@@ -385,6 +387,10 @@ async def enrich_async(
         b for b in blocks
         if b.get("type") == "table" and ((b.get("payload") or {}).get("html") or (b.get("payload") or {}).get("markdown") or "").strip()
     ]
+    formula_blocks = [
+        b for b in blocks
+        if b.get("type") == "formula" and _should_enrich_formula(b.get("payload") or {}, b.get("text") or "")
+    ]
     figure_blocks: list[tuple[dict[str, Any], Path]] = []
     for b in blocks:
         if b.get("type") != "figure":
@@ -396,16 +402,19 @@ async def enrich_async(
         if img_path.exists():
             figure_blocks.append((b, img_path))
 
-    total = len(table_blocks) + len(figure_blocks)
+    total = len(table_blocks) + len(formula_blocks) + len(figure_blocks)
     if total == 0:
-        _emit("No tables or figures to enrich")
+        _emit("No tables, formulas, or figures to enrich")
         if usage_out is not None:
             usage_out.update(tracker.to_dict())
         dst = Path(output_path).resolve() if output_path is not None else src
         dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
         return dst
 
-    _emit(f"Enriching {len(table_blocks)} table(s) and {len(figure_blocks)} figure(s) concurrently (max={max_concurrency})...")
+    _emit(
+        f"Enriching {len(table_blocks)} table(s), {len(formula_blocks)} formula(s), "
+        f"and {len(figure_blocks)} figure(s) concurrently (max={max_concurrency})..."
+    )
     sem = asyncio.Semaphore(max(1, max_concurrency))
     cli = genai.Client(api_key=_resolve_api_key(api_key))
     done_count = 0
@@ -426,6 +435,22 @@ async def enrich_async(
             except Exception as exc:
                 done_count += 1
                 _emit(f"Failed {done_count}/{total}: table {idx}/{len(table_blocks)} ({type(exc).__name__})")
+
+    async def _run_formula(idx: int, blk: dict[str, Any]) -> None:
+        nonlocal done_count
+        payload = blk.get("payload") or {}
+        heading_ctx = " > ".join(blk.get("heading_path") or [])
+        latex_src = (payload.get("latex") or blk.get("text") or "").strip()
+        async with sem:
+            try:
+                blk["enrichment"] = await enrich_formula_async(
+                    latex_src, context=heading_ctx, model=model, max_retries=max_retries, client=cli, tracker=tracker
+                )
+                done_count += 1
+                _emit(f"Enriched {done_count}/{total}: formula {idx}/{len(formula_blocks)}")
+            except Exception as exc:
+                done_count += 1
+                _emit(f"Failed {done_count}/{total}: formula {idx}/{len(formula_blocks)} ({type(exc).__name__})")
 
     async def _run_figure(idx: int, blk: dict[str, Any], img_path: Path) -> None:
         nonlocal done_count
@@ -459,6 +484,7 @@ async def enrich_async(
     try:
         coros = [
             *(_run_table(i, blk) for i, blk in enumerate(table_blocks, start=1)),
+            *(_run_formula(i, blk) for i, blk in enumerate(formula_blocks, start=1)),
             *(_run_figure(i, blk, img_p) for i, (blk, img_p) in enumerate(figure_blocks, start=1)),
         ]
         await asyncio.gather(*coros)
@@ -476,6 +502,11 @@ async def enrich_async(
 def enrich_table(table_content: str, **kwargs: Any) -> dict[str, Any]:
     """Sync wrapper for `enrich_table_async`."""
     return _run_coro(enrich_table_async(table_content, **kwargs))
+
+
+def enrich_formula(formula_latex: str, **kwargs: Any) -> dict[str, Any]:
+    """Sync wrapper for `enrich_formula_async`."""
+    return _run_coro(enrich_formula_async(formula_latex, **kwargs))
 
 
 def enrich_image(image: str | Path | Image.Image, **kwargs: Any) -> dict[str, Any]:
