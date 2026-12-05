@@ -28,8 +28,11 @@ _NEMOTRON_BLOCK = re.compile(
     r"<x_([0-9.]+)><y_([0-9.]+)>(.*?)<x_([0-9.]+)><y_([0-9.]+)><class_([^>]+)>",
     re.DOTALL,
 )
+_DOCLANG_GRID = 512.0
 _DOCLANG_SKIP = {"doclang", "doctag", "document", "location", "page"}
-_DOCLANG_CONTAINERS = {"list", "ordered_list", "unordered_list", "group", "body"}
+_DOCLANG_CONTAINERS = {"group", "body"}
+_DOCLANG_LISTS = {"list", "ordered_list", "unordered_list"}
+_DOCLANG_ATTACHED = {"caption", "footnote"}
 _DOCLANG_INLINE = {"formula", "b", "i", "u", "sub", "sup", "code", "span", "a"}
 _DOCLANG_TABLE_TAGS = {"table", "otsl"}
 
@@ -167,7 +170,7 @@ def _doclang_box(node: etree._Element) -> list[float] | None:
         and child.get("value") is not None
     ]
     if len(locs) >= 4:
-        return _scale_box(locs[:4], default_scale=1000.0)
+        return _scale_box(locs[:4], default_scale=_DOCLANG_GRID)
     raw = etree.tostring(node, encoding="unicode")
     legacy = [float(val) for val in _LOC_TAG.findall(raw)]
     if len(legacy) >= 4:
@@ -214,6 +217,29 @@ def _doclang_text(node: etree._Element, *, is_table: bool) -> str:
     return _LOC_TAG.sub("", "".join(chunks)).strip()
 
 
+# Each <ldiv> opens a list item whose location and content follow it as siblings.
+def _doclang_list_items(node: etree._Element) -> list[etree._Element]:
+    items: list[etree._Element] = []
+    current: etree._Element | None = None
+    for child in list(node):
+        if not isinstance(child.tag, str):
+            continue
+        tag = child.tag.lower()
+        if tag == "ldiv":
+            current = etree.Element("list_item")
+            marker = "".join(child.itertext()).strip()
+            current.text = f"{marker} " if marker else ""
+            if child.tail:
+                current.text += child.tail
+            items.append(current)
+        elif tag in _DOCLANG_LISTS:
+            items.append(child)
+            current = None
+        elif current is not None:
+            current.append(child)
+    return items
+
+
 def parse_doclang_page(
     text: str,
     page_size_pt: tuple[float, float],
@@ -231,6 +257,21 @@ def parse_doclang_page(
 
     blocks: list[VlmBlock] = []
 
+    def emit(node: etree._Element, tag: str, coords: list[float]) -> None:
+        mapped = _map_label(tag, label_map)
+        layout = clip_layout(mapped, coords)
+        if not layout:
+            return
+        is_table = tag in _DOCLANG_TABLE_TAGS or mapped == "table"
+        blocks.append(
+            VlmBlock(
+                label=layout.label,
+                bbox=to_points(layout.bbox, page_size_pt),
+                text=_doclang_text(node, is_table=is_table),
+                confidence=0.95,
+            )
+        )
+
     def walk(parent: etree._Element) -> None:
         for child in parent:
             if not isinstance(child.tag, str):
@@ -239,39 +280,63 @@ def parse_doclang_page(
             if tag in _DOCLANG_SKIP or tag.startswith("loc_"):
                 walk(child)
                 continue
+            if tag in _DOCLANG_LISTS:
+                walk_list(child)
+                continue
             if tag in _DOCLANG_CONTAINERS:
                 walk(child)
                 continue
-            coords = _doclang_box(child)
-            if coords is None:
-                has_block_children = any(
-                    isinstance(grandchild.tag, str)
-                    and grandchild.tag.lower() not in _DOCLANG_INLINE
-                    and grandchild.tag.lower() != "location"
-                    for grandchild in child
-                )
-                if (
-                    has_block_children
-                    and not (child.text and child.text.strip())
-                    and tag not in _DOCLANG_TABLE_TAGS
-                ):
-                    walk(child)
-                    continue
-                coords = [0.0, 0.0, 1.0, 1.0]
-            mapped = _map_label(tag, label_map)
-            layout = clip_layout(mapped, coords)
-            if not layout:
-                continue
-            is_table = tag in _DOCLANG_TABLE_TAGS or mapped == "table"
-            content = _doclang_text(child, is_table=is_table)
-            blocks.append(
-                VlmBlock(
-                    label=layout.label,
-                    bbox=to_points(layout.bbox, page_size_pt),
-                    text=content,
-                    confidence=0.95,
-                )
+            walk_one(child)
+
+    def walk_list(node: etree._Element) -> None:
+        for item in _doclang_list_items(node):
+            if item.tag == "list_item":
+                emit(item, "list_item", _doclang_box(item) or [0.0, 0.0, 1.0, 1.0])
+            else:
+                walk_list(item)
+
+    def walk_one(child: etree._Element) -> None:
+        tag = child.tag.lower()
+        coords = _doclang_box(child)
+        if coords is None:
+            has_block_children = any(
+                isinstance(grandchild.tag, str)
+                and grandchild.tag.lower() not in _DOCLANG_INLINE
+                and grandchild.tag.lower() != "location"
+                for grandchild in child
             )
+            if (
+                has_block_children
+                and not (child.text and child.text.strip())
+                and tag not in _DOCLANG_TABLE_TAGS
+            ):
+                walk(child)
+                return
+            coords = [0.0, 0.0, 1.0, 1.0]
+        # Captions nest inside the element they describe; emit them on the side they sit on.
+        attached = [
+            (node, box)
+            for node in child
+            if isinstance(node.tag, str)
+            and node.tag.lower() in _DOCLANG_ATTACHED
+            and (box := _doclang_box(node)) is not None
+        ]
+        for node, _ in attached:
+            if node.tail:
+                previous = node.getprevious()
+                if previous is not None:
+                    previous.tail = (previous.tail or "") + node.tail
+                else:
+                    child.text = (child.text or "") + node.tail
+            child.remove(node)
+        middle = (coords[1] + coords[3]) / 2
+        for node, box in attached:
+            if box[1] < middle:
+                emit(node, node.tag.lower(), box)
+        emit(child, tag, coords)
+        for node, box in attached:
+            if box[1] >= middle:
+                emit(node, node.tag.lower(), box)
 
     walk(root)
     return blocks

@@ -20,6 +20,7 @@ from src.adapters.vlm import (
     create_vlm_runner,
     list_profiles,
     load_profile,
+    parse_page_output,
     register_page_parser,
 )
 from src.adapters.vlm_content import parse_table
@@ -85,24 +86,24 @@ def test_granite_docling_single_pass_end_to_end_pdf_adapter(tmp_path: Path):
     doclang_response = """
     <doclang>
       <heading level="1">
-        <location value="50"/><location value="40"/>
-        <location value="500"/><location value="80"/>
+        <location value="25"/><location value="20"/>
+        <location value="256"/><location value="40"/>
         2 Experimental Setup
       </heading>
       <text>
-        <location value="50"/><location value="100"/>
-        <location value="800"/><location value="180"/>
+        <location value="25"/><location value="51"/>
+        <location value="409"/><location value="92"/>
         Slices were kept in 1.25 mM <formula>NaH_{2}PO_{4}</formula> at 37 C.
       </text>
       <table>
-        <location value="50"/><location value="220"/>
-        <location value="800"/><location value="420"/>
+        <location value="25"/><location value="112"/>
+        <location value="409"/><location value="215"/>
         <ched/>Condition<ched/>Metrics<lcel/><nl/>
         <fcel/>Control<fcel/>4.2<fcel/>12<nl/>
       </table>
       <picture>
-        <location value="50"/><location value="460"/>
-        <location value="400"/><location value="700"/>
+        <location value="25"/><location value="235"/>
+        <location value="204"/><location value="358"/>
       </picture>
     </doclang>
     """
@@ -420,3 +421,22 @@ def test_length_stop_without_loop_retries_with_larger_budget():
     assert budgets == [256, 4096]
     assert blocks[0].text.endswith("Gina Hall.") and blocks[0].confidence == 0.95
     assert not blocks[0].warnings
+
+
+def test_doclang_lists_split_on_ldiv_and_nested_captions_become_blocks():
+    doclang = (
+        '<doclang><list><ldiv><marker>•</marker></ldiv><location value="0"/><location value="0"/>'
+        '<location value="256"/><location value="64"/>first item<ldiv/><location value="0"/>'
+        '<location value="64"/><location value="256"/><location value="128"/>second '
+        "<formula>x^{2}</formula> item</list>"
+        '<table><location value="0"/><location value="256"/><location value="512"/>'
+        '<location value="512"/><caption><location value="0"/><location value="256"/>'
+        '<location value="512"/><location value="280"/>Table 1</caption>'
+        "<ched/>A<ched/>B<nl/><fcel/>1<fcel/>2<nl/></table></doclang>"
+    )
+    blocks = parse_page_output("doclang", doclang, (512.0, 512.0), {})
+
+    assert [block.label for block in blocks] == ["list_item", "list_item", "caption", "table"]
+    assert [block.text for block in blocks[:3]] == ["• first item", "second $x^{2}$ item", "Table 1"]
+    assert blocks[1].bbox == (0.0, 64.0, 256.0, 128.0)
+    assert "Table 1" not in blocks[3].text
