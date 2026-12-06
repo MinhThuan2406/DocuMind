@@ -33,5 +33,12 @@ datasets/
 diagrams/
 docs/
 feat/
-outputs/
+/outputs/
+
+# Runtime runs (keep demo fixtures and .gitkeep)
+data/inputs/runs/*
+!data/inputs/runs/.gitkeep
+data/outputs/runs/*
+!data/outputs/runs/.gitkeep
+~$*
 

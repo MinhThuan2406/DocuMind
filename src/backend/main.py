@@ -22,10 +22,12 @@ from backend.parsing.post_processing.render.run import render_block
 from backend.parsing.run import parse
 
 DEMO_ROOT = Path(__file__).resolve().parents[2]
-INPUTS_DIR = DEMO_ROOT / "data" / "inputs"
-OUTPUTS_DIR = DEMO_ROOT / "data" / "outputs"
+DEMO_INPUTS_DIR = DEMO_ROOT / "data" / "inputs" / "demo"
+INPUTS_DIR = DEMO_ROOT / "data" / "inputs" / "runs"
+OUTPUTS_DIR = DEMO_ROOT / "data" / "outputs" / "runs"
 REGISTRY_PATH = OUTPUTS_DIR / "_registry.json"
 
+DEMO_INPUTS_DIR.mkdir(parents=True, exist_ok=True)
 INPUTS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -186,12 +188,13 @@ def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool) -> None:
         res = parse(input_path, outputs_root=OUTPUTS_DIR, do_enrich=do_enrich, on_progress=_on_progress)
         elapsed = time.perf_counter() - t0
         tok_total = (res.metrics.get("tokens") or {}).get("total", 0)
-        cost_usd = res.metrics.get("cost_usd", 0.0)
-        summary = (
-            f"Completed in {elapsed:.1f}s ({tok_total:,} tokens · ${cost_usd:.4f})"
-            if tok_total
-            else f"Completed in {elapsed:.1f}s"
-        )
+        cost_usd = float(res.metrics.get("cost_usd") or 0.0)
+        if tok_total and cost_usd > 0:
+            summary = f"Completed in {elapsed:.1f}s ({tok_total:,} tokens · ${cost_usd:.4f})"
+        elif tok_total:
+            summary = f"Completed in {elapsed:.1f}s ({tok_total:,} tokens)"
+        else:
+            summary = f"Completed in {elapsed:.1f}s"
         _append_log(
             doc_id,
             "done",
@@ -360,6 +363,167 @@ def get_pdf_page_image(doc_id: str, page_no: int, scale: float = 2.0) -> FileRes
 
     if not cache_path.exists():
         doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            if page_no > len(doc):
+                raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(doc)})")
+            pil_img = doc[page_no - 1].render(scale=clamped_scale).to_pil()
+            tmp_path = cache_path.with_suffix(".tmp.png")
+            pil_img.save(tmp_path, format="PNG")
+            tmp_path.replace(cache_path)
+        finally:
+            doc.close()
+
+    return FileResponse(
+        cache_path,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+def _resolve_xlsx_path(doc_id: str) -> Path:
+    rec = _sync_registry().get(doc_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+    saved_input = rec.get("saved_input")
+    if saved_input and saved_input.lower().endswith(".xlsx"):
+        inp = INPUTS_DIR / saved_input
+        if inp.exists():
+            return inp
+    out_xlsx = OUTPUTS_DIR / doc_id / f"{doc_id}.xlsx"
+    if out_xlsx.exists():
+        return out_xlsx
+    raise HTTPException(status_code=404, detail=f"XLSX source not available for '{doc_id}'")
+
+
+def _resolve_sheet_pdf(doc_id: str, sheet_name: str) -> Path | None:
+    out_dir = OUTPUTS_DIR / doc_id
+    if not out_dir.exists():
+        return None
+    safe_sheet = re.sub(r'[<>:"/\\|?*]+', "_", sheet_name).strip()
+    for candidate in (
+        out_dir / f"{doc_id}__{sheet_name}.pdf",
+        out_dir / f"{doc_id}__{safe_sheet}.pdf",
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+@app.get("/api/documents/{doc_id}/sheets")
+def get_xlsx_sheets(doc_id: str) -> dict[str, Any]:
+    """Return hybrid preview data for an XLSX workbook: Excel grid for clean sheets, PDF metadata for dirty sheets."""
+    import openpyxl
+    import pypdfium2 as pdfium
+
+    xlsx_path = _resolve_xlsx_path(doc_id)
+    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    sheets_out: list[dict[str, Any]] = []
+    max_rows_cap = 200
+    max_cols_cap = 50
+
+    try:
+        for sname in wb.sheetnames:
+            sheet_pdf = _resolve_sheet_pdf(doc_id, sname)
+            if sheet_pdf is not None:
+                pdf_doc = pdfium.PdfDocument(str(sheet_pdf))
+                try:
+                    pages_meta: list[dict[str, Any]] = []
+                    for idx in range(len(pdf_doc)):
+                        pw, ph = pdf_doc[idx].get_size()
+                        pages_meta.append(
+                            {
+                                "page_no": idx + 1,
+                                "width": round(pw * 2),
+                                "height": round(ph * 2),
+                            }
+                        )
+                finally:
+                    pdf_doc.close()
+
+                # Prefer exact Paddle page width/height from sheet JSON if present
+                sheet_json = sheet_pdf.with_suffix(".json")
+                if sheet_json.exists():
+                    try:
+                        raw_pages = json.loads(sheet_json.read_text(encoding="utf-8"))
+                        if isinstance(raw_pages, list):
+                            for idx, rp in enumerate(raw_pages):
+                                res = rp.get("res") if isinstance(rp, dict) and isinstance(rp.get("res"), dict) else rp
+                                if isinstance(res, dict) and idx < len(pages_meta):
+                                    if res.get("width") and res.get("height"):
+                                        pages_meta[idx]["width"] = res["width"]
+                                        pages_meta[idx]["height"] = res["height"]
+                    except Exception:
+                        pass
+
+                sheets_out.append(
+                    {
+                        "name": sname,
+                        "mode": "pdf",
+                        "pdf_url": f"/files/{quote(doc_id)}/{quote(sheet_pdf.name)}",
+                        "pages": pages_meta,
+                    }
+                )
+            else:
+                ws = wb[sname]
+                total_rows = ws.max_row or 0
+                total_cols = ws.max_column or 0
+                n_rows = min(total_rows, max_rows_cap)
+                n_cols = min(total_cols, max_cols_cap)
+                rows: list[list[str]] = []
+                for r in range(1, n_rows + 1):
+                    row_vals: list[str] = []
+                    for c in range(1, n_cols + 1):
+                        val = ws.cell(row=r, column=c).value
+                        row_vals.append("" if val is None else str(val))
+                    rows.append(row_vals)
+
+                merges: list[dict[str, int]] = []
+                for rng in ws.merged_cells.ranges:
+                    if rng.min_row <= n_rows and rng.min_col <= n_cols:
+                        merges.append(
+                            {
+                                "row": rng.min_row - 1,
+                                "col": rng.min_col - 1,
+                                "rowspan": min(rng.max_row, n_rows) - rng.min_row + 1,
+                                "colspan": min(rng.max_col, n_cols) - rng.min_col + 1,
+                            }
+                        )
+
+                sheets_out.append(
+                    {
+                        "name": sname,
+                        "mode": "grid",
+                        "rows": rows,
+                        "merges": merges,
+                        "total_rows": total_rows,
+                        "total_cols": total_cols,
+                    }
+                )
+    finally:
+        wb.close()
+
+    return {"doc_id": doc_id, "sheets": sheets_out}
+
+
+@app.get("/api/documents/{doc_id}/sheets/{sheet_name}/pages/{page_no}")
+def get_xlsx_sheet_page_image(doc_id: str, sheet_name: str, page_no: int, scale: float = 2.0) -> FileResponse:
+    """Render a dirty XLSX sheet's PDF page to PNG via pypdfium2 with on-disk cache."""
+    import pypdfium2 as pdfium
+
+    if page_no < 1:
+        raise HTTPException(status_code=400, detail="page_no must be >= 1")
+    sheet_pdf = _resolve_sheet_pdf(doc_id, sheet_name)
+    if sheet_pdf is None:
+        raise HTTPException(status_code=404, detail=f"PDF not available for sheet '{sheet_name}'")
+
+    clamped_scale = max(0.5, min(3.0, float(scale)))
+    safe_sheet = re.sub(r"[^A-Za-z0-9_-]+", "_", sheet_name).strip("_") or "sheet"
+    cache_dir = OUTPUTS_DIR / doc_id / "_pages"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"sheet_{safe_sheet}_p{page_no:04d}_{int(round(clamped_scale * 100))}.png"
+
+    if not cache_path.exists():
+        doc = pdfium.PdfDocument(str(sheet_pdf))
         try:
             if page_no > len(doc):
                 raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(doc)})")

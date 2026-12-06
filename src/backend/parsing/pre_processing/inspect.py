@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import shutil
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -137,6 +138,90 @@ def inspect_xlsx_sheet_red_flags(path: str | Path) -> dict[str, tuple[str, ...]]
     return {name: tuple(flags) for name, flags in sheet_flags.items() if flags}
 
 
+_SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _isolate_xlsx_sheet_preserving_drawings(src: Path, dst: Path, target_sheet: str) -> None:
+    """Create a copy of `src` with all sheets except `target_sheet` hidden and A3 Landscape fitToWidth=1 set.
+
+    Edits OOXML directly via `zipfile` instead of `openpyxl.save()` so native Excel AutoShapes,
+    connectors, SmartArt, and drawings (`xl/drawings/*`) are preserved 100% intact for LibreOffice.
+    """
+    ET.register_namespace("", _SS_NS)
+    ET.register_namespace("r", _REL_NS)
+    ET.register_namespace("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006")
+    ET.register_namespace("x14ac", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac")
+
+    with zipfile.ZipFile(src, "r") as zin:
+        wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+        target_rid: str | None = None
+        target_idx = 0
+        for idx, sh in enumerate(wb_root.findall(f".//{{{_SS_NS}}}sheet")):
+            if sh.attrib.get("name") == target_sheet:
+                sh.attrib.pop("state", None)
+                target_rid = sh.attrib.get(f"{{{_REL_NS}}}id")
+                target_idx = idx
+            else:
+                sh.attrib["state"] = "hidden"
+
+        for view in wb_root.findall(f".//{{{_SS_NS}}}workbookView"):
+            view.attrib["activeTab"] = str(target_idx)
+
+        target_ws_path: str | None = None
+        if target_rid and "xl/_rels/workbook.xml.rels" in zin.namelist():
+            rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+            for rel in rels_root.findall(f".//{{{_PKG_REL_NS}}}Relationship"):
+                if rel.attrib.get("Id") == target_rid:
+                    t = rel.attrib.get("Target", "").lstrip("/")
+                    target_ws_path = t if t.startswith("xl/") else f"xl/{t}"
+                    break
+
+        ws_bytes: bytes | None = None
+        if target_ws_path and target_ws_path in zin.namelist():
+            ws_root = ET.fromstring(zin.read(target_ws_path))
+            sheet_pr = ws_root.find(f"{{{_SS_NS}}}sheetPr")
+            if sheet_pr is None:
+                sheet_pr = ET.Element(f"{{{_SS_NS}}}sheetPr")
+                ws_root.insert(0, sheet_pr)
+            ps_pr = sheet_pr.find(f"{{{_SS_NS}}}pageSetUpPr")
+            if ps_pr is None:
+                ps_pr = ET.SubElement(sheet_pr, f"{{{_SS_NS}}}pageSetUpPr")
+            ps_pr.attrib["fitToPage"] = "1"
+
+            page_setup = ws_root.find(f"{{{_SS_NS}}}pageSetup")
+            if page_setup is None:
+                page_setup = ET.Element(f"{{{_SS_NS}}}pageSetup")
+                # Insert right after pageMargins if present, else before drawing/headerFooter
+                insert_at = len(ws_root)
+                for idx_c, child in enumerate(list(ws_root)):
+                    local = child.tag.split("}")[-1]
+                    if local == "pageMargins":
+                        insert_at = idx_c + 1
+                        break
+                    if local in ("headerFooter", "rowBreaks", "colBreaks", "drawing", "legacyDrawing", "extLst"):
+                        insert_at = idx_c
+                        break
+                ws_root.insert(insert_at, page_setup)
+            page_setup.attrib["paperSize"] = "8"  # A3
+            page_setup.attrib["orientation"] = "landscape"
+            page_setup.attrib["fitToWidth"] = "1"
+            page_setup.attrib["fitToHeight"] = "0"
+            ws_bytes = ET.tostring(ws_root, encoding="utf-8", xml_declaration=True)
+
+        wb_bytes = ET.tostring(wb_root, encoding="utf-8", xml_declaration=True)
+
+        with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename == "xl/workbook.xml":
+                    zout.writestr(item, wb_bytes)
+                elif target_ws_path and item.filename == target_ws_path and ws_bytes is not None:
+                    zout.writestr(item, ws_bytes)
+                else:
+                    zout.writestr(item, zin.read(item.filename))
+
+
 def _split_and_convert_xlsx(
     src: Path,
     out_dir: Path,
@@ -159,21 +244,9 @@ def _split_and_convert_xlsx(
     with tempfile.TemporaryDirectory(prefix="xlsx_split_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         for sname in dirty_sheets:
-            wb_one = openpyxl.load_workbook(src)
-            for other in list(wb_one.sheetnames):
-                if other != sname:
-                    del wb_one[other]
-            ws = wb_one[sname]
-            ws.sheet_properties.pageSetUpPr.fitToPage = True
-            ws.page_setup.fitToWidth = 1
-            ws.page_setup.fitToHeight = 0
-            ws.page_setup.paperSize = ws.PAPERSIZE_A3
-            ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
-
             safe_sheet = re.sub(r'[<>:"/\\|?*\s]+', "_", sname).strip("_") or "sheet"
             tmp_xlsx = tmp_root / f"{src.stem}__{safe_sheet}.xlsx"
-            wb_one.save(tmp_xlsx)
-            wb_one.close()
+            _isolate_xlsx_sheet_preserving_drawings(src, tmp_xlsx, sname)
 
             pdf_dst = out_dir / f"{src.stem}__{safe_sheet}.pdf"
             convert_with_libreoffice(tmp_xlsx, pdf_dst, "pdf", soffice_path=soffice_path, timeout=timeout)
