@@ -9,6 +9,7 @@ dependencies = [
 ]
 
 [project.scripts]
+documind-pdf = "src.cli:main"
 documind-markdown = "src.markdown:main"
 documind-env-check = "src.adapters.env_check:main"
 
