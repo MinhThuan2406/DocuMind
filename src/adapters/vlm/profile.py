@@ -33,6 +33,7 @@ class PromptConfig(BaseModel):
     table: str | None = None
     formula: str | None = None
     chart: str | None = None
+    seal: str | None = None
     image_first: bool = True
 
 
@@ -62,6 +63,8 @@ class MediaConfig(BaseModel):
 
     drop_inline_glyphs: bool = False
     recover_table_text: bool = False
+    recognize_charts: bool = True
+    rectify_pages: bool = False
     text_density: float = Field(default=0.5, gt=0)
 
 

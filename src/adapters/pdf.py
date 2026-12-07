@@ -26,9 +26,11 @@ from pdf.models import BBox, ExtractedDiagram, Word
 from pdf.text import extract_raw_line_segments, extract_text, extract_words
 from src.adapters.base import BaseDocumentAdapter
 from src.adapters.pdf_postprocess import (
+    absorb_table_figures,
     classify_text,
     link_media,
     link_tables,
+    merge_formula_numbers,
     merge_paragraphs,
     nearby_labels,
     order_elements,
@@ -92,6 +94,7 @@ _LABELS = {
     "phonetic": "footnote",
     "picture": "figure",
     "ref_text": "text",
+    "seal": "figure",
     "table_caption": "caption",
     "table_footnote": "footnote",
     "title": "section_header",
@@ -693,6 +696,14 @@ class PdfAdapter(BaseDocumentAdapter):
             elements = merge_paragraphs(
                 elements, {id(element) for element, _ in warnings}
             )
+            elements = merge_formula_numbers(elements)
+            elements = absorb_table_figures(elements, tables)
+            live_ids = {id(element) for element in elements}
+            warnings = [
+                (element, flags)
+                for element, flags in warnings
+                if id(element) in live_ids
+            ]
             metadata["outline"] = order_elements(elements)
             link_tables(elements, tables)
             link_media(elements, tables)

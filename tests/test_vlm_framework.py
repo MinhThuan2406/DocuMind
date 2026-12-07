@@ -16,6 +16,7 @@ from src.adapters.vlm import (
     DEFAULT_VLM_PROFILE,
     DetectorVlmRunner,
     LayoutBlock,
+    PageCorrection,
     VlmBlock,
     VlmConfig,
     VlmError,
@@ -24,6 +25,7 @@ from src.adapters.vlm import (
     list_profiles,
     load_profile,
     parse_page_output,
+    plan_page_correction,
     register_page_parser,
 )
 from src.adapters.vlm.base import pixel_crop
@@ -649,3 +651,112 @@ def test_paddle_detector_preserves_quad_and_batches_multipage_pdf(
     assert batch_sizes == [3, 1]
     assert len(ir.elements) == 4
     assert [element.page for element in ir.elements] == [1, 2, 3, 4]
+
+
+def test_page_rectification_plan_and_crop():
+    assert plan_page_correction(600, 800, [0.4, 0.99, 0.1, 0.001, -0.002]) is None
+    assert plan_page_correction(600, 800, [90.0, 0.5, 0.0, 0.0, 0.0]) is None
+
+    quarter = plan_page_correction(600, 800, [90.0, 0.98, 0.0, 0.0, 0.0])
+    assert quarter == PageCorrection(rot90_k=3)
+    image = Image.new("RGB", (200, 100), "white")
+    rotated = pixel_crop(image, (0.0, 0.0, 1.0, 0.5), correction=quarter)
+    assert rotated.size[0] < rotated.size[1]
+
+    tilted = plan_page_correction(600, 800, [5.0, 0.99, 0.0, 0.0, 0.0])
+    assert tilted is not None and tilted.homography is not None
+    warped = pixel_crop(
+        Image.new("RGB", (600, 800), (20, 40, 60)),
+        (0.2, 0.2, 0.8, 0.4),
+        polygon=((0.2, 0.2), (0.8, 0.2), (0.8, 0.4), (0.2, 0.4)),
+        correction=tilted,
+    )
+    assert warped.width > 0 and warped.height > 0
+
+
+def test_formula_repetition_retry_and_formula_number_tagging(tmp_path: Path):
+    formula_calls = 0
+
+    def handler(payload):
+        nonlocal formula_calls
+        prompt = payload["messages"][-1]["content"][1]["text"]
+        if prompt == "Formula Recognition:":
+            formula_calls += 1
+            if formula_calls == 1:
+                return r"\frac{1}{2}" * 6, "stop"
+            return r"E = mc^2", "stop"
+        return "(1.2)", "stop"
+
+    layout = [
+        LayoutBlock("display_formula", (0.1, 0.3, 0.75, 0.36)),
+        LayoutBlock("formula_number", (0.8, 0.31, 0.92, 0.35)),
+    ]
+    runner = create_vlm_runner(
+        VlmConfig("http://mock.local/v1", crop_batch_size=1),
+        detector=lambda _image: layout,
+        client=_mock_client(handler),
+    )
+    ir = PdfAdapter(runner, extract_diagrams=False).parse(_sample_pdf(tmp_path))
+    validate_ir_contract(ir)
+    assert formula_calls == 2
+    assert len(ir.elements) == 1
+    formula = ir.elements[0]
+    assert formula.type == "formula"
+    assert formula.metadata["latex"] == r"E = mc^2 \tag{1.2}"
+    assert formula.metadata["formula_number"] == "(1.2)"
+
+
+def test_seal_prompt_chart_toggle_table_nested_figure_and_same_column_merge(
+    tmp_path: Path,
+):
+    prompts_seen: list[str] = []
+
+    def handler(payload):
+        prompt = payload["messages"][-1]["content"][1]["text"]
+        prompts_seen.append(prompt)
+        if prompt == "Seal Recognition:":
+            return "承認 2026-11-01", "stop"
+        if prompt == "Table Recognition:":
+            return "<ched/>Item<ched/>Note<nl/><fcel/>A<fcel/>ok<nl/>", "stop"
+        if len(prompts_seen) == 1:
+            return "First half of a split sentence", "stop"
+        if len(prompts_seen) == 2:
+            return "continues smoothly in the same column.", "stop"
+        return "Separate paragraph after larger gap.", "stop"
+
+    profile = load_profile("paddleocr_vl_18").model_copy(deep=True)
+    profile.media.recognize_charts = False
+    layout = [
+        LayoutBlock("text", (0.1, 0.1, 0.8, 0.14)),
+        LayoutBlock("text", (0.1, 0.145, 0.8, 0.18)),
+        LayoutBlock("text", (0.1, 0.25, 0.8, 0.29)),
+        LayoutBlock("table", (0.1, 0.35, 0.9, 0.55)),
+        LayoutBlock("image", (0.2, 0.4, 0.4, 0.5)),
+        LayoutBlock("chart", (0.1, 0.6, 0.5, 0.75)),
+        LayoutBlock("seal", (0.7, 0.6, 0.85, 0.72)),
+    ]
+    runner = create_vlm_runner(
+        profile,
+        VlmConfig("http://mock.local/v1", crop_batch_size=1),
+        detector=lambda _image: layout,
+        client=_mock_client(handler),
+    )
+    ir = PdfAdapter(runner, extract_diagrams=False).parse(_sample_pdf(tmp_path))
+    validate_ir_contract(ir)
+
+    assert "Seal Recognition:" in prompts_seen
+    assert "Chart Recognition:" not in prompts_seen
+    texts = [e for e in ir.elements if e.type == "text"]
+    assert len(texts) == 2
+    assert (
+        texts[0].text
+        == "First half of a split sentence continues smoothly in the same column."
+    )
+    assert texts[1].text == "Separate paragraph after larger gap."
+    assert len(ir.tables[0].metadata["embedded_figures"]) == 1
+    figures = [e for e in ir.elements if e.type == "figure"]
+    assert len(figures) == 1
+    assert figures[0].metadata["layout_label"] == "seal"
+    assert figures[0].text == "承認 2026-11-01"
+    charts = [e for e in ir.elements if e.type == "chart"]
+    assert len(charts) == 1 and charts[0].text == ""

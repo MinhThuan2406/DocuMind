@@ -195,43 +195,256 @@ def clip_layout(
     )
 
 
-def pixel_crop(
+type Matrix3 = tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+]
+
+
+@dataclass(frozen=True)
+class PageCorrection:
+    homography: Matrix3 | None = None
+    rot90_k: int = 0
+
+
+def _mat3_mul(a: Matrix3, b: Matrix3) -> Matrix3:
+    return tuple(
+        tuple(sum(a[r][k] * b[k][c] for k in range(3)) for c in range(3))
+        for r in range(3)
+    )
+
+
+def _mat3_inv(m: Matrix3) -> Matrix3 | None:
+    a, b, c = m[0]
+    d, e, f = m[1]
+    g, h, i = m[2]
+    det = (
+        a * (e * i - f * h)
+        - b * (d * i - f * g)
+        + c * (d * h - e * g)
+    )
+    if not math.isfinite(det) or abs(det) < 1e-12:
+        return None
+    inv_det = 1.0 / det
+    return (
+        ((e * i - f * h) * inv_det, (c * h - b * i) * inv_det, (b * f - c * e) * inv_det),
+        ((f * g - d * i) * inv_det, (a * i - c * g) * inv_det, (c * d - a * f) * inv_det),
+        ((d * h - e * g) * inv_det, (b * g - a * h) * inv_det, (a * e - b * d) * inv_det),
+    )
+
+
+def _project_point(h: Matrix3, x: float, y: float) -> tuple[float, float] | None:
+    denom = h[2][0] * x + h[2][1] * y + h[2][2]
+    if not math.isfinite(denom) or denom <= 1e-6:
+        return None
+    return (
+        (h[0][0] * x + h[0][1] * y + h[0][2]) / denom,
+        (h[1][0] * x + h[1][1] * y + h[1][2]) / denom,
+    )
+
+
+def plan_page_correction(
+    width: int,
+    height: int,
+    warp_params: Sequence[float] | None,
+    *,
+    conf_thresh: float = 0.9,
+    min_roll: float = 2.0,
+    min_shear: float = 2.0,
+    min_keystone: float = 2.0,
+) -> PageCorrection | None:
+    if not warp_params or len(warp_params) < 2 or width <= 0 or height <= 0:
+        return None
+    padded = [float(value) for value in list(warp_params)[:5]]
+    padded.extend([0.0] * (5 - len(padded)))
+    roll, conf, shear, kx, ky = padded
+    if not all(math.isfinite(value) for value in (roll, conf, shear, kx, ky)):
+        return None
+    if conf < conf_thresh:
+        return None
+
+    turns = round(roll / 90.0)
+    quadrant = turns % 4
+    residual = roll - 90.0 * turns
+    keystone = math.degrees(
+        max(
+            math.atan(abs(kx) * height / (2.0 * width)),
+            math.atan(abs(ky) * width / (2.0 * height)),
+        )
+    )
+    if (
+        abs(residual) >= min_roll
+        or abs(shear) >= min_shear
+        or keystone >= min_keystone
+    ):
+        side = float(max(width, height))
+        matrix: Matrix3 = (
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        )
+        if 0.0 < max(abs(kx), abs(ky)) <= 1.5:
+            half = 0.5 * (abs(kx) + abs(ky))
+            pkx, pky = kx, ky
+            if 1.0 - half < 0.15 and half > 1e-12:
+                scale = (1.0 - 0.15) / half
+                pkx, pky = pkx * scale, pky * scale
+            matrix = (
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (pkx / side, pky / side, 1.0),
+            )
+        if abs(roll) > 0.0:
+            rad = math.radians(roll)
+            cos_r, sin_r = math.cos(rad), math.sin(rad)
+            rot: Matrix3 = (
+                (cos_r, -sin_r, 0.0),
+                (sin_r, cos_r, 0.0),
+                (0.0, 0.0, 1.0),
+            )
+            matrix = _mat3_mul(rot, matrix)
+        if abs(shear) > 0.0:
+            tan_s = math.tan(math.radians(shear))
+            sh: Matrix3 = (
+                (1.0, tan_s, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
+            )
+            matrix = _mat3_mul(sh, matrix)
+        out_w, out_h = (height, width) if quadrant % 2 == 1 else (width, height)
+        sq_in: Matrix3 = (
+            (side / width, 0.0, 0.0),
+            (0.0, side / height, 0.0),
+            (0.0, 0.0, 1.0),
+        )
+        sq_out_inv: Matrix3 = (
+            (out_w / side, 0.0, 0.0),
+            (0.0, out_h / side, 0.0),
+            (0.0, 0.0, 1.0),
+        )
+        ctr: Matrix3 = (
+            (1.0, 0.0, -side / 2.0),
+            (0.0, 1.0, -side / 2.0),
+            (0.0, 0.0, 1.0),
+        )
+        ctr_inv: Matrix3 = (
+            (1.0, 0.0, side / 2.0),
+            (0.0, 1.0, side / 2.0),
+            (0.0, 0.0, 1.0),
+        )
+        homography = _mat3_mul(
+            sq_out_inv, _mat3_mul(ctr_inv, _mat3_mul(matrix, _mat3_mul(ctr, sq_in)))
+        )
+        return PageCorrection(homography=homography)
+    if quadrant:
+        return PageCorrection(rot90_k=(-quadrant) % 4)
+    return None
+
+
+def _rectified_crop(
     image: Image.Image,
     box: BBox,
-    angle: int = 0,
-    polygon: Sequence[tuple[float, float]] | None = None,
-) -> Image.Image:
+    polygon: Sequence[tuple[float, float]] | None,
+    homography: Matrix3,
+) -> Image.Image | None:
     x0, y0, x1, y1 = box
+    width, height = image.size
     if polygon and len(polygon) >= 3:
-        left = max(0, math.floor(x0 * image.width))
-        top = max(0, math.floor(y0 * image.height))
-        right = min(image.width, math.ceil(x1 * image.width))
-        bottom = min(image.height, math.ceil(y1 * image.height))
-        if right <= left:
-            right = min(image.width, left + 1)
-            left = max(0, right - 1)
-        if bottom <= top:
-            bottom = min(image.height, top + 1)
-            top = max(0, bottom - 1)
-        crop = image.crop((left, top, right, bottom))
-        shifted = [
-            (px * image.width - left, py * image.height - top) for px, py in polygon
+        source_pts = [(px * width, py * height) for px, py in polygon]
+    else:
+        source_pts = [
+            (x0 * width, y0 * height),
+            (x1 * width, y0 * height),
+            (x1 * width, y1 * height),
+            (x0 * width, y1 * height),
         ]
+    projected: list[tuple[float, float]] = []
+    for px, py in source_pts:
+        mapped = _project_point(homography, px, py)
+        if mapped is None:
+            return None
+        projected.append(mapped)
+    rx0 = math.floor(min(pt[0] for pt in projected))
+    ry0 = math.floor(min(pt[1] for pt in projected))
+    rx1 = math.ceil(max(pt[0] for pt in projected))
+    ry1 = math.ceil(max(pt[1] for pt in projected))
+    out_w, out_h = rx1 - rx0, ry1 - ry0
+    if out_w < 1 or out_h < 1 or out_w > 4 * width or out_h > 4 * height:
+        return None
+    shift: Matrix3 = (
+        (1.0, 0.0, float(-rx0)),
+        (0.0, 1.0, float(-ry0)),
+        (0.0, 0.0, 1.0),
+    )
+    inv = _mat3_inv(_mat3_mul(shift, homography))
+    if inv is None or abs(inv[2][2]) < 1e-12:
+        return None
+    scale = inv[2][2]
+    coeffs = tuple(value / scale for row in inv for value in row)[:8]
+    crop = image.transform(
+        (out_w, out_h),
+        Image.Transform.PERSPECTIVE,
+        coeffs,
+        resample=Image.Resampling.BICUBIC,
+        fillcolor="white",
+    )
+    if polygon and len(polygon) >= 3:
+        shifted = [(rx - rx0, ry - ry0) for rx, ry in projected]
         mask = Image.new("L", crop.size, 0)
         ImageDraw.Draw(mask).polygon(shifted, fill=255, outline=255)
         if mask.getbbox() is not None:
             canvas = Image.new(crop.mode, crop.size, "white")
             canvas.paste(crop, mask=mask)
             crop = canvas
-    else:
-        crop = image.crop(
-            (
-                max(0, math.floor(x0 * image.width) - 4),
-                max(0, math.floor(y0 * image.height) - 4),
-                min(image.width, math.ceil(x1 * image.width) + 4),
-                min(image.height, math.ceil(y1 * image.height) + 4),
+    return crop
+
+
+def pixel_crop(
+    image: Image.Image,
+    box: BBox,
+    angle: int = 0,
+    polygon: Sequence[tuple[float, float]] | None = None,
+    correction: PageCorrection | None = None,
+) -> Image.Image:
+    crop: Image.Image | None = None
+    if correction is not None and correction.homography is not None:
+        crop = _rectified_crop(image, box, polygon, correction.homography)
+    if crop is None:
+        x0, y0, x1, y1 = box
+        if polygon and len(polygon) >= 3:
+            left = max(0, math.floor(x0 * image.width))
+            top = max(0, math.floor(y0 * image.height))
+            right = min(image.width, math.ceil(x1 * image.width))
+            bottom = min(image.height, math.ceil(y1 * image.height))
+            if right <= left:
+                right = min(image.width, left + 1)
+                left = max(0, right - 1)
+            if bottom <= top:
+                bottom = min(image.height, top + 1)
+                top = max(0, bottom - 1)
+            crop = image.crop((left, top, right, bottom))
+            shifted = [
+                (px * image.width - left, py * image.height - top)
+                for px, py in polygon
+            ]
+            mask = Image.new("L", crop.size, 0)
+            ImageDraw.Draw(mask).polygon(shifted, fill=255, outline=255)
+            if mask.getbbox() is not None:
+                canvas = Image.new(crop.mode, crop.size, "white")
+                canvas.paste(crop, mask=mask)
+                crop = canvas
+        else:
+            crop = image.crop(
+                (
+                    max(0, math.floor(x0 * image.width) - 4),
+                    max(0, math.floor(y0 * image.height) - 4),
+                    min(image.width, math.ceil(x1 * image.width) + 4),
+                    min(image.height, math.ceil(y1 * image.height) + 4),
+                )
             )
-        )
+        if correction is not None and correction.rot90_k % 4:
+            crop = crop.rotate((correction.rot90_k % 4) * 90, expand=True)
     if angle:
         crop = crop.rotate(angle, expand=True)
     short = min(crop.size)

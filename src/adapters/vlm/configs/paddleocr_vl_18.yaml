@@ -4,3 +4,13 @@ model: PaddlePaddle/PaddleOCR-VL-1.8
 
 layout:
   detector: PP-DocLayoutV4
+
+prompts:
+  seal: "Seal Recognition:"
+
+media:
+  rectify_pages: true
+
+output:
+  label_map:
+    seal: seal

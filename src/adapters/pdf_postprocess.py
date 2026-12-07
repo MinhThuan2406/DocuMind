@@ -4,7 +4,7 @@ import re
 from collections import Counter, defaultdict
 from statistics import median
 
-from pdf._pdf_io import bbox_inter_area
+from pdf._pdf_io import bbox_area, bbox_inter_area
 from src.adapters.vlm_content import (
     is_continued_caption,
     join_text,
@@ -25,6 +25,8 @@ _SECTION_ID = re.compile(r"\b[A-Z]{2,}\d{4,}\b")
 _TERMINAL = (".", "。", "!", "?", "！", "？", ":", "：")
 _MEDIA = {"figure", "chart", "table"}
 _TEXT_FURNITURE = {"text", "page_header", "page_footer"}
+_FORMULA_LABELS = {"formula", "equation", "interline_equation", "equation_block"}
+_TAG_WRAPPERS = (("(", ")"), ("（", "）"), ("[", "]"), ("［", "］"))
 
 
 def classify_text(elements: list[Element]) -> None:
@@ -113,6 +115,34 @@ def tag_furniture(elements: list[Element], pages: dict[int, dict]) -> None:
                 element.metadata["section_ids"] = page["section_ids"].copy()
 
 
+def _same_column_continuation(previous: Element, current: Element) -> bool:
+    if previous.page != current.page:
+        return False
+    if (
+        _LIST.match(current.text)
+        or _CALLOUT.match(current.text)
+        or current.text.startswith("\u3000")
+    ):
+        return False
+    prev_font = previous.metadata.get("font_size")
+    curr_font = current.metadata.get("font_size")
+    if prev_font and curr_font and abs(prev_font - curr_font) > 1.0:
+        return False
+    gap = current.bbox[1] - previous.bbox[3]
+    max_gap = max(prev_font * 0.65, 6.0) if prev_font else 8.0
+    if not (0.0 <= gap <= max_gap):
+        return False
+    if abs(current.bbox[0] - previous.bbox[0]) > 12.0:
+        return False
+    overlap = min(previous.bbox[2], current.bbox[2]) - max(
+        previous.bbox[0], current.bbox[0]
+    )
+    min_width = min(
+        previous.bbox[2] - previous.bbox[0], current.bbox[2] - current.bbox[0]
+    )
+    return min_width > 0 and overlap >= 0.5 * min_width
+
+
 def merge_paragraphs(elements: list[Element], protected: set[int]) -> list[Element]:
     merged: list[Element] = []
     previous = None
@@ -140,6 +170,7 @@ def merge_paragraphs(elements: list[Element], protected: set[int]) -> list[Eleme
                     element.bbox[1] < previous.bbox[1]
                     and element.bbox[0] > previous.bbox[0]
                 )
+                or _same_column_continuation(previous, element)
             )
         ):
             previous.text = join_text(previous.text, element.text)
@@ -158,6 +189,103 @@ def merge_paragraphs(elements: list[Element], protected: set[int]) -> list[Eleme
         merged.append(element)
         previous = element
     return merged
+
+
+def merge_formula_numbers(elements: list[Element]) -> list[Element]:
+    formulas_by_page: dict[int, list[Element]] = defaultdict(list)
+    for element in elements:
+        if element.type == "formula" and element.metadata.get("latex"):
+            formulas_by_page[element.page].append(element)
+    absorbed: set[int] = set()
+    used_formulas: set[int] = set()
+    for element in elements:
+        if element.metadata.get("layout_label") != "formula_number":
+            continue
+        raw = element.text.strip()
+        if not raw:
+            continue
+        ny = 0.5 * (element.bbox[1] + element.bbox[3])
+        best: tuple[float, float, Element] | None = None
+        for formula in formulas_by_page[element.page]:
+            if id(formula) in used_formulas:
+                continue
+            fy0, fy1 = formula.bbox[1], formula.bbox[3]
+            fy = 0.5 * (fy0 + fy1)
+            v_overlap = min(element.bbox[3], fy1) - max(element.bbox[1], fy0)
+            v_dist = abs(ny - fy)
+            if v_overlap <= 0 and v_dist > max(0.5 * (fy1 - fy0), 12.0):
+                continue
+            h_gap = max(
+                element.bbox[0] - formula.bbox[2],
+                formula.bbox[0] - element.bbox[2],
+                0.0,
+            )
+            candidate = (v_dist, h_gap, formula)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+        if best is None:
+            continue
+        formula = best[2]
+        tag = raw
+        for start, end in _TAG_WRAPPERS:
+            if tag.startswith(start) and tag.endswith(end) and len(tag) > 2:
+                tag = tag[1:-1].strip()
+                break
+        latex = formula.metadata["latex"]
+        if tag and r"\tag{" not in latex:
+            latex = f"{latex} \\tag{{{tag}}}"
+            formula.metadata["latex"] = latex
+            formula.text = "$$" + latex + "$$"
+        formula.metadata["formula_number"] = raw
+        left, top, right, bottom = zip(formula.bbox, element.bbox, strict=True)
+        formula.bbox = [min(left), min(top), max(right), max(bottom)]
+        formula.source_ref.bbox = formula.bbox
+        absorbed.add(id(element))
+        used_formulas.add(id(formula))
+    return [element for element in elements if id(element) not in absorbed]
+
+
+def absorb_table_figures(
+    elements: list[Element], tables: dict[str, Table]
+) -> list[Element]:
+    tables_by_page: dict[int, list[Element]] = defaultdict(list)
+    for element in elements:
+        if element.type == "table" and element.table_id in tables:
+            tables_by_page[element.page].append(element)
+    dropped: set[int] = set()
+    for element in elements:
+        if (
+            element.type != "figure"
+            or element.metadata.get("diagram_id")
+            or element.metadata.get("layout_label") in _FORMULA_LABELS | {"table"}
+        ):
+            continue
+        area = bbox_area(element.bbox)
+        if area <= 0:
+            continue
+        host = next(
+            (
+                table_el
+                for table_el in tables_by_page[element.page]
+                if bbox_inter_area(element.bbox, table_el.bbox) >= 0.8 * area
+            ),
+            None,
+        )
+        if host is None:
+            continue
+        table = tables[host.table_id]
+        table.metadata.setdefault("embedded_figures", []).append(
+            {
+                "bbox": list(element.bbox),
+                "text": element.text,
+                "layout_label": element.metadata.get("layout_label"),
+            }
+        )
+        if element.text.strip():
+            element.metadata["inside_table_id"] = table.id
+        else:
+            dropped.add(id(element))
+    return [element for element in elements if id(element) not in dropped]
 
 
 def order_elements(elements: list[Element]) -> list[dict]:

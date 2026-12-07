@@ -23,6 +23,7 @@ from src.adapters.vlm.base import (
     LayoutBlock,
     LayoutDetector,
     OpenAIVlmClient,
+    PageCorrection,
     SleepFn,
     VerticalOcr,
     VlmBlock,
@@ -32,6 +33,7 @@ from src.adapters.vlm.base import (
     clip_layout,
     ensure_rgb,
     pixel_crop,
+    plan_page_correction,
     repeat_start,
     repetition_detected,
     to_points,
@@ -63,7 +65,7 @@ def _resolve_prompts(profile: VlmProfile) -> tuple[str | None, dict[str, str]]:
                 "chart": DEFAULT_PROMPTS["chart"],
             }
         )
-    for key in ("page", "layout", "text", "table", "formula", "chart"):
+    for key in ("page", "layout", "text", "table", "formula", "chart", "seal"):
         value = getattr(prompts, key)
         if value is not None:
             resolved[key] = value
@@ -75,7 +77,9 @@ def _map_label(label: str, profile: VlmProfile) -> str:
     return profile.output.label_map.get(label, profile.output.label_map.get(key, key))
 
 
-_NON_TEXT = IMAGE_LABELS | CONTAINER_LABELS | FORMULA_LABELS | {"table", "chart"}
+_NON_TEXT = (
+    IMAGE_LABELS | CONTAINER_LABELS | FORMULA_LABELS | {"table", "chart", "seal"}
+)
 _MARKUP = re.compile(r"<[^>]*>|[|\-\s]")
 
 
@@ -211,14 +215,19 @@ class BaseVlmRunner(ABC):
         system_prompt: str | None,
         prompts: dict[str, str],
         deadline: float,
+        correction: PageCorrection | None = None,
     ) -> VlmBlock:
         label = _map_label(layout.label, self.profile)
         box = layout.bbox
         points = to_points(box, page_size)
         if label in IMAGE_LABELS or label in CONTAINER_LABELS:
             return VlmBlock(label, points)
+        if label == "chart" and not self.profile.media.recognize_charts:
+            return VlmBlock(label, points)
+        if label == "seal" and "seal" not in prompts:
+            return VlmBlock(label, points)
 
-        crop = pixel_crop(image, box, layout.angle, layout.polygon)
+        crop = pixel_crop(image, box, layout.angle, layout.polygon, correction)
         area = (box[2] - box[0]) * (box[3] - box[1])
         decoding = self.profile.decoding
         default_penalty = decoding.repetition_penalty
@@ -240,6 +249,8 @@ class BaseVlmRunner(ABC):
             initial = formula_penalty
         elif label == "chart":
             prompt_key = "chart"
+        elif label == "seal":
+            prompt_key = "seal"
         else:
             prompt_key = "text"
 
@@ -262,7 +273,11 @@ class BaseVlmRunner(ABC):
                 penalty=penalties[index],
                 max_tokens=max_tokens,
             )
-            if prompt_key == "formula" and completed.finish_reason != "length":
+            if (
+                prompt_key == "formula"
+                and completed.finish_reason != "length"
+                and repeat_start(completed.text) is None
+            ):
                 return VlmBlock(
                     label,
                     points,
@@ -350,6 +365,7 @@ class BaseVlmRunner(ABC):
         prompts: dict[str, str],
         deadline: float,
         executor: ThreadPoolExecutor,
+        correction: PageCorrection | None = None,
     ) -> list[VlmBlock]:
         if self.profile.media.drop_inline_glyphs:
             blocks = _drop_inline_glyphs(blocks, self.profile)
@@ -364,6 +380,7 @@ class BaseVlmRunner(ABC):
                 system_prompt,
                 prompts,
                 deadline,
+                correction,
             )
             for block in blocks
         ]
@@ -378,7 +395,7 @@ class BaseVlmRunner(ABC):
         if not self.profile.media.recover_table_text:
             return results
         return self._recover_table_text(
-            image, blocks, results, system_prompt, prompts, deadline, executor
+            image, blocks, results, system_prompt, prompts, deadline, executor, correction
         )
 
     # Re-read tables far sparser than the page's body text; a text-dense reading replaces the table.
@@ -391,6 +408,7 @@ class BaseVlmRunner(ABC):
         prompts: dict[str, str],
         deadline: float,
         executor: ThreadPoolExecutor,
+        correction: PageCorrection | None = None,
     ) -> list[VlmBlock]:
         body = [b for b in blocks if b.label not in _NON_TEXT]
         body_area = sum(_area(b.bbox) for b in body)
@@ -404,7 +422,7 @@ class BaseVlmRunner(ABC):
 
         def read(layout: LayoutBlock) -> str:
             result = self._complete(
-                pixel_crop(image, layout.bbox, layout.angle, layout.polygon),
+                pixel_crop(image, layout.bbox, layout.angle, layout.polygon, correction),
                 prompts["text"],
                 system_prompt=system_prompt,
                 deadline=deadline,
@@ -704,24 +722,30 @@ class _PaddleLayoutDetector:
         self._threshold = threshold
         self._options = options
 
-    def __call__(self, image: Image.Image) -> list[LayoutBlock]:
-        width, height = image.size
+    def _unpack(
+        self, result: Any, width: int, height: int
+    ) -> tuple[list[LayoutBlock], Sequence[float] | None]:
+        data = result.json.get("res", result.json)
+        blocks = _order_paddle_boxes(data["boxes"], width, height, self._threshold)
+        return blocks, data.get("warp_params")
+
+    def detect_with_meta(
+        self, image: Image.Image
+    ) -> tuple[list[LayoutBlock], Sequence[float] | None]:
         bgr = self._np.asarray(image)[:, :, ::-1]
         result = next(
             iter(self._model.predict(bgr, threshold=self._threshold, **self._options))
         )
-        return _order_paddle_boxes(
-            result.json.get("res", result.json)["boxes"],
-            width,
-            height,
-            self._threshold,
-        )
+        return self._unpack(result, image.width, image.height)
 
-    def detect_batch(
+    def __call__(self, image: Image.Image) -> list[LayoutBlock]:
+        return self.detect_with_meta(image)[0]
+
+    def detect_batch_with_meta(
         self, images: Sequence[Image.Image], batch_size: int
-    ) -> list[list[LayoutBlock]]:
+    ) -> list[tuple[list[LayoutBlock], Sequence[float] | None]]:
         if len(images) <= 1:
-            return [self(image) for image in images]
+            return [self.detect_with_meta(image) for image in images]
         bgrs = [self._np.asarray(image)[:, :, ::-1] for image in images]
         results = list(
             self._model.predict(
@@ -732,14 +756,14 @@ class _PaddleLayoutDetector:
             )
         )
         return [
-            _order_paddle_boxes(
-                result.json.get("res", result.json)["boxes"],
-                image.width,
-                image.height,
-                self._threshold,
-            )
+            self._unpack(result, image.width, image.height)
             for image, result in zip(images, results, strict=True)
         ]
+
+    def detect_batch(
+        self, images: Sequence[Image.Image], batch_size: int
+    ) -> list[list[LayoutBlock]]:
+        return [blocks for blocks, _ in self.detect_batch_with_meta(images, batch_size)]
 
 
 def _paddle_detector(
@@ -818,18 +842,45 @@ class DetectorVlmRunner(BaseVlmRunner):
                 )
         return self._detector
 
-    def _detect(self, image: Image.Image) -> list[LayoutBlock]:
+    def _detect_with_meta(
+        self, image: Image.Image
+    ) -> tuple[list[LayoutBlock], Sequence[float] | None]:
         with self._detector_lock:
-            return list(self._ensure_detector()(image))
+            detector = self._ensure_detector()
+            if hasattr(detector, "detect_with_meta"):
+                return detector.detect_with_meta(image)
+            return list(detector(image)), None
+
+    def _detect(self, image: Image.Image) -> list[LayoutBlock]:
+        return self._detect_with_meta(image)[0]
+
+    def _detect_batch_with_meta(
+        self, images: Sequence[Image.Image], batch_size: int
+    ) -> list[tuple[list[LayoutBlock], Sequence[float] | None]]:
+        with self._detector_lock:
+            detector = self._ensure_detector()
+            if hasattr(detector, "detect_batch_with_meta"):
+                return detector.detect_batch_with_meta(images, batch_size)
+            if hasattr(detector, "detect_batch"):
+                return [(blocks, None) for blocks in detector.detect_batch(images, batch_size)]
+            return [(list(detector(image)), None) for image in images]
 
     def _detect_batch(
         self, images: Sequence[Image.Image], batch_size: int
     ) -> list[list[LayoutBlock]]:
-        with self._detector_lock:
-            detector = self._ensure_detector()
-            if hasattr(detector, "detect_batch"):
-                return detector.detect_batch(images, batch_size)
-            return [list(detector(image)) for image in images]
+        return [blocks for blocks, _ in self._detect_batch_with_meta(images, batch_size)]
+
+    def _page_correction(
+        self,
+        image: Image.Image,
+        warp_params: Sequence[float] | None,
+        preflight: PdfPreflightProfile | None,
+    ) -> PageCorrection | None:
+        if not self.profile.media.rectify_pages or not warp_params:
+            return None
+        if preflight is not None and preflight.kind != "raster":
+            return None
+        return plan_page_correction(image.width, image.height, warp_params)
 
     def _parse_page(
         self,
@@ -844,9 +895,10 @@ class DetectorVlmRunner(BaseVlmRunner):
         system_prompt, prompts = _resolve_prompts(self.profile)
         deadline = monotonic() + self.config.page_timeout_sec
         image = ensure_rgb(image)
-        blocks = self._detect(image)
+        blocks, warp_params = self._detect_with_meta(image)
         if not blocks and preflight is not None:
             raise VlmError("Layout detector returned no valid blocks")
+        correction = self._page_correction(image, warp_params, preflight)
         return self._recognize_all(
             image,
             blocks,
@@ -857,6 +909,7 @@ class DetectorVlmRunner(BaseVlmRunner):
             prompts,
             deadline,
             executor,
+            correction,
         )
 
     # Overlap batched layout detection with concurrent VLM crop recognition across pages.
@@ -891,6 +944,7 @@ class DetectorVlmRunner(BaseVlmRunner):
                 size: tuple[float, float],
                 preflight: PdfPreflightProfile | None,
                 text_layer: VerticalOcr | None,
+                correction: PageCorrection | None,
             ) -> list[VlmBlock]:
                 deadline = monotonic() + self.config.page_timeout_sec
                 return self._recognize_all(
@@ -903,6 +957,7 @@ class DetectorVlmRunner(BaseVlmRunner):
                     prompts,
                     deadline,
                     crops,
+                    correction,
                 )
 
             for start in range(0, len(pages), detect_batch):
@@ -915,18 +970,21 @@ class DetectorVlmRunner(BaseVlmRunner):
                     indices.append(start + offset)
                     rgb_images.append(ensure_rgb(image))
                 try:
-                    detected = self._detect_batch(rgb_images, len(rgb_images))
+                    detected = self._detect_batch_with_meta(rgb_images, len(rgb_images))
                 except VlmError as error:
                     for idx in indices:
                         results[idx] = error
                     continue
-                for idx, rgb, blocks in zip(indices, rgb_images, detected, strict=True):
+                for idx, rgb, (blocks, warp_params) in zip(
+                    indices, rgb_images, detected, strict=True
+                ):
                     preflight = preflight_list[idx]
                     if not blocks and preflight is not None:
                         results[idx] = VlmError(
                             "Layout detector returned no valid blocks"
                         )
                         continue
+                    correction = self._page_correction(rgb, warp_params, preflight)
                     pending.append(
                         (
                             idx,
@@ -937,6 +995,7 @@ class DetectorVlmRunner(BaseVlmRunner):
                                 pages[idx][1],
                                 preflight,
                                 layer_list[idx],
+                                correction,
                             ),
                         )
                     )
