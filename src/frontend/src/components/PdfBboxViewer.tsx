@@ -19,6 +19,7 @@ interface PdfBboxViewerProps {
   sourceUrl: string | null;
   filename: string;
   pages: UnifiedPage[];
+  numPages?: number | null;
   blocks: UnifiedBlock[];
   activePage: number;
   onPageChange: (page: number) => void;
@@ -43,6 +44,7 @@ export function PdfBboxViewer({
   sourceUrl,
   filename,
   pages,
+  numPages,
   blocks,
   activePage,
   onPageChange,
@@ -56,7 +58,7 @@ export function PdfBboxViewer({
   const [showBbox, setShowBbox] = useState(true);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
-  const totalPages = Math.max(1, pages.length || 1);
+  const totalPages = Math.max(1, pages.length || numPages || 1);
   const clampedPage = Math.min(Math.max(1, activePage), totalPages);
   const pageImageUrl = pdfUrl
     ? `/api/documents/${encodeURIComponent(docId)}/pages/${clampedPage}?scale=2.0`

@@ -12,6 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api } from "../api/client";
 import type { DocumentRecord, UnifiedBlock, UnifiedDocumentJSON } from "../types/ir";
+import { DocxPreviewViewer } from "./DocxPreviewViewer";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { PdfBboxViewer } from "./PdfBboxViewer";
 import { StatusPill } from "./StatusPill";
@@ -381,6 +382,11 @@ export function ParsingReviewView({
                 highlightedBlockId={highlightedBlockId}
                 onSelectBlock={handleSelectCanvasBlock}
               />
+            ) : !currentDoc.pdf_url && getExt(currentDoc.filename) === "docx" ? (
+              <DocxPreviewViewer
+                filename={currentDoc.filename}
+                sourceUrl={currentDoc.source_url}
+              />
             ) : (
               <PdfBboxViewer
                 docId={currentDoc.doc_id}
@@ -388,6 +394,7 @@ export function ParsingReviewView({
                 sourceUrl={currentDoc.source_url}
                 filename={currentDoc.filename}
                 pages={payload.pages ?? []}
+                numPages={payload.document?.num_pages}
                 blocks={visibleBlocks}
                 activePage={activePage}
                 onPageChange={setActivePage}

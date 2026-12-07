@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# from backend.parsing.post_processing.annotate.strikethrough.xml import prepare_office_with_strike_markers
+
 
 @dataclass
 class DoclingParseResult:
@@ -37,6 +39,8 @@ def parse_with_docling(input_path: str | Path) -> DoclingParseResult:
             InputFormat.HTML,
         ]
     )
+    # with prepare_office_with_strike_markers(src) as docling_src:
+    #     doc = converter.convert(str(docling_src)).document
     doc = converter.convert(str(src)).document
     data = doc.export_to_dict()
 

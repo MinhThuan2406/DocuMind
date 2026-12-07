@@ -285,6 +285,29 @@ def from_docling(
     }
 
 
+def _unrotate_bbox(
+    bbox: list[float] | tuple[float, ...] | None,
+    angle: int,
+    orig_w: float | None,
+    orig_h: float | None,
+) -> list[float] | None:
+    """Map a bbox from Paddle's upright-rotated page coordinates back to the unrotated PDF page."""
+    if not bbox or len(bbox) != 4:
+        return list(bbox) if isinstance(bbox, tuple) else bbox
+    a = angle % 360
+    if a == 0 or not orig_w or not orig_h:
+        return [float(v) for v in bbox]
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    ow, oh = float(orig_w), float(orig_h)
+    if a == 90:
+        return [round(ow - y2, 2), round(x1, 2), round(ow - y1, 2), round(x2, 2)]
+    if a == 180:
+        return [round(ow - x2, 2), round(oh - y2, 2), round(ow - x1, 2), round(oh - y1, 2)]
+    if a == 270:
+        return [round(y1, 2), round(oh - x2, 2), round(y2, 2), round(oh - x1, 2)]
+    return [x1, y1, x2, y2]
+
+
 def _crop_pdf_figure(
     pdf_doc: Any,
     page_cache: dict[int, Any],
@@ -294,8 +317,11 @@ def _crop_pdf_figure(
     page_h: float | None,
     out_dir: Path,
     stem: str,
+    angle: int = 0,
 ) -> str:
     """Crop a figure bbox from a PDF page via pypdfium2 + Pillow and save to `out_dir/imgs/`."""
+    from PIL import Image
+
     if not bbox or len(bbox) != 4:
         return ""
     page_idx = page_no - 1
@@ -304,6 +330,13 @@ def _crop_pdf_figure(
     if page_idx not in page_cache:
         page_cache[page_idx] = pdf_doc[page_idx].render(scale=2.0).to_pil().convert("RGB")
     pil_img = page_cache[page_idx]
+    a = angle % 360
+    if a == 90:
+        pil_img = pil_img.transpose(Image.Transpose.ROTATE_90)
+    elif a == 180:
+        pil_img = pil_img.transpose(Image.Transpose.ROTATE_180)
+    elif a == 270:
+        pil_img = pil_img.transpose(Image.Transpose.ROTATE_270)
     iw, ih = pil_img.size
     sx = iw / float(page_w) if page_w and float(page_w) > 0 else 1.0
     sy = ih / float(page_h) if page_h and float(page_h) > 0 else 1.0
@@ -465,17 +498,20 @@ def from_paddle(
             page_no = (page.get("page_index") or 0) + 1 if page.get("page_index") is not None else p_idx
             page_w = page.get("width")
             page_h = page.get("height")
-            pages_meta.append({"page_no": page_no, "width": page_w, "height": page_h})
+            angle = int(((page.get("doc_preprocessor_res") or {}).get("angle")) or 0) % 360
+            orig_w, orig_h = (page_h, page_w) if angle in (90, 270) else (page_w, page_h)
+            pages_meta.append({"page_no": page_no, "width": orig_w, "height": orig_h})
             res_list = _fix_local_heading_order(
                 _merge_paddle_reading_order(page.get("parsing_res_list") or [])
             )
             for blk in res_list:
                 lbl = (blk.get("block_label") or "text").strip()
                 content = (blk.get("block_content") or "").strip()
+                raw_bbox = blk.get("block_bbox")
                 prov = {
                     "page_no": page_no,
                     "page_end": None,
-                    "bbox": blk.get("block_bbox"),
+                    "bbox": _unrotate_bbox(raw_bbox, angle, orig_w, orig_h),
                     "source_backend": "pdf_paddle",
                     "source_label": lbl,
                     "source_id": str(blk.get("block_id", "")),
@@ -513,8 +549,9 @@ def from_paddle(
                     img_path = ""
                     if pdf_doc is not None and out_dir is not None:
                         img_path = _crop_pdf_figure(
-                            pdf_doc, page_cache, page_no, blk.get("block_bbox"),
+                            pdf_doc, page_cache, page_no, raw_bbox,
                             page_w, page_h, out_dir, f"{sheet_prefix}p{page_no:02d}_fig_{order:04d}",
+                            angle=angle,
                         )
                     blocks.append(_make_block(order, "figure", heading_path, "", {"caption": "", "image_path": img_path, "ocr_text": content}, prov))
                 elif lbl == "footnote":

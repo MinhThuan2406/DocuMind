@@ -19,15 +19,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.parsing.post_processing.render.run import render_block
+from backend.parsing.pre_processing.inspect import convert_with_libreoffice
 from backend.parsing.run import parse
 
 DEMO_ROOT = Path(__file__).resolve().parents[2]
-DEMO_INPUTS_DIR = DEMO_ROOT / "data" / "inputs" / "demo"
 INPUTS_DIR = DEMO_ROOT / "data" / "inputs" / "runs"
 OUTPUTS_DIR = DEMO_ROOT / "data" / "outputs" / "runs"
 REGISTRY_PATH = OUTPUTS_DIR / "_registry.json"
 
-DEMO_INPUTS_DIR.mkdir(parents=True, exist_ok=True)
 INPUTS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -39,7 +38,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/files", StaticFiles(directory=str(OUTPUTS_DIR)), name="files")
-app.mount("/inputs", StaticFiles(directory=str(INPUTS_DIR)), name="inputs")
 
 _executor = ThreadPoolExecutor(max_workers=2)
 _lock = threading.Lock()
@@ -87,8 +85,23 @@ def _append_log(doc_id: str, stage: str, action: str, message: str, **extra: Any
         _save_registry(reg)
 
 
+def _find_output_source(out_dir: Path, doc_id: str, saved_input: str | None = None) -> Path | None:
+    """Locate the copied original source document inside `outputs/runs/<doc_id>/`."""
+    if not out_dir.exists():
+        return None
+    if saved_input:
+        cand = out_dir / saved_input
+        if cand.is_file():
+            return cand
+    for p in sorted(out_dir.glob(f"{doc_id}.*")):
+        if p.is_file() and p.suffix.lower() not in (".json", ".md", ".pdf"):
+            return p
+    pdf_cand = out_dir / f"{doc_id}.pdf"
+    return pdf_cand if pdf_cand.is_file() else None
+
+
 def _sync_registry() -> dict[str, dict[str, Any]]:
-    """Merge registry with any pre-existing parsed folders in `data/outputs/`."""
+    """Merge registry with any pre-existing parsed folders in `data/outputs/runs/`."""
     with _lock:
         reg = _load_registry()
         changed = False
@@ -98,7 +111,7 @@ def _sync_registry() -> dict[str, dict[str, Any]]:
             has_output = any((child / f"{child.name}{ext}").exists() for ext in (".preview.md", ".index.md", ".json"))
             if not has_output:
                 continue
-            inp = next(iter(INPUTS_DIR.glob(f"{child.name}.*")), None)
+            inp = _find_output_source(child, child.name)
             mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc).isoformat()
             reg[child.name] = {
                 "doc_id": child.name,
@@ -139,21 +152,18 @@ def _decorate_record(rec: dict[str, Any]) -> dict[str, Any]:
         if out_dir.exists()
         else []
     )
-    saved_input = rec.get("saved_input")
-    if not saved_input:
-        inp = next(iter(INPUTS_DIR.glob(f"{doc_id}.*")), None)
-        saved_input = inp.name if inp else None
-    source_url = f"/inputs/{quote(saved_input)}" if saved_input and (INPUTS_DIR / saved_input).exists() else None
+    out_source = _find_output_source(out_dir, doc_id, rec.get("saved_input"))
+    source_url = f"/files/{quote(doc_id)}/{quote(out_source.name)}" if out_source else None
     rendered_pdf = out_dir / f"{doc_id}.pdf"
     if rendered_pdf.exists():
         pdf_url = f"/files/{quote(doc_id)}/{quote(rendered_pdf.name)}"
-    elif source_url and saved_input and saved_input.lower().endswith(".pdf"):
-        pdf_url = source_url
+    elif out_source and out_source.suffix.lower() == ".pptx":
+        pdf_url = f"/api/documents/{quote(doc_id)}/pdf-bytes"
     else:
         pdf_url = None
     return {
         **rec,
-        "filename": rec.get("filename") or saved_input or doc_id,
+        "filename": rec.get("filename") or (out_source.name if out_source else None) or doc_id,
         "red_flags": rec.get("red_flags") or [],
         "stage": rec.get("stage") or rec.get("status") or "unknown",
         "logs": rec.get("logs") or [],
@@ -164,8 +174,9 @@ def _decorate_record(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _rewrite_preview_images(md: str, doc_id: str, base_url: str) -> str:
-    prefix = f"{base_url.rstrip('/')}/files/{quote(doc_id)}/"
+def _rewrite_preview_images(md: str, doc_id: str, base_url: str = "") -> str:
+    # Always emit root-relative `/files/...` URLs so Vite proxy works both locally and inside Docker (`backend:8000`).
+    prefix = f"/files/{quote(doc_id)}/"
 
     def _repl(match: re.Match[str]) -> str:
         alt, raw_path, title = match.group(1), match.group(2), match.group(3)
@@ -330,14 +341,15 @@ def _resolve_pdf_path(doc_id: str) -> Path:
     rec = _sync_registry().get(doc_id)
     if not rec:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
-    rendered_pdf = OUTPUTS_DIR / doc_id / f"{doc_id}.pdf"
+    out_dir = OUTPUTS_DIR / doc_id
+    rendered_pdf = out_dir / f"{doc_id}.pdf"
     if rendered_pdf.exists():
         return rendered_pdf
-    saved_input = rec.get("saved_input")
-    if saved_input and saved_input.lower().endswith(".pdf"):
-        inp_path = INPUTS_DIR / saved_input
-        if inp_path.exists():
-            return inp_path
+    out_source = _find_output_source(out_dir, doc_id, rec.get("saved_input"))
+    if out_source and out_source.suffix.lower() == ".pptx":
+        convert_with_libreoffice(out_source, rendered_pdf, "pdf")
+        if rendered_pdf.exists():
+            return rendered_pdf
     raise HTTPException(status_code=404, detail=f"PDF not available for '{doc_id}'")
 
 
@@ -384,11 +396,6 @@ def _resolve_xlsx_path(doc_id: str) -> Path:
     rec = _sync_registry().get(doc_id)
     if not rec:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
-    saved_input = rec.get("saved_input")
-    if saved_input and saved_input.lower().endswith(".xlsx"):
-        inp = INPUTS_DIR / saved_input
-        if inp.exists():
-            return inp
     out_xlsx = OUTPUTS_DIR / doc_id / f"{doc_id}.xlsx"
     if out_xlsx.exists():
         return out_xlsx
@@ -417,12 +424,41 @@ def get_xlsx_sheets(doc_id: str) -> dict[str, Any]:
 
     xlsx_path = _resolve_xlsx_path(doc_id)
     wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    out_dir = OUTPUTS_DIR / doc_id
+
+    # Preserve exact original sheet order from unified JSON (includes both clean & dirty sheets),
+    # then append any remaining sheets from the workbook or `<doc_id>__<sheet>.pdf` files.
+    ordered_names: list[str] = []
+    seen_names: set[str] = set()
+    unified_path = out_dir / f"{doc_id}.json"
+    if unified_path.exists():
+        try:
+            udoc = json.loads(unified_path.read_text(encoding="utf-8"))
+            for blk in udoc.get("blocks") or []:
+                hp = blk.get("heading_path") or []
+                cand = (hp[0] if hp else "") or ""
+                if cand and cand not in seen_names:
+                    seen_names.add(cand)
+                    ordered_names.append(cand)
+        except Exception:
+            pass
+    for sname in wb.sheetnames:
+        if sname not in seen_names:
+            seen_names.add(sname)
+            ordered_names.append(sname)
+    prefix = f"{doc_id}__"
+    for pdf_f in sorted(out_dir.glob(f"{prefix}*.pdf")):
+        sname = pdf_f.stem[len(prefix):]
+        if sname and sname not in seen_names:
+            seen_names.add(sname)
+            ordered_names.append(sname)
+
     sheets_out: list[dict[str, Any]] = []
     max_rows_cap = 200
     max_cols_cap = 50
 
     try:
-        for sname in wb.sheetnames:
+        for sname in ordered_names:
             sheet_pdf = _resolve_sheet_pdf(doc_id, sname)
             if sheet_pdf is not None:
                 pdf_doc = pdfium.PdfDocument(str(sheet_pdf))
@@ -463,7 +499,7 @@ def get_xlsx_sheets(doc_id: str) -> dict[str, Any]:
                         "pages": pages_meta,
                     }
                 )
-            else:
+            elif sname in wb.sheetnames:
                 ws = wb[sname]
                 total_rows = ws.max_row or 0
                 total_cols = ws.max_column or 0
