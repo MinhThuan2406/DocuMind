@@ -54,6 +54,10 @@ decoding:
       min_pixels: 112896
       max_pixels: 1003520
 
+media:
+  drop_inline_glyphs: true
+  recover_table_text: true
+
 output:
   table_format: otsl
   label_map:

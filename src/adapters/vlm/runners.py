@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
@@ -72,6 +73,43 @@ def _resolve_prompts(profile: VlmProfile) -> tuple[str | None, dict[str, str]]:
 def _map_label(label: str, profile: VlmProfile) -> str:
     key = label.strip().lower().replace("-", "_").replace(" ", "_")
     return profile.output.label_map.get(label, profile.output.label_map.get(key, key))
+
+
+_NON_TEXT = IMAGE_LABELS | CONTAINER_LABELS | FORMULA_LABELS | {"table", "chart"}
+_MARKUP = re.compile(r"<[^>]*>|[|\-\s]")
+
+
+def _area(box: Sequence[float]) -> float:
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+
+def _covered(inner: Sequence[float], outer: Sequence[float]) -> float:
+    width = min(inner[2], outer[2]) - max(inner[0], outer[0])
+    height = min(inner[3], outer[3]) - max(inner[1], outer[1])
+    size = _area(inner)
+    return width * height / size if width > 0 and height > 0 and size > 0 else 0.0
+
+
+def _visible_chars(text: str) -> int:
+    return len(_MARKUP.sub("", text))
+
+
+# Detectors box circled numbers and badges inside text lines as images; drop those.
+def _drop_inline_glyphs(
+    blocks: Sequence[LayoutBlock], profile: VlmProfile
+) -> list[LayoutBlock]:
+    labels = [_map_label(block.label, profile) for block in blocks]
+    hosts = [b.bbox for b, label in zip(blocks, labels) if label not in _NON_TEXT]
+    return [
+        block
+        for block, label in zip(blocks, labels)
+        if label not in IMAGE_LABELS
+        or not any(
+            _covered(block.bbox, host) >= 0.8
+            and _area(block.bbox) <= 0.15 * _area(host)
+            for host in hosts
+        )
+    ]
 
 
 class BaseVlmRunner(ABC):
@@ -313,6 +351,8 @@ class BaseVlmRunner(ABC):
         deadline: float,
         executor: ThreadPoolExecutor,
     ) -> list[VlmBlock]:
+        if self.profile.media.drop_inline_glyphs:
+            blocks = _drop_inline_glyphs(blocks, self.profile)
         futures = [
             executor.submit(
                 self._recognize_crop,
@@ -328,13 +368,78 @@ class BaseVlmRunner(ABC):
             for block in blocks
         ]
         try:
-            return [
+            results = [
                 replace(future.result(), angle=block.angle)
                 for future, block in zip(futures, blocks, strict=True)
             ]
         finally:
             for future in futures:
                 future.cancel()
+        if not self.profile.media.recover_table_text:
+            return results
+        return self._recover_table_text(
+            image, blocks, results, system_prompt, prompts, deadline, executor
+        )
+
+    # Re-read tables far sparser than the page's body text; a text-dense reading replaces the table.
+    def _recover_table_text(
+        self,
+        image: Image.Image,
+        layouts: Sequence[LayoutBlock],
+        blocks: list[VlmBlock],
+        system_prompt: str | None,
+        prompts: dict[str, str],
+        deadline: float,
+        executor: ThreadPoolExecutor,
+    ) -> list[VlmBlock]:
+        body = [b for b in blocks if b.label not in _NON_TEXT]
+        body_area = sum(_area(b.bbox) for b in body)
+        if not body_area:
+            return blocks
+        limit = (
+            self.profile.media.text_density
+            * sum(_visible_chars(b.text) for b in body)
+            / body_area
+        )
+
+        def read(layout: LayoutBlock) -> str:
+            result = self._complete(
+                pixel_crop(image, layout.bbox, layout.angle),
+                prompts["text"],
+                system_prompt=system_prompt,
+                deadline=deadline,
+                limit=self.config.step2_crop_timeout_sec,
+                penalty=self.profile.decoding.repetition_penalty,
+                max_tokens=self.profile.decoding.text_max_tokens,
+            )
+            if repetition_detected(result.text, result.finish_reason):
+                return ""
+            return result.text
+
+        pending = {
+            index: executor.submit(read, layouts[index])
+            for index, block in enumerate(blocks)
+            if block.label == "table"
+            and _visible_chars(block.text) < limit * _area(block.bbox)
+        }
+        recovered = {}
+        for index, future in pending.items():
+            table, text = blocks[index], future.result()
+            chars = _visible_chars(text)
+            if chars >= limit * _area(table.bbox) and chars >= 2 * _visible_chars(
+                table.text
+            ):
+                recovered[index] = VlmBlock(
+                    "text", table.bbox, text, 0.80, angle=table.angle
+                )
+        regions = [blocks[index].bbox for index in recovered]
+        return [
+            recovered.get(index, block)
+            for index, block in enumerate(blocks)
+            if index in recovered
+            or block.label in _NON_TEXT
+            or not any(_covered(block.bbox, region) >= 0.9 for region in regions)
+        ]
 
     @abstractmethod
     def _parse_page(

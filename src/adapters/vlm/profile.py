@@ -56,6 +56,14 @@ class OutputConfig(BaseModel):
     label_map: dict[str, str] = Field(default_factory=dict)
 
 
+class MediaConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    drop_inline_glyphs: bool = False
+    recover_table_text: bool = False
+    text_density: float = Field(default=0.5, gt=0)
+
+
 class VlmProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -66,6 +74,7 @@ class VlmProfile(BaseModel):
     prompts: PromptConfig = Field(default_factory=PromptConfig)
     decoding: DecodingConfig = Field(default_factory=DecodingConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+    media: MediaConfig = Field(default_factory=MediaConfig)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

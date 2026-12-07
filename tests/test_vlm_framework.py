@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import sys
 from pathlib import Path
@@ -235,10 +237,57 @@ def test_detector_then_vlm_runner_paddleocr_profile():
     blocks = runner.parse_page_image(
         Image.new("RGB", (400, 600), "white"), (400.0, 600.0)
     )
-    assert prompts_seen == ["OCR:", "Table Recognition:", "Formula Recognition:"]
+    assert prompts_seen == [
+        "OCR:",
+        "Table Recognition:",
+        "Formula Recognition:",
+        "OCR:",
+    ]
     assert [b.label for b in blocks] == ["section_header", "table", "formula"]
     table = parse_table(blocks[1].text)
     assert table is not None and (table.num_rows, table.num_cols) == (2, 2)
+
+
+def test_paddle_drops_inline_glyphs_and_rereads_failed_tables_as_text():
+    calls = []
+    body = "保険契約の内容と保険金の支払条件について説明します。"
+
+    def handler(payload):
+        prompt = payload["messages"][-1]["content"][1]["text"]
+        url = payload["messages"][-1]["content"][0]["image_url"]["url"]
+        calls.append(prompt)
+        if prompt == "Table Recognition:":
+            return "<fcel/>A<nl/>", "stop"
+        crop = Image.open(io.BytesIO(base64.b64decode(url.split(",")[1])))
+        if crop.width < 280:
+            return "inner", "stop"
+        return (body if crop.height > 60 else "A"), "stop"
+
+    layout = [
+        LayoutBlock("text", (0.1, 0.05, 0.9, 0.15)),
+        LayoutBlock("image", (0.1, 0.06, 0.13, 0.09)),
+        LayoutBlock("table", (0.1, 0.2, 0.9, 0.3)),
+        LayoutBlock("text", (0.2, 0.22, 0.5, 0.28)),
+        LayoutBlock("image", (0.1, 0.35, 0.5, 0.6)),
+        LayoutBlock("table", (0.1, 0.65, 0.9, 0.72)),
+    ]
+    runner = create_vlm_runner(
+        "paddleocr_vl_18",
+        VlmConfig("http://mock.local/v1", crop_batch_size=1),
+        detector=lambda _image: layout,
+        client=_mock_client(handler),
+    )
+    blocks = runner.parse_page_image(
+        Image.new("RGB", (400, 600), "white"), (400.0, 600.0)
+    )
+
+    assert sorted(calls) == ["OCR:"] * 4 + ["Table Recognition:"] * 2
+    assert [(b.label, b.text) for b in blocks] == [
+        ("text", body),
+        ("text", body),
+        ("image", ""),
+        ("table", "<fcel/>A<nl/>"),
+    ]
 
 
 def test_register_custom_page_parser(tmp_path: Path):
@@ -436,7 +485,16 @@ def test_doclang_lists_split_on_ldiv_and_nested_captions_become_blocks():
     )
     blocks = parse_page_output("doclang", doclang, (512.0, 512.0), {})
 
-    assert [block.label for block in blocks] == ["list_item", "list_item", "caption", "table"]
-    assert [block.text for block in blocks[:3]] == ["• first item", "second $x^{2}$ item", "Table 1"]
+    assert [block.label for block in blocks] == [
+        "list_item",
+        "list_item",
+        "caption",
+        "table",
+    ]
+    assert [block.text for block in blocks[:3]] == [
+        "• first item",
+        "second $x^{2}$ item",
+        "Table 1",
+    ]
     assert blocks[1].bbox == (0.0, 64.0, 256.0, 128.0)
     assert "Table 1" not in blocks[3].text
