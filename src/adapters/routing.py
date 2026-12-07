@@ -333,6 +333,21 @@ def crop_is_vertical(
     return width > 0 and height / width >= min_aspect and _is_cjk(text)
 
 
+# Share of text characters in tall CJK blocks, for pages without a usable text layer.
+def vertical_block_ratio(
+    blocks: Iterable[tuple[str, float, float]],
+    *,
+    min_aspect: float = DEFAULT_THRESHOLDS.pdf_vertical_crop_aspect,
+) -> float:
+    total = vertical = 0
+    for text, width, height in blocks:
+        count = len("".join(text.split()))
+        total += count
+        if count >= 4 and crop_is_vertical(text, width, height, min_aspect=min_aspect):
+            vertical += count
+    return vertical / total if total else 0.0
+
+
 def _route_pdf(path: Path, thresholds: RoutingThresholds) -> RoutingPlan:
     import pdfplumber
     from pdfminer.pdfdocument import PDFEncryptionError, PDFPasswordIncorrect

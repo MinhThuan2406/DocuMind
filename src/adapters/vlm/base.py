@@ -65,6 +65,7 @@ class VlmBlock:
     source: str = "vlm_sangfor"
     warnings: tuple[str, ...] = ()
     merge_prev: bool = False
+    angle: int = 0
 
 
 @dataclass(frozen=True)

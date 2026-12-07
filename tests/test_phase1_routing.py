@@ -24,6 +24,7 @@ from src.adapters.routing import (
     crop_is_vertical,
     plan_routes,
     select_adapter,
+    vertical_block_ratio,
     vertical_text_ratio,
 )
 
@@ -165,6 +166,14 @@ def test_pdf_vertical_detection_uses_runs_and_writing_mode():
     assert vertical_text_ratio([char(20, 10, False), char(30, 10)]) == 0.5
     assert crop_is_vertical("技術", 20, 50)
     assert not crop_is_vertical("English", 20, 60)
+
+
+def test_vertical_block_ratio_weights_tall_cjk_blocks_by_characters():
+    column = ("縦書きの本文です", 20, 160)
+    assert vertical_block_ratio([column, ("横書きの本文です", 160, 20)]) == 0.5
+    assert vertical_block_ratio([column, ("Narrow English", 20, 160)]) == 8 / 21
+    assert vertical_block_ratio([("第一章", 10, 60), ("横書き", 60, 10)]) == 0.0
+    assert vertical_block_ratio([]) == 0.0
 
 
 def test_dispatch_validates_format_and_selects_the_registered_adapter(tmp_path):

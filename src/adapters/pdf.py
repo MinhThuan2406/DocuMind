@@ -33,7 +33,13 @@ from src.adapters.pdf_postprocess import (
     order_elements,
     tag_furniture,
 )
-from src.adapters.routing import PdfPreflightProfile, RoutingUnit, plan_routes
+from src.adapters.routing import (
+    DEFAULT_THRESHOLDS,
+    PdfPreflightProfile,
+    RoutingUnit,
+    plan_routes,
+    vertical_block_ratio,
+)
 from src.adapters.vlm import (
     CONTAINER_LABELS,
     VlmBlock,
@@ -466,7 +472,8 @@ class PdfAdapter(BaseDocumentAdapter):
         plan = plan_routes(source, vlm_enabled=self.runner is not None)
         if plan.doc_type != "pdf":
             raise ValueError(f"Expected a PDF document: {source.name}")
-        page_sizes: dict[int, dict] = {}
+        page_info: dict[int, dict] = {}
+        page_warnings: list[dict] = []
         elements: list[Element] = []
         tables: dict[str, Table] = {}
         diagrams: list[Diagram] = []
@@ -530,6 +537,7 @@ class PdfAdapter(BaseDocumentAdapter):
                         blocks = _native_blocks(page, unit)
 
                     page_elements = []
+                    body: list[tuple[str, float, float]] = []
                     for block in blocks:
                         if block.label in CONTAINER_LABELS and not block.text.strip():
                             continue
@@ -543,12 +551,34 @@ class PdfAdapter(BaseDocumentAdapter):
                         page_elements.append(element)
                         if flags:
                             warnings.append((element, flags))
+                        if element.type in _CROSSCHECK_TYPES:
+                            width, height = box[2] - box[0], box[3] - box[1]
+                            if block.angle % 180:
+                                width, height = height, width
+                            body.append((element.text, width, height))
                     elements.extend(page_elements)
-                    page_sizes[unit.number] = {
+                    profile = unit.profile
+                    vertical = profile.vertical_text_ratio
+                    risk = profile.vertical_text_risk
+                    if vertical is None:
+                        vertical = vertical_block_ratio(body)
+                        risk = vertical >= DEFAULT_THRESHOLDS.pdf_vertical_text_ratio
+                    page_info[unit.number] = {
                         "width_pt": size[0],
                         "height_pt": size[1],
                         "render_dpi": dpi,
+                        "vertical_text_ratio": round(vertical, 3),
                     }
+                    if risk:
+                        page_warnings.append(
+                            {
+                                "code": "vertical_text_risk",
+                                "severity": "warning",
+                                "unit": f"page:{unit.number}",
+                                "element_id": None,
+                                "message": "Page contains vertical Japanese text; expect a higher error rate.",
+                            }
+                        )
                     if stage is not None:
                         _save_assets(
                             source, page, image, size, dpi, page_elements, tables, stage
@@ -581,7 +611,7 @@ class PdfAdapter(BaseDocumentAdapter):
 
             metadata = plan.metadata()
             for page_data in metadata["pages"]:
-                page_data.update(page_sizes.get(page_data["number"], {}))
+                page_data.update(page_info.get(page_data["number"], {}))
             all_pages = {page["number"]: page for page in metadata["pages"]}
             classify_text(elements)
             tag_furniture(elements, all_pages)
@@ -613,6 +643,7 @@ class PdfAdapter(BaseDocumentAdapter):
                     if diagram.page in non_technical:
                         diagram.cropped_image = None
             self._record_warnings(metadata, warnings)
+            metadata["warnings"].extend(page_warnings)
             text = " ".join(
                 [
                     *(element.text for element in elements),

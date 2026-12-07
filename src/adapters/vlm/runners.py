@@ -252,10 +252,11 @@ class BaseVlmRunner(ABC):
             index += 1
 
         warnings: list[str] = []
-        vertical = (
-            preflight is not None and preflight.vertical_text_risk
-        ) or crop_is_vertical(
-            completed.text, points[2] - points[0], points[3] - points[1]
+        vertical = (preflight is not None and preflight.vertical_text_risk) or (
+            layout.angle % 180 == 0
+            and crop_is_vertical(
+                completed.text, points[2] - points[0], points[3] - points[1]
+            )
         )
         if vertical and prompt_key == "text":
             warnings.append("vertical_text_risk")
@@ -299,6 +300,41 @@ class BaseVlmRunner(ABC):
             warnings=(*warnings, "vlm_repetition_truncated"),
             merge_prev=layout.merge_prev,
         )
+
+    def _recognize_all(
+        self,
+        image: Image.Image,
+        blocks: Sequence[LayoutBlock],
+        page_size: tuple[float, float],
+        preflight: PdfPreflightProfile | None,
+        text_layer: VerticalOcr | None,
+        system_prompt: str | None,
+        prompts: dict[str, str],
+        deadline: float,
+        executor: ThreadPoolExecutor,
+    ) -> list[VlmBlock]:
+        futures = [
+            executor.submit(
+                self._recognize_crop,
+                image,
+                block,
+                page_size,
+                preflight,
+                text_layer,
+                system_prompt,
+                prompts,
+                deadline,
+            )
+            for block in blocks
+        ]
+        try:
+            return [
+                replace(future.result(), angle=block.angle)
+                for future, block in zip(futures, blocks, strict=True)
+            ]
+        finally:
+            for future in futures:
+                future.cancel()
 
     @abstractmethod
     def _parse_page(
@@ -397,25 +433,17 @@ class TwoStepVlmRunner(BaseVlmRunner):
                 if layout.finish_reason == "length"
                 else "VLM returned no valid layout blocks"
             )
-        futures = [
-            executor.submit(
-                self._recognize_crop,
-                image,
-                block,
-                page_size,
-                preflight,
-                text_layer,
-                system_prompt,
-                prompts,
-                deadline,
-            )
-            for block in blocks
-        ]
-        try:
-            return [future.result() for future in futures]
-        finally:
-            for future in futures:
-                future.cancel()
+        return self._recognize_all(
+            image,
+            blocks,
+            page_size,
+            preflight,
+            text_layer,
+            system_prompt,
+            prompts,
+            deadline,
+            executor,
+        )
 
 
 class SinglePassVlmRunner(BaseVlmRunner):
@@ -629,25 +657,17 @@ class DetectorVlmRunner(BaseVlmRunner):
         blocks = self._detect(image)
         if not blocks and preflight is not None:
             raise VlmError("Layout detector returned no valid blocks")
-        futures = [
-            executor.submit(
-                self._recognize_crop,
-                image,
-                block,
-                page_size,
-                preflight,
-                text_layer,
-                system_prompt,
-                prompts,
-                deadline,
-            )
-            for block in blocks
-        ]
-        try:
-            return [future.result() for future in futures]
-        finally:
-            for future in futures:
-                future.cancel()
+        return self._recognize_all(
+            image,
+            blocks,
+            page_size,
+            preflight,
+            text_layer,
+            system_prompt,
+            prompts,
+            deadline,
+            executor,
+        )
 
 
 def create_vlm_runner(

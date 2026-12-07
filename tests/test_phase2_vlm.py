@@ -447,6 +447,36 @@ def test_timeout_falls_back_to_text_or_unreadable_placeholder(
     }
 
 
+def test_scanned_page_flags_vertical_text_from_block_shapes(tmp_path, mock_runner):
+    raw = io.BytesIO()
+    Image.new("RGB", (60, 60), "white").save(raw, format="PNG")
+    builder = PdfBuilder()
+    builder.new_page(200, 200).insert_image((0, 0, 200, 200), stream=raw.getvalue())
+    scan = builder.save(tmp_path / "scan.pdf")
+    column = _tag("text", (100, 100, 200, 900))
+    turned = _tag("text", (300, 100, 400, 900)).replace("rotate_up", "rotate_right")
+
+    def respond(layout):
+        def handler(prompt, image, _payload):
+            if prompt == "Layout Detection:":
+                return layout, "stop"
+            tall = image.height > image.width
+            return ("縦書きの本文です" if tall else "横書きの本文です"), "stop"
+
+        return handler
+
+    flagged = PdfAdapter(mock_runner(respond(column + turned))).parse(scan)
+    rotated = PdfAdapter(mock_runner(respond(turned))).parse(scan)
+
+    assert flagged.metadata.pages[0]["vertical_text_ratio"] == 0.5
+    assert {
+        (warning["code"], warning["unit"], warning["element_id"])
+        for warning in flagged.metadata.warnings
+    } == {("vertical_text_risk", "page:1", None)}
+    assert rotated.metadata.pages[0]["vertical_text_ratio"] == 0.0
+    assert not rotated.metadata.warnings
+
+
 @pytest.mark.parametrize("angle", [90, 180, 270])
 def test_rotated_cropbox_and_asset_geometry(tmp_path, angle):
     source = tmp_path / "rotated.pdf"
