@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from time import monotonic
 from time import sleep as _default_sleep
-from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, runtime_checkable
 
 from PIL import Image, ImageDraw
 
@@ -39,14 +39,20 @@ class VlmConfig:
     model: str | None = None
     api_key: str | None = None
     layout_batch_size: int = 4
-    crop_batch_size: int = 8
+    crop_batch_size: int = 16
     step1_timeout_sec: float = 30
     step2_crop_timeout_sec: float = 45
     page_timeout_sec: float = 120
+    image_format: Literal["png", "jpeg"] | None = None
+    jpeg_quality: int = 95
 
     def __post_init__(self) -> None:
         if min(self.layout_batch_size, self.crop_batch_size) < 1:
             raise ValueError("VLM batch sizes must be positive")
+        if self.image_format not in (None, "png", "jpeg"):
+            raise ValueError("VLM image_format must be 'png' or 'jpeg'")
+        if not (1 <= self.jpeg_quality <= 100):
+            raise ValueError("VLM jpeg_quality must be between 1 and 100")
         for timeout in (
             self.step1_timeout_sec,
             self.step2_crop_timeout_sec,
@@ -480,6 +486,21 @@ def encode_png_data_url(image: Image.Image) -> str:
     return f"data:image/png;base64,{encoded}"
 
 
+def encode_image_data_url(
+    image: Image.Image,
+    *,
+    image_format: Literal["png", "jpeg"] = "png",
+    jpeg_quality: int = 95,
+) -> str:
+    if image_format == "jpeg":
+        rgb = ensure_rgb(image)
+        with io.BytesIO() as buffer:
+            rgb.save(buffer, format="JPEG", quality=jpeg_quality, subsampling=0)
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{encoded}"
+    return encode_png_data_url(image)
+
+
 class OpenAIVlmClient:
     def __init__(
         self,
@@ -568,12 +589,20 @@ class OpenAIVlmClient:
         repetition_penalty: float | None = None,
         max_tokens: int = 2048,
         extra_body: dict[str, Any] | None = None,
+        image_format: Literal["png", "jpeg"] | None = None,
         limit: float,
         deadline: float,
     ) -> Completion:
+        resolved_format = self.config.image_format or image_format or "png"
         image_part = {
             "type": "image_url",
-            "image_url": {"url": encode_png_data_url(image)},
+            "image_url": {
+                "url": encode_image_data_url(
+                    image,
+                    image_format=resolved_format,
+                    jpeg_quality=self.config.jpeg_quality,
+                )
+            },
         }
         text_part = {"type": "text", "text": prompt}
         content = [image_part, text_part] if image_first else [text_part, image_part]

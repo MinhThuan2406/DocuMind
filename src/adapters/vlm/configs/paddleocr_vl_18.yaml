@@ -10,6 +10,7 @@ prompts:
 
 media:
   rectify_pages: true
+  image_format: jpeg
 
 output:
   label_map:

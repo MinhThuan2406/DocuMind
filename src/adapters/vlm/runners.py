@@ -170,6 +170,7 @@ class BaseVlmRunner(ABC):
             repetition_penalty=penalty,
             max_tokens=max_tokens,
             extra_body=decoding.extra_body,
+            image_format=self.profile.media.image_format,
             limit=limit,
             deadline=deadline,
         )
@@ -805,6 +806,119 @@ def _order_paddle_boxes(
     )
 
 
+class _DetectorStream:
+    def __init__(self, runner: DetectorVlmRunner) -> None:
+        self._runner = runner
+        self._system_prompt, self._prompts = _resolve_prompts(runner.profile)
+        self._detector_pool = ThreadPoolExecutor(max_workers=1)
+        self._recognizers = ThreadPoolExecutor(
+            max_workers=max(1, runner.config.layout_batch_size * 2)
+        )
+        self._crops = ThreadPoolExecutor(max_workers=runner.config.crop_batch_size)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._detector_pool.shutdown(wait=True)
+        self._recognizers.shutdown(wait=True)
+        self._crops.shutdown(wait=True)
+
+    def submit_batch(
+        self,
+        pages: Sequence[tuple[Image.Image, tuple[float, float]]],
+        *,
+        preflights: Sequence[PdfPreflightProfile | None] | None = None,
+        text_layers: Sequence[VerticalOcr | None] | None = None,
+    ) -> list[Future[list[VlmBlock]]]:
+        if not pages:
+            return []
+        preflight_list = list(preflights or [None] * len(pages))
+        layer_list = list(text_layers or [None] * len(pages))
+        rgb_images: list[Image.Image] = []
+        sizes: list[tuple[float, float]] = []
+        for image, size in pages:
+            if any(not math.isfinite(edge) or edge <= 0 for edge in size):
+                raise ValueError("Page dimensions must be finite and positive")
+            rgb_images.append(ensure_rgb(image))
+            sizes.append(size)
+
+        page_futures: list[Future[list[VlmBlock]]] = [Future() for _ in pages]
+
+        def finish_page(
+            target: Future[list[VlmBlock]],
+            rgb: Image.Image,
+            blocks: list[LayoutBlock],
+            size: tuple[float, float],
+            preflight: PdfPreflightProfile | None,
+            text_layer: VerticalOcr | None,
+            correction: PageCorrection | None,
+        ) -> None:
+            if not target.set_running_or_notify_cancel():
+                return
+            try:
+                deadline = monotonic() + self._runner.config.page_timeout_sec
+                result = self._runner._recognize_all(
+                    rgb,
+                    blocks,
+                    size,
+                    preflight,
+                    text_layer,
+                    self._system_prompt,
+                    self._prompts,
+                    deadline,
+                    self._crops,
+                    correction,
+                )
+            except BaseException as error:  # noqa: BLE001
+                target.set_exception(error)
+            else:
+                target.set_result(result)
+
+        def run_detect() -> None:
+            try:
+                detected = self._runner._detect_batch_with_meta(
+                    rgb_images, len(rgb_images)
+                )
+            except BaseException as error:  # noqa: BLE001
+                for target in page_futures:
+                    if target.set_running_or_notify_cancel():
+                        target.set_exception(error)
+                return
+            for target, rgb, size, preflight, layer, (blocks, warp_params) in zip(
+                page_futures,
+                rgb_images,
+                sizes,
+                preflight_list,
+                layer_list,
+                detected,
+                strict=True,
+            ):
+                if not blocks and preflight is not None:
+                    if target.set_running_or_notify_cancel():
+                        target.set_exception(
+                            VlmError("Layout detector returned no valid blocks")
+                        )
+                    continue
+                correction = self._runner._page_correction(rgb, warp_params, preflight)
+                self._recognizers.submit(
+                    finish_page,
+                    target,
+                    rgb,
+                    blocks,
+                    size,
+                    preflight,
+                    layer,
+                    correction,
+                )
+
+        self._detector_pool.submit(run_detect)
+        return page_futures
+
+
 class DetectorVlmRunner(BaseVlmRunner):
     def __init__(
         self,
@@ -912,7 +1026,10 @@ class DetectorVlmRunner(BaseVlmRunner):
             correction,
         )
 
-    # Overlap batched layout detection with concurrent VLM crop recognition across pages.
+    def open_stream(self) -> _DetectorStream:
+        return _DetectorStream(self)
+
+    # Stream batched layout detection into concurrent VLM crop recognition without batch barriers.
     def parse_page_images(
         self,
         pages: Sequence[tuple[Image.Image, tuple[float, float]]],
@@ -922,89 +1039,27 @@ class DetectorVlmRunner(BaseVlmRunner):
     ) -> list[list[VlmBlock] | VlmError]:
         if not pages:
             return []
-        system_prompt, prompts = _resolve_prompts(self.profile)
         detect_batch = max(1, min(self.config.layout_batch_size, 8))
         preflight_list = preflights or [None] * len(pages)
         layer_list = text_layers or [None] * len(pages)
-        results: list[list[VlmBlock] | VlmError] = [
-            VlmError("Page was not processed")
-        ] * len(pages)
-        pending: list[tuple[int, Future[list[VlmBlock]]]] = []
-
-        with (
-            ThreadPoolExecutor(max_workers=self.config.crop_batch_size) as crops,
-            ThreadPoolExecutor(
-                max_workers=max(1, self.config.layout_batch_size)
-            ) as recognizers,
-        ):
-
-            def recognize(
-                image: Image.Image,
-                blocks: list[LayoutBlock],
-                size: tuple[float, float],
-                preflight: PdfPreflightProfile | None,
-                text_layer: VerticalOcr | None,
-                correction: PageCorrection | None,
-            ) -> list[VlmBlock]:
-                deadline = monotonic() + self.config.page_timeout_sec
-                return self._recognize_all(
-                    image,
-                    blocks,
-                    size,
-                    preflight,
-                    text_layer,
-                    system_prompt,
-                    prompts,
-                    deadline,
-                    crops,
-                    correction,
-                )
-
+        futures: list[Future[list[VlmBlock]]] = []
+        with self.open_stream() as stream:
             for start in range(0, len(pages), detect_batch):
-                chunk = pages[start : start + detect_batch]
-                indices: list[int] = []
-                rgb_images: list[Image.Image] = []
-                for offset, (image, size) in enumerate(chunk):
-                    if any(not math.isfinite(edge) or edge <= 0 for edge in size):
-                        raise ValueError("Page dimensions must be finite and positive")
-                    indices.append(start + offset)
-                    rgb_images.append(ensure_rgb(image))
-                try:
-                    detected = self._detect_batch_with_meta(rgb_images, len(rgb_images))
-                except VlmError as error:
-                    for idx in indices:
-                        results[idx] = error
-                    continue
-                for idx, rgb, (blocks, warp_params) in zip(
-                    indices, rgb_images, detected, strict=True
-                ):
-                    preflight = preflight_list[idx]
-                    if not blocks and preflight is not None:
-                        results[idx] = VlmError(
-                            "Layout detector returned no valid blocks"
-                        )
-                        continue
-                    correction = self._page_correction(rgb, warp_params, preflight)
-                    pending.append(
-                        (
-                            idx,
-                            recognizers.submit(
-                                recognize,
-                                rgb,
-                                blocks,
-                                pages[idx][1],
-                                preflight,
-                                layer_list[idx],
-                                correction,
-                            ),
-                        )
+                end = start + detect_batch
+                futures.extend(
+                    stream.submit_batch(
+                        pages[start:end],
+                        preflights=preflight_list[start:end],
+                        text_layers=layer_list[start:end],
                     )
-            for idx, future in pending:
+                )
+            results: list[list[VlmBlock] | VlmError] = []
+            for future in futures:
                 try:
-                    results[idx] = future.result()
+                    results.append(future.result())
                 except VlmError as error:
-                    results[idx] = error
-        return results
+                    results.append(error)
+            return results
 
 
 def create_vlm_runner(

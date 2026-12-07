@@ -760,3 +760,90 @@ def test_seal_prompt_chart_toggle_table_nested_figure_and_same_column_merge(
     assert figures[0].text == "承認 2026-11-01"
     charts = [e for e in ir.elements if e.type == "chart"]
     assert len(charts) == 1 and charts[0].text == ""
+
+
+def test_paddle_default_uses_jpeg_encoding_and_config_override():
+    urls: list[str] = []
+
+    def handler(payload):
+        urls.append(payload["messages"][-1]["content"][0]["image_url"]["url"])
+        return "Hello", "stop"
+
+    default_cfg = VlmConfig("http://mock.local/v1")
+    assert default_cfg.crop_batch_size == 16
+
+    runner_jpeg = create_vlm_runner(
+        VlmConfig("http://mock.local/v1", crop_batch_size=1),
+        detector=lambda _image: [LayoutBlock("text", (0.1, 0.1, 0.9, 0.2))],
+        client=_mock_client(handler),
+    )
+    runner_jpeg.parse_page_image(Image.new("RGB", (200, 200), "white"), (200.0, 200.0))
+    assert urls[-1].startswith("data:image/jpeg;base64,")
+
+    runner_png = create_vlm_runner(
+        VlmConfig("http://mock.local/v1", crop_batch_size=1, image_format="png"),
+        detector=lambda _image: [LayoutBlock("text", (0.1, 0.1, 0.9, 0.2))],
+        client=_mock_client(handler),
+    )
+    runner_png.parse_page_image(Image.new("RGB", (200, 200), "white"), (200.0, 200.0))
+    assert urls[-1].startswith("data:image/png;base64,")
+
+
+def test_streaming_pipeline_detects_next_batch_before_first_batch_vlm_finishes(
+    tmp_path: Path, monkeypatch
+):
+    import threading
+
+    second_batch_detected = threading.Event()
+    batch_sizes: list[int] = []
+
+    class LayoutDetection:
+        def __init__(self, model_name):
+            assert model_name == "PP-DocLayoutV4"
+
+        def predict(self, images, threshold, **options):
+            items = images if isinstance(images, list) else [images]
+            batch_sizes.append(len(items))
+            if len(batch_sizes) >= 2:
+                second_batch_detected.set()
+            return [
+                SimpleNamespace(
+                    json={
+                        "res": {
+                            "boxes": [
+                                {
+                                    "label": "text",
+                                    "score": 0.95,
+                                    "coordinate": [10, 10, 180, 50],
+                                    "order": 1,
+                                }
+                            ]
+                        }
+                    }
+                )
+                for _ in items
+            ]
+
+    def handler(_payload):
+        assert second_batch_detected.wait(timeout=2.0), (
+            "Second layout batch was blocked on first batch VLM completion"
+        )
+        return "Streamed line", "stop"
+
+    monkeypatch.setitem(
+        sys.modules, "paddleocr", SimpleNamespace(LayoutDetection=LayoutDetection)
+    )
+    runner = create_vlm_runner(
+        VlmConfig("http://mock.local/v1", layout_batch_size=2, crop_batch_size=4),
+        client=_mock_client(handler),
+    )
+    builder = PdfBuilder()
+    for idx in range(1, 5):
+        page = builder.new_page(200, 200)
+        page.insert_text((20, 30), f"Page {idx}", fontsize=12)
+    ir = PdfAdapter(runner, extract_diagrams=False).parse(
+        builder.save(tmp_path / "stream.pdf")
+    )
+    validate_ir_contract(ir)
+    assert batch_sizes == [2, 2]
+    assert [e.page for e in ir.elements] == [1, 2, 3, 4]

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import math
 import re
+from collections import deque
 from collections.abc import Sequence
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import asdict, replace
-from itertools import batched
+from itertools import batched, islice
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -47,6 +49,7 @@ from src.adapters.vlm import (
     CONTAINER_LABELS,
     DEFAULT_VLM_PROFILE,
     BaseVlmRunner,
+    DetectorVlmRunner,
     VlmBlock,
     VlmError,
     VlmPageRunner,
@@ -499,186 +502,292 @@ class PdfAdapter(BaseDocumentAdapter):
                         )
                     )
                 )
-            active = [unit for unit in plan.units if unit.route != "skipped"]
-            batch_size = (
-                max(1, min(self.runner.config.layout_batch_size, 8))
-                if isinstance(self.runner, BaseVlmRunner)
-                else 1
-            )
-            for chunk in batched(active, batch_size):
-                with ExitStack() as batch_stack:
-                    prepared = []
-                    for unit in chunk:
-                        page = context.plumber.pages[unit.number - 1]
-                        batch_stack.callback(page.close)
-                        raw_words = (
-                            extract_words(page)
-                            if unit.profile.can_use_text_layer
-                            else []
-                        )
-                        words = [
-                            replace(word, bbox=normalize_point_or_box(word.bbox, page))
-                            for word in raw_words
-                        ]
-                        if unit.route == "vlm" or stage is not None:
-                            pdf_page = context.pdfium[unit.number - 1]
-                            try:
-                                image, size, dpi = render_page_image(
-                                    pdf_page, unit.profile
-                                )
-                            finally:
-                                pdf_page.close()
-                            batch_stack.enter_context(image)
-                        else:
-                            image, size, dpi = (
-                                None,
-                                (unit.width_pt, unit.height_pt),
-                                0.0,
-                            )
-                        prepared.append(
-                            (unit, page, raw_words, words, image, size, dpi)
-                        )
-
-                    vlm_indices = [
-                        idx
-                        for idx, item in enumerate(prepared)
-                        if item[0].route == "vlm"
+            def prepare_page(unit: RoutingUnit):
+                page_stack = ExitStack()
+                try:
+                    page = context.plumber.pages[unit.number - 1]
+                    page_stack.callback(page.close)
+                    raw_words = (
+                        extract_words(page)
+                        if unit.profile.can_use_text_layer
+                        else []
+                    )
+                    words = [
+                        replace(word, bbox=normalize_point_or_box(word.bbox, page))
+                        for word in raw_words
                     ]
-                    vlm_outputs: dict[int, list[VlmBlock] | VlmError] = {}
-                    if len(vlm_indices) > 1 and isinstance(self.runner, BaseVlmRunner):
-                        vlm_results = self.runner.parse_page_images(
-                            [(prepared[idx][4], prepared[idx][5]) for idx in vlm_indices],
-                            preflights=[prepared[idx][0].profile for idx in vlm_indices],
-                            text_layers=[
-                                (
-                                    lambda _img, box, pw=prepared[idx][3]: _clean_native(
-                                        _words_in(box, pw), vertical=True
-                                    )
-                                )
-                                for idx in vlm_indices
-                            ],
-                        )
-                        vlm_outputs = dict(zip(vlm_indices, vlm_results, strict=True))
+                    if unit.route == "vlm" or stage is not None:
+                        pdf_page = context.pdfium[unit.number - 1]
+                        try:
+                            image, size, dpi = render_page_image(
+                                pdf_page, unit.profile
+                            )
+                        finally:
+                            pdf_page.close()
+                        page_stack.enter_context(image)
                     else:
-                        for idx in vlm_indices:
-                            unit, _, _, words, image, size, _ = prepared[idx]
-                            try:
-                                vlm_outputs[idx] = self.runner.parse_page_image(
-                                    image,
-                                    size,
-                                    unit.profile,
-                                    text_layer=lambda _img, box, pw=words: _clean_native(
-                                        _words_in(box, pw), vertical=True
-                                    ),
-                                )
-                            except VlmError as error:
-                                vlm_outputs[idx] = error
+                        image, size, dpi = (
+                            None,
+                            (unit.width_pt, unit.height_pt),
+                            0.0,
+                        )
+                    return unit, page, raw_words, words, image, size, dpi, page_stack
+                except BaseException:
+                    page_stack.close()
+                    raise
 
-                    for idx, (
-                        unit,
+            def finalize_page(
+                unit: RoutingUnit,
+                page: Any,
+                raw_words: list[Word],
+                words: list[Word],
+                image: Image.Image | None,
+                size: tuple[float, float],
+                dpi: float,
+                blocks: list[VlmBlock],
+            ) -> None:
+                page_elements = []
+                body: list[tuple[str, float, float]] = []
+                for block in blocks:
+                    if block.label in CONTAINER_LABELS and not block.text.strip():
+                        continue
+                    box = _bounded(block.bbox, size)
+                    ref = SourceRef(
+                        file=source.name, page=unit.number, bbox=list(box)
+                    )
+                    element, flags = _make_element(
+                        block, ref, _words_in(box, words), tables
+                    )
+                    page_elements.append(element)
+                    if flags:
+                        warnings.append((element, flags))
+                    if element.type in _CROSSCHECK_TYPES:
+                        width, height = box[2] - box[0], box[3] - box[1]
+                        if block.angle % 180:
+                            width, height = height, width
+                        body.append((element.text, width, height))
+                elements.extend(page_elements)
+                profile = unit.profile
+                vertical = profile.vertical_text_ratio
+                risk = profile.vertical_text_risk
+                if vertical is None:
+                    vertical = vertical_block_ratio(body)
+                    risk = vertical >= DEFAULT_THRESHOLDS.pdf_vertical_text_ratio
+                page_info[unit.number] = {
+                    "width_pt": size[0],
+                    "height_pt": size[1],
+                    "render_dpi": dpi,
+                    "vertical_text_ratio": round(vertical, 3),
+                }
+                if risk:
+                    page_warnings.append(
+                        {
+                            "code": "vertical_text_risk",
+                            "severity": "warning",
+                            "unit": f"page:{unit.number}",
+                            "element_id": None,
+                            "message": "Page contains vertical Japanese text; expect a higher error rate.",
+                        }
+                    )
+                if stage is not None:
+                    _save_assets(
+                        source,
                         page,
-                        raw_words,
-                        words,
                         image,
                         size,
                         dpi,
-                    ) in enumerate(prepared):
-                        if idx in vlm_outputs:
-                            outcome = vlm_outputs[idx]
-                            if isinstance(outcome, VlmError):
-                                plan = plan.fallback(
-                                    unit.number, "vlm_timeout", str(outcome)
+                        page_elements,
+                        tables,
+                        stage,
+                    )
+                if self.extract_diagrams:
+                    figures = [
+                        element
+                        for element in page_elements
+                        if element.type == "figure"
+                        and element.metadata["layout_label"]
+                        not in _FORMULAS | {"table"}
+                    ]
+                    results = extract_diagrams_on_page(
+                        page,
+                        [
+                            normalize_point_or_box(element.bbox, page, inverse=True)
+                            for element in figures
+                        ],
+                        words=raw_words,
+                        is_raster=unit.profile.kind == "raster",
+                        device=self.device,
+                    )
+                    for anchor, graph in zip(figures, results, strict=True):
+                        if graph.nodes or graph.edges:
+                            diagrams.append(
+                                _diagram(
+                                    len(diagrams) + 1, graph, anchor, page, size
                                 )
-                                blocks = _native_blocks(page, unit)
-                            else:
-                                blocks = outcome
-                        else:
-                            blocks = _native_blocks(page, unit)
+                            )
 
-                        page_elements = []
-                        body: list[tuple[str, float, float]] = []
-                        for block in blocks:
-                            if (
-                                block.label in CONTAINER_LABELS
-                                and not block.text.strip()
+            active = [unit for unit in plan.units if unit.route != "skipped"]
+            vlm_total = sum(1 for unit in active if unit.route == "vlm")
+            if isinstance(self.runner, DetectorVlmRunner) and vlm_total > 1:
+                detect_batch = max(1, min(self.runner.config.layout_batch_size, 8))
+                max_in_flight = max(detect_batch * 2, 16)
+                remaining = iter(active)
+                in_flight: deque[tuple[tuple, Future[list[VlmBlock]] | None]] = deque()
+                with self.runner.open_stream() as stream:
+                    try:
+
+                        def fill_window() -> None:
+                            while (
+                                not in_flight
+                                or len(in_flight) <= max_in_flight - detect_batch
                             ):
-                                continue
-                            box = _bounded(block.bbox, size)
-                            ref = SourceRef(
-                                file=source.name, page=unit.number, bbox=list(box)
-                            )
-                            element, flags = _make_element(
-                                block, ref, _words_in(box, words), tables
-                            )
-                            page_elements.append(element)
-                            if flags:
-                                warnings.append((element, flags))
-                            if element.type in _CROSSCHECK_TYPES:
-                                width, height = box[2] - box[0], box[3] - box[1]
-                                if block.angle % 180:
-                                    width, height = height, width
-                                body.append((element.text, width, height))
-                        elements.extend(page_elements)
-                        profile = unit.profile
-                        vertical = profile.vertical_text_ratio
-                        risk = profile.vertical_text_risk
-                        if vertical is None:
-                            vertical = vertical_block_ratio(body)
-                            risk = vertical >= DEFAULT_THRESHOLDS.pdf_vertical_text_ratio
-                        page_info[unit.number] = {
-                            "width_pt": size[0],
-                            "height_pt": size[1],
-                            "render_dpi": dpi,
-                            "vertical_text_ratio": round(vertical, 3),
-                        }
-                        if risk:
-                            page_warnings.append(
-                                {
-                                    "code": "vertical_text_risk",
-                                    "severity": "warning",
-                                    "unit": f"page:{unit.number}",
-                                    "element_id": None,
-                                    "message": "Page contains vertical Japanese text; expect a higher error rate.",
-                                }
-                            )
-                        if stage is not None:
-                            _save_assets(
-                                source,
-                                page,
-                                image,
-                                size,
-                                dpi,
-                                page_elements,
-                                tables,
-                                stage,
-                            )
-                        if self.extract_diagrams:
-                            figures = [
-                                element
-                                for element in page_elements
-                                if element.type == "figure"
-                                and element.metadata["layout_label"]
-                                not in _FORMULAS | {"table"}
-                            ]
-                            results = extract_diagrams_on_page(
-                                page,
-                                [
-                                    normalize_point_or_box(
-                                        element.bbox, page, inverse=True
+                                chunk = list(islice(remaining, detect_batch))
+                                if not chunk:
+                                    break
+                                prepared = [prepare_page(unit) for unit in chunk]
+                                vlm_idx = [
+                                    idx
+                                    for idx, item in enumerate(prepared)
+                                    if item[0].route == "vlm"
+                                ]
+                                submitted: dict[int, Future[list[VlmBlock]]] = {}
+                                if vlm_idx:
+                                    futures = stream.submit_batch(
+                                        [
+                                            (prepared[idx][4], prepared[idx][5])
+                                            for idx in vlm_idx
+                                        ],
+                                        preflights=[
+                                            prepared[idx][0].profile for idx in vlm_idx
+                                        ],
+                                        text_layers=[
+                                            (
+                                                lambda _img, box, pw=prepared[idx][3]: (
+                                                    _clean_native(
+                                                        _words_in(box, pw),
+                                                        vertical=True,
+                                                    )
+                                                )
+                                            )
+                                            for idx in vlm_idx
+                                        ],
                                     )
-                                    for element in figures
-                                ],
-                                words=raw_words,
-                                is_raster=unit.profile.kind == "raster",
-                                device=self.device,
+                                    submitted = dict(
+                                        zip(vlm_idx, futures, strict=True)
+                                    )
+                                for idx, item in enumerate(prepared):
+                                    in_flight.append((item, submitted.get(idx)))
+
+                        fill_window()
+                        while in_flight:
+                            item, future = in_flight.popleft()
+                            unit, page, raw_words, words, image, size, dpi, pstack = (
+                                item
                             )
-                            for anchor, graph in zip(figures, results, strict=True):
-                                if graph.nodes or graph.edges:
-                                    diagrams.append(
-                                        _diagram(
-                                            len(diagrams) + 1, graph, anchor, page, size
+                            with pstack:
+                                if future is not None:
+                                    try:
+                                        blocks = future.result()
+                                    except VlmError as error:
+                                        plan = plan.fallback(
+                                            unit.number, "vlm_timeout", str(error)
+                                        )
+                                        blocks = _native_blocks(page, unit)
+                                else:
+                                    blocks = _native_blocks(page, unit)
+                                finalize_page(
+                                    unit, page, raw_words, words, image, size, dpi, blocks
+                                )
+                            fill_window()
+                    finally:
+                        while in_flight:
+                            item, _ = in_flight.popleft()
+                            item[-1].close()
+            else:
+                batch_size = (
+                    max(1, min(self.runner.config.layout_batch_size, 8))
+                    if isinstance(self.runner, BaseVlmRunner)
+                    else 1
+                )
+                for chunk in batched(active, batch_size):
+                    with ExitStack() as batch_stack:
+                        prepared = []
+                        for unit in chunk:
+                            item = prepare_page(unit)
+                            batch_stack.enter_context(item[-1])
+                            prepared.append(item[:-1])
+
+                        vlm_indices = [
+                            idx
+                            for idx, item in enumerate(prepared)
+                            if item[0].route == "vlm"
+                        ]
+                        vlm_outputs: dict[int, list[VlmBlock] | VlmError] = {}
+                        if len(vlm_indices) > 1 and isinstance(
+                            self.runner, BaseVlmRunner
+                        ):
+                            vlm_results = self.runner.parse_page_images(
+                                [
+                                    (prepared[idx][4], prepared[idx][5])
+                                    for idx in vlm_indices
+                                ],
+                                preflights=[
+                                    prepared[idx][0].profile for idx in vlm_indices
+                                ],
+                                text_layers=[
+                                    (
+                                        lambda _img, box, pw=prepared[idx][3]: (
+                                            _clean_native(
+                                                _words_in(box, pw), vertical=True
+                                            )
                                         )
                                     )
+                                    for idx in vlm_indices
+                                ],
+                            )
+                            vlm_outputs = dict(
+                                zip(vlm_indices, vlm_results, strict=True)
+                            )
+                        else:
+                            for idx in vlm_indices:
+                                unit, _, _, words, image, size, _ = prepared[idx]
+                                try:
+                                    vlm_outputs[idx] = self.runner.parse_page_image(
+                                        image,
+                                        size,
+                                        unit.profile,
+                                        text_layer=lambda _img, box, pw=words: (
+                                            _clean_native(
+                                                _words_in(box, pw), vertical=True
+                                            )
+                                        ),
+                                    )
+                                except VlmError as error:
+                                    vlm_outputs[idx] = error
+
+                        for idx, (
+                            unit,
+                            page,
+                            raw_words,
+                            words,
+                            image,
+                            size,
+                            dpi,
+                        ) in enumerate(prepared):
+                            if idx in vlm_outputs:
+                                outcome = vlm_outputs[idx]
+                                if isinstance(outcome, VlmError):
+                                    plan = plan.fallback(
+                                        unit.number, "vlm_timeout", str(outcome)
+                                    )
+                                    blocks = _native_blocks(page, unit)
+                                else:
+                                    blocks = outcome
+                            else:
+                                blocks = _native_blocks(page, unit)
+                            finalize_page(
+                                unit, page, raw_words, words, image, size, dpi, blocks
+                            )
 
             metadata = plan.metadata()
             for page_data in metadata["pages"]:
