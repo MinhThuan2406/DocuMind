@@ -438,14 +438,14 @@ def plan_routes(
     vlm_enabled: bool = True,
     thresholds: RoutingThresholds | None = None,
 ) -> RoutingPlan:
-    from src.adapters.office import route_office
-
     active_thresholds = thresholds or DEFAULT_THRESHOLDS
     source = Path(path)
     doc_type = office_format(source)
     if doc_type == "pdf":
         plan = _route_pdf(source, active_thresholds)
     else:
+        from src.adapters.office import route_office
+
         try:
             with ZipFile(source) as package:
                 plan = route_office(source, package, doc_type, active_thresholds)

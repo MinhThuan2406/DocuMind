@@ -5,7 +5,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -218,7 +218,7 @@ class BaseVlmRunner(ABC):
         if label in IMAGE_LABELS or label in CONTAINER_LABELS:
             return VlmBlock(label, points)
 
-        crop = pixel_crop(image, box, layout.angle)
+        crop = pixel_crop(image, box, layout.angle, layout.polygon)
         area = (box[2] - box[0]) * (box[3] - box[1])
         decoding = self.profile.decoding
         default_penalty = decoding.repetition_penalty
@@ -404,7 +404,7 @@ class BaseVlmRunner(ABC):
 
         def read(layout: LayoutBlock) -> str:
             result = self._complete(
-                pixel_crop(image, layout.bbox, layout.angle),
+                pixel_crop(image, layout.bbox, layout.angle, layout.polygon),
                 prompts["text"],
                 system_prompt=system_prompt,
                 deadline=deadline,
@@ -465,12 +465,23 @@ class BaseVlmRunner(ABC):
     def parse_page_images(
         self,
         pages: Sequence[tuple[Image.Image, tuple[float, float]]],
+        *,
+        preflights: Sequence[PdfPreflightProfile | None] | None = None,
+        text_layers: Sequence[VerticalOcr | None] | None = None,
     ) -> list[list[VlmBlock] | VlmError]:
+        preflight_list = preflights or [None] * len(pages)
+        layer_list = text_layers or [None] * len(pages)
+
         def parse(
-            page: tuple[Image.Image, tuple[float, float]],
+            item: tuple[
+                tuple[Image.Image, tuple[float, float]],
+                PdfPreflightProfile | None,
+                VerticalOcr | None,
+            ],
         ) -> list[VlmBlock] | VlmError:
+            page, preflight, text_layer = item
             try:
-                return self._parse_page(*page, None, None, crops)
+                return self._parse_page(*page, preflight, text_layer, crops)
             except VlmError as error:
                 return error
 
@@ -478,7 +489,12 @@ class BaseVlmRunner(ABC):
             ThreadPoolExecutor(max_workers=self.config.crop_batch_size) as crops,
             ThreadPoolExecutor(max_workers=self.config.layout_batch_size) as layouts,
         ):
-            return list(layouts.map(parse, pages))
+            return list(
+                layouts.map(
+                    parse,
+                    zip(pages, preflight_list, layer_list, strict=True),
+                )
+            )
 
 
 class TwoStepVlmRunner(BaseVlmRunner):
@@ -632,11 +648,24 @@ class SinglePassVlmRunner(BaseVlmRunner):
 
 
 def _normalized(
-    boxes: Iterable[tuple[str, Sequence[float]]], width: int, height: int
+    boxes: Iterable[tuple[str, Sequence[float]] | tuple[str, Sequence[float], Sequence[Sequence[float]] | None]],
+    width: int,
+    height: int,
 ) -> list[LayoutBlock]:
     blocks = []
-    for label, (x0, y0, x1, y1) in boxes:
-        block = clip_layout(label, (x0 / width, y0 / height, x1 / width, y1 / height))
+    for item in boxes:
+        label, (x0, y0, x1, y1) = item[0], item[1]
+        raw_poly = item[2] if len(item) > 2 else None
+        polygon = (
+            [(float(px) / width, float(py) / height) for px, py in raw_poly]
+            if raw_poly is not None and len(raw_poly) >= 3
+            else None
+        )
+        block = clip_layout(
+            label,
+            (x0 / width, y0 / height, x1 / width, y1 / height),
+            polygon=polygon,
+        )
         if block:
             blocks.append(block)
     return blocks
@@ -665,23 +694,58 @@ def _heron_detector(name: str, threshold: float) -> LayoutDetector:
     return detect
 
 
+class _PaddleLayoutDetector:
+    def __init__(self, name: str, threshold: float, options: dict[str, Any]) -> None:
+        import numpy as np
+        from paddleocr import LayoutDetection
+
+        self._np = np
+        self._model = LayoutDetection(model_name=name)
+        self._threshold = threshold
+        self._options = options
+
+    def __call__(self, image: Image.Image) -> list[LayoutBlock]:
+        width, height = image.size
+        bgr = self._np.asarray(image)[:, :, ::-1]
+        result = next(
+            iter(self._model.predict(bgr, threshold=self._threshold, **self._options))
+        )
+        return _order_paddle_boxes(
+            result.json.get("res", result.json)["boxes"],
+            width,
+            height,
+            self._threshold,
+        )
+
+    def detect_batch(
+        self, images: Sequence[Image.Image], batch_size: int
+    ) -> list[list[LayoutBlock]]:
+        if len(images) <= 1:
+            return [self(image) for image in images]
+        bgrs = [self._np.asarray(image)[:, :, ::-1] for image in images]
+        results = list(
+            self._model.predict(
+                bgrs,
+                batch_size=max(1, batch_size),
+                threshold=self._threshold,
+                **self._options,
+            )
+        )
+        return [
+            _order_paddle_boxes(
+                result.json.get("res", result.json)["boxes"],
+                image.width,
+                image.height,
+                self._threshold,
+            )
+            for image, result in zip(images, results, strict=True)
+        ]
+
+
 def _paddle_detector(
     name: str, threshold: float, options: dict[str, Any]
 ) -> LayoutDetector:
-    import numpy as np
-    from paddleocr import LayoutDetection
-
-    model = LayoutDetection(model_name=name)
-
-    def detect(image: Image.Image) -> list[LayoutBlock]:
-        width, height = image.size
-        bgr = np.asarray(image)[:, :, ::-1]
-        result = next(iter(model.predict(bgr, threshold=threshold, **options)))
-        return _order_paddle_boxes(
-            result.json.get("res", result.json)["boxes"], width, height, threshold
-        )
-
-    return detect
+    return _PaddleLayoutDetector(name, threshold, options)
 
 
 def _order_paddle_boxes(
@@ -704,7 +768,16 @@ def _order_paddle_boxes(
     )
     ordered = [next(ranked) if box.get("order") is not None else box for box in boxes]
     return _normalized(
-        ((box["label"], box["coordinate"]) for box in ordered), width, height
+        (
+            (
+                box["label"],
+                box["coordinate"],
+                box.get("polygon_points") or box.get("quad"),
+            )
+            for box in ordered
+        ),
+        width,
+        height,
     )
 
 
@@ -729,22 +802,34 @@ class DetectorVlmRunner(BaseVlmRunner):
         self._detector = detector
         self._detector_lock = threading.Lock()
 
+    def _ensure_detector(self) -> LayoutDetector:
+        if self._detector is None:
+            name = self.profile.layout.detector or ""
+            threshold = self.profile.layout.threshold
+            if name in {"heron", "heron-onnx"}:
+                self._detector = _heron_detector(name, threshold)
+            elif name.startswith("PP-DocLayout"):
+                self._detector = _paddle_detector(
+                    name, threshold, self.profile.layout.detector_options
+                )
+            else:
+                raise VlmError(
+                    f"Detector '{name}' requires passing a LayoutDetector to create_vlm_runner()"
+                )
+        return self._detector
+
     def _detect(self, image: Image.Image) -> list[LayoutBlock]:
         with self._detector_lock:
-            if self._detector is None:
-                name = self.profile.layout.detector or ""
-                threshold = self.profile.layout.threshold
-                if name in {"heron", "heron-onnx"}:
-                    self._detector = _heron_detector(name, threshold)
-                elif name.startswith("PP-DocLayout"):
-                    self._detector = _paddle_detector(
-                        name, threshold, self.profile.layout.detector_options
-                    )
-                else:
-                    raise VlmError(
-                        f"Detector '{name}' requires passing a LayoutDetector to create_vlm_runner()"
-                    )
-            return list(self._detector(image))
+            return list(self._ensure_detector()(image))
+
+    def _detect_batch(
+        self, images: Sequence[Image.Image], batch_size: int
+    ) -> list[list[LayoutBlock]]:
+        with self._detector_lock:
+            detector = self._ensure_detector()
+            if hasattr(detector, "detect_batch"):
+                return detector.detect_batch(images, batch_size)
+            return [list(detector(image)) for image in images]
 
     def _parse_page(
         self,
@@ -773,6 +858,94 @@ class DetectorVlmRunner(BaseVlmRunner):
             deadline,
             executor,
         )
+
+    # Overlap batched layout detection with concurrent VLM crop recognition across pages.
+    def parse_page_images(
+        self,
+        pages: Sequence[tuple[Image.Image, tuple[float, float]]],
+        *,
+        preflights: Sequence[PdfPreflightProfile | None] | None = None,
+        text_layers: Sequence[VerticalOcr | None] | None = None,
+    ) -> list[list[VlmBlock] | VlmError]:
+        if not pages:
+            return []
+        system_prompt, prompts = _resolve_prompts(self.profile)
+        detect_batch = max(1, min(self.config.layout_batch_size, 8))
+        preflight_list = preflights or [None] * len(pages)
+        layer_list = text_layers or [None] * len(pages)
+        results: list[list[VlmBlock] | VlmError] = [
+            VlmError("Page was not processed")
+        ] * len(pages)
+        pending: list[tuple[int, Future[list[VlmBlock]]]] = []
+
+        with (
+            ThreadPoolExecutor(max_workers=self.config.crop_batch_size) as crops,
+            ThreadPoolExecutor(
+                max_workers=max(1, self.config.layout_batch_size)
+            ) as recognizers,
+        ):
+
+            def recognize(
+                image: Image.Image,
+                blocks: list[LayoutBlock],
+                size: tuple[float, float],
+                preflight: PdfPreflightProfile | None,
+                text_layer: VerticalOcr | None,
+            ) -> list[VlmBlock]:
+                deadline = monotonic() + self.config.page_timeout_sec
+                return self._recognize_all(
+                    image,
+                    blocks,
+                    size,
+                    preflight,
+                    text_layer,
+                    system_prompt,
+                    prompts,
+                    deadline,
+                    crops,
+                )
+
+            for start in range(0, len(pages), detect_batch):
+                chunk = pages[start : start + detect_batch]
+                indices: list[int] = []
+                rgb_images: list[Image.Image] = []
+                for offset, (image, size) in enumerate(chunk):
+                    if any(not math.isfinite(edge) or edge <= 0 for edge in size):
+                        raise ValueError("Page dimensions must be finite and positive")
+                    indices.append(start + offset)
+                    rgb_images.append(ensure_rgb(image))
+                try:
+                    detected = self._detect_batch(rgb_images, len(rgb_images))
+                except VlmError as error:
+                    for idx in indices:
+                        results[idx] = error
+                    continue
+                for idx, rgb, blocks in zip(indices, rgb_images, detected, strict=True):
+                    preflight = preflight_list[idx]
+                    if not blocks and preflight is not None:
+                        results[idx] = VlmError(
+                            "Layout detector returned no valid blocks"
+                        )
+                        continue
+                    pending.append(
+                        (
+                            idx,
+                            recognizers.submit(
+                                recognize,
+                                rgb,
+                                blocks,
+                                pages[idx][1],
+                                preflight,
+                                layer_list[idx],
+                            ),
+                        )
+                    )
+            for idx, future in pending:
+                try:
+                    results[idx] = future.result()
+                except VlmError as error:
+                    results[idx] = error
+        return results
 
 
 def create_vlm_runner(

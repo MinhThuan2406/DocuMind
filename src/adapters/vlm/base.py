@@ -11,7 +11,7 @@ from time import monotonic
 from time import sleep as _default_sleep
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from pdf.models import BBox
 from src.adapters.routing import PdfPreflightProfile
@@ -74,6 +74,7 @@ class LayoutBlock:
     bbox: BBox
     angle: int = 0
     merge_prev: bool = False
+    polygon: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -160,30 +161,77 @@ def repetition_detected(
 
 
 def clip_layout(
-    label: str, bbox: Sequence[float], angle: int = 0, merge_prev: bool = False
+    label: str,
+    bbox: Sequence[float],
+    angle: int = 0,
+    merge_prev: bool = False,
+    polygon: Sequence[Sequence[float]] | None = None,
 ) -> LayoutBlock | None:
     if len(bbox) != 4 or not all(math.isfinite(value) for value in bbox):
         return None
     edges = [max(0.0, min(float(value), 1.0)) for value in bbox]
     x0, x1 = sorted(edges[::2])
     y0, y1 = sorted(edges[1::2])
+    clipped_poly: tuple[tuple[float, float], ...] | None = None
+    if polygon is not None and len(polygon) >= 3:
+        points: list[tuple[float, float]] = []
+        valid = True
+        for point in polygon:
+            if len(point) != 2 or not all(math.isfinite(coord) for coord in point):
+                valid = False
+                break
+            points.append(
+                (
+                    max(0.0, min(float(point[0]), 1.0)),
+                    max(0.0, min(float(point[1]), 1.0)),
+                )
+            )
+        if valid and len(points) >= 3:
+            clipped_poly = tuple(points)
     return (
-        LayoutBlock(label, (x0, y0, x1, y1), angle, merge_prev)
+        LayoutBlock(label, (x0, y0, x1, y1), angle, merge_prev, clipped_poly)
         if x0 < x1 and y0 < y1
         else None
     )
 
 
-def pixel_crop(image: Image.Image, box: BBox, angle: int = 0) -> Image.Image:
+def pixel_crop(
+    image: Image.Image,
+    box: BBox,
+    angle: int = 0,
+    polygon: Sequence[tuple[float, float]] | None = None,
+) -> Image.Image:
     x0, y0, x1, y1 = box
-    crop = image.crop(
-        (
-            max(0, math.floor(x0 * image.width) - 4),
-            max(0, math.floor(y0 * image.height) - 4),
-            min(image.width, math.ceil(x1 * image.width) + 4),
-            min(image.height, math.ceil(y1 * image.height) + 4),
+    if polygon and len(polygon) >= 3:
+        left = max(0, math.floor(x0 * image.width))
+        top = max(0, math.floor(y0 * image.height))
+        right = min(image.width, math.ceil(x1 * image.width))
+        bottom = min(image.height, math.ceil(y1 * image.height))
+        if right <= left:
+            right = min(image.width, left + 1)
+            left = max(0, right - 1)
+        if bottom <= top:
+            bottom = min(image.height, top + 1)
+            top = max(0, bottom - 1)
+        crop = image.crop((left, top, right, bottom))
+        shifted = [
+            (px * image.width - left, py * image.height - top) for px, py in polygon
+        ]
+        mask = Image.new("L", crop.size, 0)
+        ImageDraw.Draw(mask).polygon(shifted, fill=255, outline=255)
+        if mask.getbbox() is not None:
+            canvas = Image.new(crop.mode, crop.size, "white")
+            canvas.paste(crop, mask=mask)
+            crop = canvas
+    else:
+        crop = image.crop(
+            (
+                max(0, math.floor(x0 * image.width) - 4),
+                max(0, math.floor(y0 * image.height) - 4),
+                min(image.width, math.ceil(x1 * image.width) + 4),
+                min(image.height, math.ceil(y1 * image.height) + 4),
+            )
         )
-    )
     if angle:
         crop = crop.rotate(angle, expand=True)
     short = min(crop.size)

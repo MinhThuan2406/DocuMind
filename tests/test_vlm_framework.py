@@ -26,6 +26,7 @@ from src.adapters.vlm import (
     parse_page_output,
     register_page_parser,
 )
+from src.adapters.vlm.base import pixel_crop
 from src.adapters.vlm_content import parse_table
 from src.models import validate_ir_contract
 
@@ -580,3 +581,71 @@ def test_pdf_adapter_end_to_end_on_default_paddle_profile(tmp_path: Path):
     ]
     assert table.table_id == ir.tables[0].id
     assert formula.metadata["latex"] == r"\frac{1}{2}"
+
+
+def test_pixel_crop_masks_outside_polygon_white():
+    image = Image.new("RGB", (200, 200), (10, 20, 30))
+    # Right triangle inside [0.25, 0.25, 0.75, 0.75] (pixels 50..150)
+    poly = ((0.25, 0.25), (0.75, 0.25), (0.25, 0.75))
+    cropped = pixel_crop(image, (0.25, 0.25, 0.75, 0.75), polygon=poly)
+    assert cropped.size == (100, 100)
+    assert cropped.getpixel((10, 10)) == (10, 20, 30)
+    assert cropped.getpixel((90, 90)) == (255, 255, 255)
+
+
+def test_paddle_detector_preserves_quad_and_batches_multipage_pdf(
+    tmp_path: Path, monkeypatch
+):
+    batch_sizes: list[int] = []
+
+    class LayoutDetection:
+        def __init__(self, model_name):
+            assert model_name == "PP-DocLayoutV4"
+
+        def predict(self, images, threshold, **options):
+            items = images if isinstance(images, list) else [images]
+            batch_sizes.append(len(items))
+            if isinstance(images, list):
+                assert options["batch_size"] == len(items)
+            out = []
+            for img in items:
+                h, w = img.shape[:2]
+                box = {
+                    "label": "text",
+                    "score": 0.95,
+                    "coordinate": [int(0.1 * w), int(0.1 * h), int(0.9 * w), int(0.4 * h)],
+                    "quad": [
+                        [0.1 * w, 0.1 * h],
+                        [0.9 * w, 0.12 * h],
+                        [0.88 * w, 0.4 * h],
+                        [0.1 * w, 0.38 * h],
+                    ],
+                    "order": 1,
+                }
+                out.append(SimpleNamespace(json={"res": {"boxes": [box]}}))
+            return out
+
+    monkeypatch.setitem(
+        sys.modules, "paddleocr", SimpleNamespace(LayoutDetection=LayoutDetection)
+    )
+    runner = create_vlm_runner(
+        VlmConfig("http://mock.local/v1", layout_batch_size=3, crop_batch_size=4),
+        client=_mock_client(lambda _payload: ("Detected line", "stop")),
+    )
+    single_blocks = runner._detect(Image.new("RGB", (200, 400), "white"))
+    assert len(single_blocks) == 1
+    assert single_blocks[0].polygon is not None and len(single_blocks[0].polygon) == 4
+    assert batch_sizes == [1]
+
+    batch_sizes.clear()
+    builder = PdfBuilder()
+    for page_no in range(1, 5):
+        page = builder.new_page(200, 300)
+        page.insert_text((25, 40), f"Page {page_no} body", fontsize=12)
+    pdf_path = builder.save(tmp_path / "multi.pdf")
+
+    ir = PdfAdapter(runner, extract_diagrams=False).parse(pdf_path)
+    validate_ir_contract(ir)
+    assert batch_sizes == [3, 1]
+    assert len(ir.elements) == 4
+    assert [element.page for element in ir.elements] == [1, 2, 3, 4]
