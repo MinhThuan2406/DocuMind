@@ -30,6 +30,7 @@ from src.adapters.base import BaseDocumentAdapter
 from src.adapters.pdf_postprocess import (
     absorb_table_figures,
     classify_text,
+    filter_figure_noise,
     link_media,
     link_tables,
     merge_formula_numbers,
@@ -807,6 +808,7 @@ class PdfAdapter(BaseDocumentAdapter):
             )
             elements = merge_formula_numbers(elements)
             elements = absorb_table_figures(elements, tables)
+            elements = filter_figure_noise(elements, all_pages)
             live_ids = {id(element) for element in elements}
             warnings = [
                 (element, flags)

@@ -30,6 +30,38 @@ _LATEX_MULTIROW = re.compile(r"\\multirow\{(\d+)\}\{[^}]*\}\{([\s\S]*)\}")
 _LATEX_RULE = re.compile(
     r"\\(?:hline|toprule|midrule|bottomrule|cline\{[^}]*\}|cmidrule(?:\([^)]*\))?\{[^}]*\})"
 )
+_LATEX_ALIGN = re.compile(
+    r"\\(begin|end)\{(?:align|eqnarray|flalign|align\*|eqnarray\*|flalign\*)\}"
+)
+_LATEX_GATHER = re.compile(
+    r"\\(begin|end)\{(?:gather|gather\*|multline|multline\*)\}"
+)
+_LATEX_EQUATION = re.compile(
+    r"\\(?:begin|end)\{(?:equation|equation\*|displaymath)\}"
+)
+_LATEX_DROP = re.compile(r"\\(?:label\{[^{}]*\}|nonumber\b|notag\b)")
+_LATEX_STRAY_DIGIT = re.compile(r"(?<!\\)\\(?=\d)")
+_LATEX_OPNAME = re.compile(r"\\operatorname\*?\{([^{}]*)\}")
+_LATEX_NAMED_OPS = frozenset(
+    {
+        "max",
+        "min",
+        "sup",
+        "inf",
+        "lim",
+        "det",
+        "exp",
+        "log",
+        "ln",
+        "limsup",
+        "liminf",
+        "argmax",
+        "argmin",
+        "sin",
+        "cos",
+        "tan",
+    }
+)
 
 
 def has_unmapped_glyph(text: str) -> bool:
@@ -66,8 +98,8 @@ def join_text(left: str, right: str) -> str:
     return normalize_text(f"{left}\n{right}")
 
 
-def parse_latex(text: str) -> str | None:
-    text = text.strip()
+def repair_latex(text: str) -> str:
+    text = text.strip().replace(r"\[\[", r"\[").replace(r"\]\]", r"\]")
     for start, end in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
         if (
             text.startswith(start)
@@ -76,6 +108,26 @@ def parse_latex(text: str) -> str | None:
         ):
             text = text[len(start) : -len(end)].strip()
             break
+    text = _LATEX_DROP.sub("", text)
+    text = _LATEX_RULE.sub("", text)
+    text = _LATEX_EQUATION.sub("", text)
+    text = _LATEX_ALIGN.sub(r"\\\1{aligned}", text)
+    text = _LATEX_GATHER.sub(r"\\\1{gathered}", text)
+    text = re.sub(r"\\mathscr(?![a-zA-Z])", r"\\mathcal", text)
+    text = _LATEX_STRAY_DIGIT.sub("", text)
+    text = _LATEX_OPNAME.sub(
+        lambda m: (
+            "\\" + compact
+            if (compact := "".join(m[1].split())) in _LATEX_NAMED_OPS
+            else m[0]
+        ),
+        text,
+    )
+    return text.strip()
+
+
+def parse_latex(text: str) -> str | None:
+    text = repair_latex(text)
     depth = 0
     for token in re.findall(r"\\[\s\S]|[{}]", text):
         if token == "{":
@@ -135,8 +187,27 @@ def _otsl_to_html(text: str) -> str:
     if not rows:
         return ""
 
-    num_cols = max(len(row) for row in rows)
-    grid = [row + [("ecel", "")] * (num_cols - len(row)) for row in rows]
+    content_tokens = {"fcel", "ched", "rhed", "srow"}
+    min_widths = [
+        max(
+            (
+                col + 1
+                for col, (token, content) in enumerate(row)
+                if token in content_tokens or content
+            ),
+            default=0,
+        )
+        for row in rows
+    ]
+    min_cols = max(1, max(min_widths))
+    max_cols = max(len(row) for row in rows)
+    num_cols = min(
+        range(min_cols, max(min_cols, max_cols) + 1),
+        key=lambda width: sum(abs(len(row) - width) for row in rows),
+    )
+    grid = [
+        row[:num_cols] + [("ecel", "")] * max(0, num_cols - len(row)) for row in rows
+    ]
     origin_tokens = {"fcel", "ecel", "ched", "rhed", "srow"}
     html_rows: list[str] = []
     for r, row in enumerate(grid):

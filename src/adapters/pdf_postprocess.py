@@ -201,7 +201,7 @@ def merge_formula_numbers(elements: list[Element]) -> list[Element]:
     for element in elements:
         if element.metadata.get("layout_label") != "formula_number":
             continue
-        raw = element.text.strip()
+        raw = element.text.strip().strip("$").strip()
         if not raw:
             continue
         ny = 0.5 * (element.bbox[1] + element.bbox[3])
@@ -284,6 +284,53 @@ def absorb_table_figures(
         if element.text.strip():
             element.metadata["inside_table_id"] = table.id
         else:
+            dropped.add(id(element))
+    return [element for element in elements if id(element) not in dropped]
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    inter = bbox_inter_area(a, b)
+    if inter <= 0:
+        return 0.0
+    union = bbox_area(a) + bbox_area(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def filter_figure_noise(
+    elements: list[Element], pages: dict[int, dict]
+) -> list[Element]:
+    candidates: list[tuple[Element, tuple[float, float, float, float], float]] = []
+    dropped: set[int] = set()
+    for element in elements:
+        if (
+            element.type != "figure"
+            or element.text.strip()
+            or element.metadata.get("diagram_id")
+            or element.metadata.get("layout_label") in _FORMULA_LABELS | {"table"}
+        ):
+            continue
+        info = pages.get(element.page) or {}
+        pw, ph = info.get("width_pt") or 0.0, info.get("height_pt") or 0.0
+        if pw <= 0 or ph <= 0 or not element.bbox:
+            continue
+        x0, y0, x1, y1 = element.bbox
+        w, h = max(x1 - x0, 0.0), max(y1 - y0, 0.0)
+        area_ratio = (w * h) / (pw * ph)
+        aspect = max(w / max(h, 1e-6), h / max(w, 1e-6))
+        if area_ratio < 0.0004 or aspect > 15.0:
+            dropped.add(id(element))
+            continue
+        if area_ratio < 0.0025:
+            candidates.append(
+                (element, (x0 / pw, y0 / ph, x1 / pw, y1 / ph), area_ratio)
+            )
+    for element, norm_box, _ in candidates:
+        matched_pages = {
+            other.page
+            for other, other_box, _ in candidates
+            if _box_iou(norm_box, other_box) >= 0.7
+        }
+        if len(matched_pages) >= 5:
             dropped.add(id(element))
     return [element for element in elements if id(element) not in dropped]
 

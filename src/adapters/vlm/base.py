@@ -470,6 +470,46 @@ def to_points(box: BBox, page_size: tuple[float, float]) -> BBox:
     )
 
 
+def is_uniform_image(image: Image.Image) -> bool:
+    extrema = image.getextrema()
+    if not extrema:
+        return True
+    if isinstance(extrema[0], tuple):
+        return all(lo == hi for lo, hi in extrema)
+    return extrema[0] == extrema[1]
+
+
+def crop_margin(
+    image: Image.Image, *, threshold: int = 200, pad: int = 2
+) -> Image.Image:
+    gray = image.convert("L")
+    min_val, max_val = gray.getextrema()
+    if min_val == max_val:
+        return image
+    span = max_val - min_val
+    lut = [
+        255 if int((value - min_val) * 255 / span) < threshold else 0
+        for value in range(256)
+    ]
+    bbox = gray.point(lut).getbbox()
+    if bbox is None:
+        return image
+    left = max(0, bbox[0] - pad)
+    top = max(0, bbox[1] - pad)
+    right = min(image.width, bbox[2] + pad)
+    bottom = min(image.height, bbox[3] + pad)
+    if right - left <= 2 or bottom - top <= 2:
+        return image
+    cropped = image.crop((left, top, right, bottom))
+    short = min(cropped.size)
+    if short < 48:
+        cropped = cropped.resize(
+            tuple(round(edge * 64 / short) for edge in cropped.size),
+            Image.Resampling.BICUBIC,
+        )
+    return cropped
+
+
 def ensure_rgb(image: Image.Image) -> Image.Image:
     if image.mode == "RGB":
         return image

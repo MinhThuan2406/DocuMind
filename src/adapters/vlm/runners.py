@@ -31,7 +31,9 @@ from src.adapters.vlm.base import (
     VlmError,
     VlmPageRunner,
     clip_layout,
+    crop_margin,
     ensure_rgb,
+    is_uniform_image,
     pixel_crop,
     plan_page_correction,
     repeat_start,
@@ -217,6 +219,7 @@ class BaseVlmRunner(ABC):
         prompts: dict[str, str],
         deadline: float,
         correction: PageCorrection | None = None,
+        page_has_ink: bool = False,
     ) -> VlmBlock:
         label = _map_label(layout.label, self.profile)
         box = layout.bbox
@@ -229,6 +232,14 @@ class BaseVlmRunner(ABC):
             return VlmBlock(label, points)
 
         crop = pixel_crop(image, box, layout.angle, layout.polygon, correction)
+        if (
+            self.profile.media.skip_uniform_crops
+            and page_has_ink
+            and is_uniform_image(crop)
+        ):
+            return VlmBlock(label, points, "")
+        if label in FORMULA_LABELS:
+            crop = crop_margin(crop)
         area = (box[2] - box[0]) * (box[3] - box[1])
         decoding = self.profile.decoding
         default_penalty = decoding.repetition_penalty
@@ -370,6 +381,7 @@ class BaseVlmRunner(ABC):
     ) -> list[VlmBlock]:
         if self.profile.media.drop_inline_glyphs:
             blocks = _drop_inline_glyphs(blocks, self.profile)
+        page_has_ink = not is_uniform_image(image)
         futures = [
             executor.submit(
                 self._recognize_crop,
@@ -382,6 +394,7 @@ class BaseVlmRunner(ABC):
                 prompts,
                 deadline,
                 correction,
+                page_has_ink,
             )
             for block in blocks
         ]

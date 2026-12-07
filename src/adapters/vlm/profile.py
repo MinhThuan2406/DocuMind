@@ -65,6 +65,7 @@ class MediaConfig(BaseModel):
     recover_table_text: bool = False
     recognize_charts: bool = True
     rectify_pages: bool = False
+    skip_uniform_crops: bool = False
     image_format: Literal["png", "jpeg"] = "png"
     text_density: float = Field(default=0.5, gt=0)
 

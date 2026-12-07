@@ -8,6 +8,8 @@ from src.adapters.vlm.base import (
     VlmConfig,
     VlmError,
     VlmPageRunner,
+    crop_margin,
+    is_uniform_image,
     plan_page_correction,
     repetition_detected,
 )
@@ -58,6 +60,8 @@ __all__ = [
     "VlmPageRunner",
     "VlmProfile",
     "create_vlm_runner",
+    "crop_margin",
+    "is_uniform_image",
     "list_profiles",
     "load_profile",
     "parse_layout",

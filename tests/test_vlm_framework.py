@@ -22,6 +22,8 @@ from src.adapters.vlm import (
     VlmError,
     VlmPageRunner,
     create_vlm_runner,
+    crop_margin,
+    is_uniform_image,
     list_profiles,
     load_profile,
     parse_page_output,
@@ -29,7 +31,7 @@ from src.adapters.vlm import (
     register_page_parser,
 )
 from src.adapters.vlm.base import pixel_crop
-from src.adapters.vlm_content import parse_table
+from src.adapters.vlm_content import parse_latex, parse_table
 from src.models import validate_ir_contract
 
 
@@ -847,3 +849,109 @@ def test_streaming_pipeline_detects_next_batch_before_first_batch_vlm_finishes(
     validate_ir_contract(ir)
     assert batch_sizes == [2, 2]
     assert [e.page for e in ir.elements] == [1, 2, 3, 4]
+
+
+def test_crop_margin_and_uniform_crop_skip():
+    page = Image.new("RGB", (400, 200), "white")
+    for x in range(160, 240):
+        for y in range(60, 120):
+            page.putpixel((x, y), (0, 0, 0))
+    assert not is_uniform_image(page)
+    assert is_uniform_image(Image.new("RGB", (40, 40), "white"))
+
+    trimmed = crop_margin(page)
+    assert trimmed.width < page.width and trimmed.height < page.height
+    assert trimmed.width == 84 and trimmed.height == 64
+
+    seen_prompts: list[str] = []
+
+    def handler(payload):
+        seen_prompts.append(payload["messages"][-1]["content"][1]["text"])
+        return r"x^2", "stop"
+
+    layout = [
+        LayoutBlock("text", (0.0, 0.0, 0.25, 0.25)),
+        LayoutBlock("display_formula", (0.2, 0.1, 0.8, 0.8)),
+    ]
+    profile = load_profile("paddleocr_vl_18").model_copy(deep=True)
+    profile.media.skip_uniform_crops = True
+    runner = create_vlm_runner(
+        profile,
+        VlmConfig("http://mock.local/v1", crop_batch_size=1),
+        detector=lambda _image: layout,
+        client=_mock_client(handler),
+    )
+    blocks = runner.parse_page_image(page, (400.0, 200.0))
+    assert seen_prompts == ["Formula Recognition:"]
+    assert blocks[0].text == "" and blocks[1].text == r"x^2"
+
+
+def test_latex_repair_and_otsl_optimal_width():
+    repaired = parse_latex(
+        r"\[\[\begin{align*} \operatorname*{m a x} \mathscr{F} = \100 \label{eq:1}\nonumber \\ \hline y &= 2 \end{align*}\]\]"
+    )
+    assert repaired is not None
+    assert r"\begin{aligned}" in repaired and r"\end{aligned}" in repaired
+    assert r"\max" in repaired and r"\mathcal{F}" in repaired
+    assert "100" in repaired and r"\100" not in repaired
+    assert r"\label" not in repaired and r"\nonumber" not in repaired
+    assert r"\hline" not in repaired
+
+    noisy_otsl = (
+        "<ched/>A<ched/>B<nl/>"
+        "<fcel/>1<fcel/>2<ecel/><ecel/><ecel/><ecel/><nl/>"
+        "<fcel/>3<fcel/>4<nl/>"
+        "<fcel/>5<fcel/>6<nl/>"
+    )
+    table = parse_table(noisy_otsl)
+    assert table is not None
+    assert table.num_cols == 2 and table.num_rows == 4
+
+
+def test_filter_figure_noise_and_dollar_formula_number(tmp_path: Path):
+    builder = PdfBuilder()
+    for i in range(5):
+        page = builder.new_page(200, 400)
+        page.insert_text((20, 30), f"Page {i + 1}", fontsize=12)
+    pdf_path = builder.save(tmp_path / "noise.pdf")
+
+    page_index = 0
+
+    def detect(_image):
+        nonlocal page_index
+        page_index += 1
+        blocks = [
+            LayoutBlock("image", (0.85, 0.02, 0.90, 0.05)),  # repeated small logo
+        ]
+        if page_index == 1:
+            blocks.extend(
+                [
+                    LayoutBlock("image", (0.1, 0.1, 0.11, 0.11)),  # tiny dot
+                    LayoutBlock("image", (0.1, 0.2, 0.9, 0.205)),  # thin horizontal rule
+                    LayoutBlock("image", (0.1, 0.3, 0.7, 0.5)),  # valid real figure
+                    LayoutBlock("display_formula", (0.1, 0.6, 0.7, 0.66)),
+                    LayoutBlock("formula_number", (0.75, 0.61, 0.9, 0.65)),
+                ]
+            )
+        return blocks
+
+    def handler(payload):
+        prompt = payload["messages"][-1]["content"][1]["text"]
+        if prompt == "Formula Recognition:":
+            return r"a + b = c", "stop"
+        return "$(2.1)$", "stop"
+
+    runner = create_vlm_runner(
+        VlmConfig("http://mock.local/v1", layout_batch_size=1, crop_batch_size=1),
+        detector=detect,
+        client=_mock_client(handler),
+    )
+    ir = PdfAdapter(runner, extract_diagrams=False).parse(pdf_path)
+    validate_ir_contract(ir)
+
+    figures = [e for e in ir.elements if e.type == "figure"]
+    assert len(figures) == 1
+    assert figures[0].page == 1 and figures[0].bbox[3] - figures[0].bbox[1] >= 70
+    formulas = [e for e in ir.elements if e.type == "formula"]
+    assert len(formulas) == 1
+    assert formulas[0].metadata["latex"] == r"a + b = c \tag{2.1}"
