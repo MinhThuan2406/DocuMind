@@ -74,6 +74,11 @@ def _resolve_prompts(profile: VlmProfile) -> tuple[str | None, dict[str, str]]:
     return system, resolved
 
 
+def _check_page_size(size: tuple[float, float]) -> None:
+    if any(not math.isfinite(edge) or edge <= 0 for edge in size):
+        raise ValueError("Page dimensions must be finite and positive")
+
+
 def _map_label(label: str, profile: VlmProfile) -> str:
     key = label.strip().lower().replace("-", "_").replace(" ", "_")
     return profile.output.label_map.get(label, profile.output.label_map.get(key, key))
@@ -409,7 +414,14 @@ class BaseVlmRunner(ABC):
         if not self.profile.media.recover_table_text:
             return results
         return self._recover_table_text(
-            image, blocks, results, system_prompt, prompts, deadline, executor, correction
+            image,
+            blocks,
+            results,
+            system_prompt,
+            prompts,
+            deadline,
+            executor,
+            correction,
         )
 
     # Re-read tables far sparser than the page's body text; a text-dense reading replaces the table.
@@ -436,7 +448,9 @@ class BaseVlmRunner(ABC):
 
         def read(layout: LayoutBlock) -> str:
             result = self._complete(
-                pixel_crop(image, layout.bbox, layout.angle, layout.polygon, correction),
+                pixel_crop(
+                    image, layout.bbox, layout.angle, layout.polygon, correction
+                ),
                 prompts["text"],
                 system_prompt=system_prompt,
                 deadline=deadline,
@@ -538,8 +552,7 @@ class TwoStepVlmRunner(BaseVlmRunner):
         text_layer: VerticalOcr | None,
         executor: ThreadPoolExecutor,
     ) -> list[VlmBlock]:
-        if any(not math.isfinite(edge) or edge <= 0 for edge in page_size):
-            raise ValueError("Page dimensions must be finite and positive")
+        _check_page_size(page_size)
         system_prompt, prompts = _resolve_prompts(self.profile)
         layout_prompt = prompts.get("layout")
         if layout_prompt is None:
@@ -609,8 +622,7 @@ class SinglePassVlmRunner(BaseVlmRunner):
         executor: ThreadPoolExecutor,
     ) -> list[VlmBlock]:
         del text_layer, executor
-        if any(not math.isfinite(edge) or edge <= 0 for edge in page_size):
-            raise ValueError("Page dimensions must be finite and positive")
+        _check_page_size(page_size)
         system_prompt, prompts = _resolve_prompts(self.profile)
         page_prompt = prompts.get("page")
         if page_prompt is None:
@@ -680,7 +692,10 @@ class SinglePassVlmRunner(BaseVlmRunner):
 
 
 def _normalized(
-    boxes: Iterable[tuple[str, Sequence[float]] | tuple[str, Sequence[float], Sequence[Sequence[float]] | None]],
+    boxes: Iterable[
+        tuple[str, Sequence[float]]
+        | tuple[str, Sequence[float], Sequence[Sequence[float]] | None]
+    ],
     width: int,
     height: int,
 ) -> list[LayoutBlock]:
@@ -726,6 +741,9 @@ def _heron_detector(name: str, threshold: float) -> LayoutDetector:
     return detect
 
 
+type DetectedPage = tuple[list[LayoutBlock], Sequence[float] | None]
+
+
 class _PaddleLayoutDetector:
     def __init__(self, name: str, threshold: float, options: dict[str, Any]) -> None:
         import numpy as np
@@ -736,54 +754,30 @@ class _PaddleLayoutDetector:
         self._threshold = threshold
         self._options = options
 
-    def _unpack(
-        self, result: Any, width: int, height: int
-    ) -> tuple[list[LayoutBlock], Sequence[float] | None]:
-        data = result.json.get("res", result.json)
-        blocks = _order_paddle_boxes(data["boxes"], width, height, self._threshold)
-        return blocks, data.get("warp_params")
-
-    def detect_with_meta(
-        self, image: Image.Image
-    ) -> tuple[list[LayoutBlock], Sequence[float] | None]:
-        bgr = self._np.asarray(image)[:, :, ::-1]
-        result = next(
-            iter(self._model.predict(bgr, threshold=self._threshold, **self._options))
-        )
-        return self._unpack(result, image.width, image.height)
-
     def __call__(self, image: Image.Image) -> list[LayoutBlock]:
-        return self.detect_with_meta(image)[0]
+        return self.detect_pages([image])[0][0]
 
-    def detect_batch_with_meta(
-        self, images: Sequence[Image.Image], batch_size: int
-    ) -> list[tuple[list[LayoutBlock], Sequence[float] | None]]:
-        if len(images) <= 1:
-            return [self.detect_with_meta(image) for image in images]
+    def detect_pages(self, images: Sequence[Image.Image]) -> list[DetectedPage]:
         bgrs = [self._np.asarray(image)[:, :, ::-1] for image in images]
-        results = list(
-            self._model.predict(
-                bgrs,
-                batch_size=max(1, batch_size),
-                threshold=self._threshold,
-                **self._options,
-            )
+        batch = {"batch_size": len(bgrs)} if len(bgrs) > 1 else {}
+        results = self._model.predict(
+            bgrs if len(bgrs) > 1 else bgrs[0],
+            threshold=self._threshold,
+            **batch,
+            **self._options,
         )
-        return [
-            self._unpack(result, image.width, image.height)
-            for image, result in zip(images, results, strict=True)
-        ]
-
-    def detect_batch(
-        self, images: Sequence[Image.Image], batch_size: int
-    ) -> list[list[LayoutBlock]]:
-        return [blocks for blocks, _ in self.detect_batch_with_meta(images, batch_size)]
-
-
-def _paddle_detector(
-    name: str, threshold: float, options: dict[str, Any]
-) -> LayoutDetector:
-    return _PaddleLayoutDetector(name, threshold, options)
+        pages = []
+        for image, result in zip(images, results, strict=True):
+            data = result.json.get("res", result.json)
+            pages.append(
+                (
+                    _order_paddle_boxes(
+                        data["boxes"], image.width, image.height, self._threshold
+                    ),
+                    data.get("warp_params"),
+                )
+            )
+        return pages
 
 
 def _order_paddle_boxes(
@@ -836,9 +830,8 @@ class _DetectorStream:
         self.close()
 
     def close(self) -> None:
-        self._detector_pool.shutdown(wait=True)
-        self._recognizers.shutdown(wait=True)
-        self._crops.shutdown(wait=True)
+        for pool in (self._detector_pool, self._recognizers, self._crops):
+            pool.shutdown(wait=True, cancel_futures=True)
 
     def submit_batch(
         self,
@@ -854,8 +847,7 @@ class _DetectorStream:
         rgb_images: list[Image.Image] = []
         sizes: list[tuple[float, float]] = []
         for image, size in pages:
-            if any(not math.isfinite(edge) or edge <= 0 for edge in size):
-                raise ValueError("Page dimensions must be finite and positive")
+            _check_page_size(size)
             rgb_images.append(ensure_rgb(image))
             sizes.append(size)
 
@@ -893,9 +885,7 @@ class _DetectorStream:
 
         def run_detect() -> None:
             try:
-                detected = self._runner._detect_batch_with_meta(
-                    rgb_images, len(rgb_images)
-                )
+                detected = self._runner._detect(rgb_images)
             except BaseException as error:  # noqa: BLE001
                 for target in page_futures:
                     if target.set_running_or_notify_cancel():
@@ -960,7 +950,7 @@ class DetectorVlmRunner(BaseVlmRunner):
             if name in {"heron", "heron-onnx"}:
                 self._detector = _heron_detector(name, threshold)
             elif name.startswith("PP-DocLayout"):
-                self._detector = _paddle_detector(
+                self._detector = _PaddleLayoutDetector(
                     name, threshold, self.profile.layout.detector_options
                 )
             else:
@@ -969,33 +959,12 @@ class DetectorVlmRunner(BaseVlmRunner):
                 )
         return self._detector
 
-    def _detect_with_meta(
-        self, image: Image.Image
-    ) -> tuple[list[LayoutBlock], Sequence[float] | None]:
+    def _detect(self, images: Sequence[Image.Image]) -> list[DetectedPage]:
         with self._detector_lock:
             detector = self._ensure_detector()
-            if hasattr(detector, "detect_with_meta"):
-                return detector.detect_with_meta(image)
-            return list(detector(image)), None
-
-    def _detect(self, image: Image.Image) -> list[LayoutBlock]:
-        return self._detect_with_meta(image)[0]
-
-    def _detect_batch_with_meta(
-        self, images: Sequence[Image.Image], batch_size: int
-    ) -> list[tuple[list[LayoutBlock], Sequence[float] | None]]:
-        with self._detector_lock:
-            detector = self._ensure_detector()
-            if hasattr(detector, "detect_batch_with_meta"):
-                return detector.detect_batch_with_meta(images, batch_size)
-            if hasattr(detector, "detect_batch"):
-                return [(blocks, None) for blocks in detector.detect_batch(images, batch_size)]
+            if isinstance(detector, _PaddleLayoutDetector):
+                return detector.detect_pages(images)
             return [(list(detector(image)), None) for image in images]
-
-    def _detect_batch(
-        self, images: Sequence[Image.Image], batch_size: int
-    ) -> list[list[LayoutBlock]]:
-        return [blocks for blocks, _ in self._detect_batch_with_meta(images, batch_size)]
 
     def _page_correction(
         self,
@@ -1017,12 +986,11 @@ class DetectorVlmRunner(BaseVlmRunner):
         text_layer: VerticalOcr | None,
         executor: ThreadPoolExecutor,
     ) -> list[VlmBlock]:
-        if any(not math.isfinite(edge) or edge <= 0 for edge in page_size):
-            raise ValueError("Page dimensions must be finite and positive")
+        _check_page_size(page_size)
         system_prompt, prompts = _resolve_prompts(self.profile)
         deadline = monotonic() + self.config.page_timeout_sec
         image = ensure_rgb(image)
-        blocks, warp_params = self._detect_with_meta(image)
+        [(blocks, warp_params)] = self._detect([image])
         if not blocks and preflight is not None:
             raise VlmError("Layout detector returned no valid blocks")
         correction = self._page_correction(image, warp_params, preflight)

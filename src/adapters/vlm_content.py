@@ -30,15 +30,9 @@ _LATEX_MULTIROW = re.compile(r"\\multirow\{(\d+)\}\{[^}]*\}\{([\s\S]*)\}")
 _LATEX_RULE = re.compile(
     r"\\(?:hline|toprule|midrule|bottomrule|cline\{[^}]*\}|cmidrule(?:\([^)]*\))?\{[^}]*\})"
 )
-_LATEX_ALIGN = re.compile(
-    r"\\(begin|end)\{(?:align|eqnarray|flalign|align\*|eqnarray\*|flalign\*)\}"
-)
-_LATEX_GATHER = re.compile(
-    r"\\(begin|end)\{(?:gather|gather\*|multline|multline\*)\}"
-)
-_LATEX_EQUATION = re.compile(
-    r"\\(?:begin|end)\{(?:equation|equation\*|displaymath)\}"
-)
+_LATEX_ALIGN = re.compile(r"\\(begin|end)\{(?:align|eqnarray|flalign)\*?\}")
+_LATEX_GATHER = re.compile(r"\\(begin|end)\{(?:gather|multline)\*?\}")
+_LATEX_EQUATION = re.compile(r"\\(?:begin|end)\{(?:equation\*?|displaymath)\}")
 _LATEX_DROP = re.compile(r"\\(?:label\{[^{}]*\}|nonumber\b|notag\b)")
 _LATEX_STRAY_DIGIT = re.compile(r"(?<!\\)\\(?=\d)")
 _LATEX_OPNAME = re.compile(r"\\operatorname\*?\{([^{}]*)\}")

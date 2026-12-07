@@ -361,7 +361,7 @@ def test_heron_detector_returns_blocks_in_reading_order(monkeypatch):
     profile = load_profile("paddleocr_vl_16").model_copy(deep=True)
     profile.layout.detector = "heron"
     runner = DetectorVlmRunner(profile, VlmConfig("http://mock.local/v1"))
-    blocks = runner._detect(Image.new("RGB", (600, 800), "white"))
+    blocks = runner._detect([Image.new("RGB", (600, 800), "white")])[0][0]
     assert [block.label for block in blocks] == ["Section-header", "Text", "Text"]
     assert [round(block.bbox[0], 3) for block in blocks] == [0.033, 0.033, 0.533]
 
@@ -401,7 +401,7 @@ def test_paddle_detector_keeps_list_slots_and_drops_inline_formulas(monkeypatch)
         sys.modules, "paddleocr", SimpleNamespace(LayoutDetection=LayoutDetection)
     )
     runner = create_vlm_runner("paddleocr_vl_18", "http://mock.local/v1")
-    blocks = runner._detect(Image.new("RGB", (600, 800), "white"))
+    blocks = runner._detect([Image.new("RGB", (600, 800), "white")])[0][0]
     assert calls == [runner.profile.layout.detector]
     assert [block.label for block in blocks] == [
         "header",
@@ -416,7 +416,7 @@ def test_detector_runner_rejects_unknown_detector():
     profile.layout.detector = "unknown"
     runner = DetectorVlmRunner(profile, VlmConfig("http://mock.local/v1"))
     with pytest.raises(VlmError, match="requires passing a LayoutDetector"):
-        runner._detect(Image.new("RGB", (10, 10), "white"))
+        runner._detect([Image.new("RGB", (10, 10), "white")])[0][0]
 
 
 def test_single_pass_keeps_repeated_table_tokens_and_truncates_loops():
@@ -589,7 +589,6 @@ def test_pdf_adapter_end_to_end_on_default_paddle_profile(tmp_path: Path):
 
 def test_pixel_crop_masks_outside_polygon_white():
     image = Image.new("RGB", (200, 200), (10, 20, 30))
-    # Right triangle inside [0.25, 0.25, 0.75, 0.75] (pixels 50..150)
     poly = ((0.25, 0.25), (0.75, 0.25), (0.25, 0.75))
     cropped = pixel_crop(image, (0.25, 0.25, 0.75, 0.75), polygon=poly)
     assert cropped.size == (100, 100)
@@ -617,7 +616,12 @@ def test_paddle_detector_preserves_quad_and_batches_multipage_pdf(
                 box = {
                     "label": "text",
                     "score": 0.95,
-                    "coordinate": [int(0.1 * w), int(0.1 * h), int(0.9 * w), int(0.4 * h)],
+                    "coordinate": [
+                        int(0.1 * w),
+                        int(0.1 * h),
+                        int(0.9 * w),
+                        int(0.4 * h),
+                    ],
                     "quad": [
                         [0.1 * w, 0.1 * h],
                         [0.9 * w, 0.12 * h],
@@ -636,7 +640,7 @@ def test_paddle_detector_preserves_quad_and_batches_multipage_pdf(
         VlmConfig("http://mock.local/v1", layout_batch_size=3, crop_batch_size=4),
         client=_mock_client(lambda _payload: ("Detected line", "stop")),
     )
-    single_blocks = runner._detect(Image.new("RGB", (200, 400), "white"))
+    single_blocks = runner._detect([Image.new("RGB", (200, 400), "white")])[0][0]
     assert len(single_blocks) == 1
     assert single_blocks[0].polygon is not None and len(single_blocks[0].polygon) == 4
     assert batch_sizes == [1]
@@ -920,15 +924,13 @@ def test_filter_figure_noise_and_dollar_formula_number(tmp_path: Path):
     def detect(_image):
         nonlocal page_index
         page_index += 1
-        blocks = [
-            LayoutBlock("image", (0.85, 0.02, 0.90, 0.05)),  # repeated small logo
-        ]
+        blocks = [LayoutBlock("image", (0.85, 0.02, 0.90, 0.05))]
         if page_index == 1:
             blocks.extend(
                 [
-                    LayoutBlock("image", (0.1, 0.1, 0.11, 0.11)),  # tiny dot
-                    LayoutBlock("image", (0.1, 0.2, 0.9, 0.205)),  # thin horizontal rule
-                    LayoutBlock("image", (0.1, 0.3, 0.7, 0.5)),  # valid real figure
+                    LayoutBlock("image", (0.1, 0.1, 0.11, 0.11)),
+                    LayoutBlock("image", (0.1, 0.2, 0.9, 0.205)),
+                    LayoutBlock("image", (0.1, 0.3, 0.7, 0.5)),
                     LayoutBlock("display_formula", (0.1, 0.6, 0.7, 0.66)),
                     LayoutBlock("formula_number", (0.75, 0.61, 0.9, 0.65)),
                 ]

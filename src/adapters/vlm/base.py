@@ -166,6 +166,10 @@ def repetition_detected(
     return len(visible) >= 160 and len(zlib.compress(data)) / len(data) < 0.22
 
 
+def _unit(value: float) -> float:
+    return max(0.0, min(float(value), 1.0))
+
+
 def clip_layout(
     label: str,
     bbox: Sequence[float],
@@ -175,27 +179,20 @@ def clip_layout(
 ) -> LayoutBlock | None:
     if len(bbox) != 4 or not all(math.isfinite(value) for value in bbox):
         return None
-    edges = [max(0.0, min(float(value), 1.0)) for value in bbox]
+    edges = [_unit(value) for value in bbox]
     x0, x1 = sorted(edges[::2])
     y0, y1 = sorted(edges[1::2])
-    clipped_poly: tuple[tuple[float, float], ...] | None = None
-    if polygon is not None and len(polygon) >= 3:
-        points: list[tuple[float, float]] = []
-        valid = True
-        for point in polygon:
-            if len(point) != 2 or not all(math.isfinite(coord) for coord in point):
-                valid = False
-                break
-            points.append(
-                (
-                    max(0.0, min(float(point[0]), 1.0)),
-                    max(0.0, min(float(point[1]), 1.0)),
-                )
-            )
-        if valid and len(points) >= 3:
-            clipped_poly = tuple(points)
+    valid_polygon = (
+        polygon is not None
+        and len(polygon) >= 3
+        and all(
+            len(point) == 2 and all(math.isfinite(coord) for coord in point)
+            for point in polygon
+        )
+    )
+    clipped = tuple((_unit(x), _unit(y)) for x, y in polygon) if valid_polygon else None
     return (
-        LayoutBlock(label, (x0, y0, x1, y1), angle, merge_prev, clipped_poly)
+        LayoutBlock(label, (x0, y0, x1, y1), angle, merge_prev, clipped)
         if x0 < x1 and y0 < y1
         else None
     )
@@ -225,18 +222,26 @@ def _mat3_inv(m: Matrix3) -> Matrix3 | None:
     a, b, c = m[0]
     d, e, f = m[1]
     g, h, i = m[2]
-    det = (
-        a * (e * i - f * h)
-        - b * (d * i - f * g)
-        + c * (d * h - e * g)
-    )
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     if not math.isfinite(det) or abs(det) < 1e-12:
         return None
     inv_det = 1.0 / det
     return (
-        ((e * i - f * h) * inv_det, (c * h - b * i) * inv_det, (b * f - c * e) * inv_det),
-        ((f * g - d * i) * inv_det, (a * i - c * g) * inv_det, (c * d - a * f) * inv_det),
-        ((d * h - e * g) * inv_det, (b * g - a * h) * inv_det, (a * e - b * d) * inv_det),
+        (
+            (e * i - f * h) * inv_det,
+            (c * h - b * i) * inv_det,
+            (b * f - c * e) * inv_det,
+        ),
+        (
+            (f * g - d * i) * inv_det,
+            (a * i - c * g) * inv_det,
+            (c * d - a * f) * inv_det,
+        ),
+        (
+            (d * h - e * g) * inv_det,
+            (b * g - a * h) * inv_det,
+            (a * e - b * d) * inv_det,
+        ),
     )
 
 
@@ -279,11 +284,7 @@ def plan_page_correction(
             math.atan(abs(ky) * width / (2.0 * height)),
         )
     )
-    if (
-        abs(residual) >= min_roll
-        or abs(shear) >= min_shear
-        or keystone >= min_keystone
-    ):
+    if abs(residual) >= min_roll or abs(shear) >= min_shear or keystone >= min_keystone:
         side = float(max(width, height))
         matrix: Matrix3 = (
             (1.0, 0.0, 0.0),
@@ -348,6 +349,28 @@ def plan_page_correction(
     return None
 
 
+def _mask_outside(
+    crop: Image.Image, points: Sequence[tuple[float, float]]
+) -> Image.Image:
+    mask = Image.new("L", crop.size, 0)
+    ImageDraw.Draw(mask).polygon(points, fill=255, outline=255)
+    if mask.getbbox() is None:
+        return crop
+    canvas = Image.new(crop.mode, crop.size, "white")
+    canvas.paste(crop, mask=mask)
+    return canvas
+
+
+def _upscale_small(crop: Image.Image) -> Image.Image:
+    short = min(crop.size)
+    if short >= 48:
+        return crop
+    return crop.resize(
+        tuple(round(edge * 64 / short) for edge in crop.size),
+        Image.Resampling.BICUBIC,
+    )
+
+
 def _rectified_crop(
     image: Image.Image,
     box: BBox,
@@ -396,13 +419,7 @@ def _rectified_crop(
         fillcolor="white",
     )
     if polygon and len(polygon) >= 3:
-        shifted = [(rx - rx0, ry - ry0) for rx, ry in projected]
-        mask = Image.new("L", crop.size, 0)
-        ImageDraw.Draw(mask).polygon(shifted, fill=255, outline=255)
-        if mask.getbbox() is not None:
-            canvas = Image.new(crop.mode, crop.size, "white")
-            canvas.paste(crop, mask=mask)
-            crop = canvas
+        crop = _mask_outside(crop, [(rx - rx0, ry - ry0) for rx, ry in projected])
     return crop
 
 
@@ -429,17 +446,13 @@ def pixel_crop(
             if bottom <= top:
                 bottom = min(image.height, top + 1)
                 top = max(0, bottom - 1)
-            crop = image.crop((left, top, right, bottom))
-            shifted = [
-                (px * image.width - left, py * image.height - top)
-                for px, py in polygon
-            ]
-            mask = Image.new("L", crop.size, 0)
-            ImageDraw.Draw(mask).polygon(shifted, fill=255, outline=255)
-            if mask.getbbox() is not None:
-                canvas = Image.new(crop.mode, crop.size, "white")
-                canvas.paste(crop, mask=mask)
-                crop = canvas
+            crop = _mask_outside(
+                image.crop((left, top, right, bottom)),
+                [
+                    (px * image.width - left, py * image.height - top)
+                    for px, py in polygon
+                ],
+            )
         else:
             crop = image.crop(
                 (
@@ -453,13 +466,7 @@ def pixel_crop(
             crop = crop.rotate((correction.rot90_k % 4) * 90, expand=True)
     if angle:
         crop = crop.rotate(angle, expand=True)
-    short = min(crop.size)
-    if short < 48:
-        crop = crop.resize(
-            tuple(round(edge * 64 / short) for edge in crop.size),
-            Image.Resampling.BICUBIC,
-        )
-    return crop
+    return _upscale_small(crop)
 
 
 def to_points(box: BBox, page_size: tuple[float, float]) -> BBox:
@@ -500,14 +507,7 @@ def crop_margin(
     bottom = min(image.height, bbox[3] + pad)
     if right - left <= 2 or bottom - top <= 2:
         return image
-    cropped = image.crop((left, top, right, bottom))
-    short = min(cropped.size)
-    if short < 48:
-        cropped = cropped.resize(
-            tuple(round(edge * 64 / short) for edge in cropped.size),
-            Image.Resampling.BICUBIC,
-        )
-    return cropped
+    return _upscale_small(image.crop((left, top, right, bottom)))
 
 
 def ensure_rgb(image: Image.Image) -> Image.Image:
@@ -519,26 +519,21 @@ def ensure_rgb(image: Image.Image) -> Image.Image:
     return background
 
 
-def encode_png_data_url(image: Image.Image) -> str:
-    with io.BytesIO() as buffer:
-        image.save(buffer, format="PNG")
-        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
-
-
 def encode_image_data_url(
     image: Image.Image,
     *,
     image_format: Literal["png", "jpeg"] = "png",
     jpeg_quality: int = 95,
 ) -> str:
-    if image_format == "jpeg":
-        rgb = ensure_rgb(image)
-        with io.BytesIO() as buffer:
-            rgb.save(buffer, format="JPEG", quality=jpeg_quality, subsampling=0)
-            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-        return f"data:image/jpeg;base64,{encoded}"
-    return encode_png_data_url(image)
+    with io.BytesIO() as buffer:
+        if image_format == "jpeg":
+            ensure_rgb(image).save(
+                buffer, format="JPEG", quality=jpeg_quality, subsampling=0
+            )
+        else:
+            image.save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/{image_format};base64,{encoded}"
 
 
 class OpenAIVlmClient:

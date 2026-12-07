@@ -4,7 +4,7 @@ import re
 from collections import Counter, defaultdict
 from statistics import median
 
-from pdf._pdf_io import bbox_area, bbox_inter_area
+from pdf._pdf_io import bbox_area, bbox_inter_area, bbox_iou
 from src.adapters.vlm_content import (
     is_continued_caption,
     join_text,
@@ -25,7 +25,7 @@ _SECTION_ID = re.compile(r"\b[A-Z]{2,}\d{4,}\b")
 _TERMINAL = (".", "。", "!", "?", "！", "？", ":", "：")
 _MEDIA = {"figure", "chart", "table"}
 _TEXT_FURNITURE = {"text", "page_header", "page_footer"}
-_FORMULA_LABELS = {"formula", "equation", "interline_equation", "equation_block"}
+FORMULA_LAYOUTS = {"formula", "equation", "interline_equation", "equation_block"}
 _TAG_WRAPPERS = (("(", ")"), ("（", "）"), ("[", "]"), ("［", "］"))
 
 
@@ -257,7 +257,7 @@ def absorb_table_figures(
         if (
             element.type != "figure"
             or element.metadata.get("diagram_id")
-            or element.metadata.get("layout_label") in _FORMULA_LABELS | {"table"}
+            or element.metadata.get("layout_label") in FORMULA_LAYOUTS | {"table"}
         ):
             continue
         area = bbox_area(element.bbox)
@@ -288,14 +288,6 @@ def absorb_table_figures(
     return [element for element in elements if id(element) not in dropped]
 
 
-def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
-    inter = bbox_inter_area(a, b)
-    if inter <= 0:
-        return 0.0
-    union = bbox_area(a) + bbox_area(b) - inter
-    return inter / union if union > 0 else 0.0
-
-
 def filter_figure_noise(
     elements: list[Element], pages: dict[int, dict]
 ) -> list[Element]:
@@ -306,7 +298,7 @@ def filter_figure_noise(
             element.type != "figure"
             or element.text.strip()
             or element.metadata.get("diagram_id")
-            or element.metadata.get("layout_label") in _FORMULA_LABELS | {"table"}
+            or element.metadata.get("layout_label") in FORMULA_LAYOUTS | {"table"}
         ):
             continue
         info = pages.get(element.page) or {}
@@ -328,7 +320,7 @@ def filter_figure_noise(
         matched_pages = {
             other.page
             for other, other_box, _ in candidates
-            if _box_iou(norm_box, other_box) >= 0.7
+            if bbox_iou(norm_box, other_box) >= 0.7
         }
         if len(matched_pages) >= 5:
             dropped.add(id(element))
