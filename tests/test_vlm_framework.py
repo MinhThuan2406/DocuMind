@@ -900,6 +900,13 @@ def test_latex_repair_and_otsl_optimal_width():
     assert "100" in repaired and r"\100" not in repaired
     assert r"\label" not in repaired and r"\nonumber" not in repaired
     assert r"\hline" not in repaired
+    assert parse_latex(
+        r"\operatorname{argmax}_x f + \operatorname*{arg min} g + \argmax h"
+    ) == (
+        r"\operatorname*{arg\,max}_x f + \operatorname*{arg\,min} g"
+        r" + \operatorname*{arg\,max} h"
+    )
+    assert parse_latex(r"\operatorname*{arg\,max} f") == r"\operatorname*{arg\,max} f"
 
     noisy_otsl = (
         "<ched/>A<ched/>B<nl/>"

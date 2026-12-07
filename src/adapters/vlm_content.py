@@ -36,6 +36,9 @@ _LATEX_EQUATION = re.compile(r"\\(?:begin|end)\{(?:equation\*?|displaymath)\}")
 _LATEX_DROP = re.compile(r"\\(?:label\{[^{}]*\}|nonumber\b|notag\b)")
 _LATEX_STRAY_DIGIT = re.compile(r"(?<!\\)\\(?=\d)")
 _LATEX_OPNAME = re.compile(r"\\operatorname\*?\{([^{}]*)\}")
+_LATEX_ARG_OP = re.compile(
+    r"\\(?:operatorname\*?\{\s*arg\s*(max|min)\s*\}|arg(max|min)(?![a-zA-Z]))"
+)
 _LATEX_NAMED_OPS = frozenset(
     {
         "max",
@@ -49,8 +52,6 @@ _LATEX_NAMED_OPS = frozenset(
         "ln",
         "limsup",
         "liminf",
-        "argmax",
-        "argmin",
         "sin",
         "cos",
         "tan",
@@ -109,6 +110,9 @@ def repair_latex(text: str) -> str:
     text = _LATEX_GATHER.sub(r"\\\1{gathered}", text)
     text = re.sub(r"\\mathscr(?![a-zA-Z])", r"\\mathcal", text)
     text = _LATEX_STRAY_DIGIT.sub("", text)
+    text = _LATEX_ARG_OP.sub(
+        lambda m: r"\operatorname*{arg\," + (m[1] or m[2]) + "}", text
+    )
     text = _LATEX_OPNAME.sub(
         lambda m: (
             "\\" + compact
