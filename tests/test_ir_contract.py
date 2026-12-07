@@ -25,7 +25,7 @@ from src.markdown import ir_to_markdown
 _ROUTES = (
     "xml_native",
     "xml_docling",
-    "vlm_sangfor",
+    "vlm",
     "hybrid_xml_vlm",
     "native_fallback",
     "skipped",
@@ -43,7 +43,7 @@ def representative_ir(request):
         "xlsx": SourceRef(file=file, sheet="仕様"),
         "pptx": SourceRef(file=file, slide=1, page=1, bbox=box, shape_name="Table 3"),
     }
-    route = {"pdf": "vlm_sangfor", "docx": "xml_docling"}.get(doc_type, "xml_native")
+    route = {"pdf": "vlm", "docx": "xml_docling"}.get(doc_type, "xml_native")
     kind = {"pdf": "page", "docx": "document", "xlsx": "sheet", "pptx": "slide"}[
         doc_type
     ]
@@ -227,17 +227,17 @@ def test_contract_rendered_and_native_sources(representative_ir):
         with pytest.raises(ValueError, match="outside the rendered page"):
             validate_ir_contract(ir)
     elif ir.doc_type == "docx":
-        item.metadata.update(source="vlm_sangfor", rendered_from_office=True)
+        item.metadata.update(source="vlm", rendered_from_office=True)
         with pytest.raises(ValueError, match="requires page and bbox"):
             validate_ir_contract(ir)
     elif ir.doc_type == "xlsx":
-        item.metadata["source"] = "vlm_sangfor"
+        item.metadata["source"] = "vlm"
         with pytest.raises(ValueError, match="requires page and bbox"):
             validate_ir_contract(ir)
     else:
         item.bbox = [-2.123456, 0, 50, 50]
         assert validate_ir_contract(ir) is ir
-        item.metadata["source"] = "vlm_sangfor"
+        item.metadata["source"] = "vlm"
         with pytest.raises(ValueError, match="negative bbox"):
             validate_ir_contract(ir)
 
@@ -426,7 +426,7 @@ def test_table_and_diagram_inherit_vlm_source_from_anchor(representative_ir):
     table = ir.tables[0]
     table.metadata.pop("source")
     rendered = {"page": 1, "bbox": [1.0, 1.0, 2.0, 2.0]}
-    ir.elements[1].metadata["source"] = "vlm_sangfor"
+    ir.elements[1].metadata["source"] = "vlm"
     ir.elements[1].source_ref = ir.elements[1].source_ref.model_copy(update=rendered)
     with pytest.raises(ValueError, match="tbl_0001.source_ref: rendered XLSX"):
         validate_ir_contract(ir)
@@ -436,7 +436,7 @@ def test_table_and_diagram_inherit_vlm_source_from_anchor(representative_ir):
 
     ir.elements[1].metadata["source"] = "xml_native"
     ir.elements[0].metadata["diagram_id"] = "diag_0001"
-    ir.elements[0].metadata["source"] = "vlm_sangfor"
+    ir.elements[0].metadata["source"] = "vlm"
     ir.elements[0].source_ref = ir.elements[0].source_ref.model_copy(update=rendered)
     ir.diagrams.append(
         Diagram(id="diag_0001", source_ref=SourceRef(file=ir.source_file, sheet="仕様"))
@@ -446,7 +446,7 @@ def test_table_and_diagram_inherit_vlm_source_from_anchor(representative_ir):
 
 
 @pytest.mark.parametrize("representative_ir", ["pdf"], indirect=True)
-def test_pdf_vector_graph_can_have_a_sangfor_figure_anchor(representative_ir):
+def test_pdf_vector_graph_can_have_a_vlm_figure_anchor(representative_ir):
     ir = representative_ir
     ref = ir.elements[0].source_ref
     ir.elements.append(
@@ -457,7 +457,7 @@ def test_pdf_vector_graph_can_have_a_sangfor_figure_anchor(representative_ir):
             page=ref.page,
             bbox=ref.bbox,
             source_ref=ref,
-            metadata={"source": "vlm_sangfor", "diagram_id": "diag_0001"},
+            metadata={"source": "vlm", "diagram_id": "diag_0001"},
         )
     )
     diagram = Diagram(

@@ -183,7 +183,7 @@ def _docx_route(
         "total_chars": chars,
     }
     if full_reasons and not track_changes:
-        return RoutingUnit(1, "vlm_sangfor", full_reasons, signals=signals)
+        return RoutingUnit(1, "vlm", full_reasons, signals=signals)
     if regions:
         reasons = (
             ("delegated_office_media", "track_changes_preserved")
@@ -416,13 +416,13 @@ def _sheet_route(
         merged_ratio >= thresholds.xlsx_merged_ratio_min
         and len(merges) >= thresholds.xlsx_merged_ratio_min_merges
     ):
-        route, reasons = "vlm_sangfor", ("houganshi_grid",)
+        route, reasons = "vlm", ("houganshi_grid",)
     elif connectors >= thresholds.xlsx_connectors_min or (
         len(shapes) >= thresholds.xlsx_dense_shapes_min
         and shape_chars / max(1, cell_chars + shape_chars)
         >= thresholds.xlsx_shape_char_ratio_min
     ):
-        route, reasons = "vlm_sangfor", ("dense_sheet_drawings",)
+        route, reasons = "vlm", ("dense_sheet_drawings",)
     elif (cell_count and regions) or (
         0 < len(shapes) < thresholds.xlsx_dense_shapes_min and shape_chars
     ):
@@ -552,7 +552,7 @@ def _pptx_routes(
             picture_cover >= thresholds.pptx_scan_picture_cover_min
             and text_chars < thresholds.pptx_scan_max_text_chars
         ):
-            route, reason = "vlm_sangfor", "predominantly_scanned_slide"
+            route, reason = "vlm", "predominantly_scanned_slide"
         elif refs:
             route, reason = "hybrid_xml_vlm", "delegated_slide_media"
         elif (

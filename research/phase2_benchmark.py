@@ -24,6 +24,7 @@ from pdf.eval.tables import _norm_levenshtein, teds_score
 from pdf.models import BBox
 from src.adapters.vlm import (
     CONTAINER_LABELS,
+    DEFAULT_VLM_PROFILE,
     VlmBlock,
     VlmConfig,
     VlmError,
@@ -535,7 +536,7 @@ def main() -> None:
     parser.add_argument("--endpoint", default=os.getenv("VLM_BASE_URL"))
     parser.add_argument(
         "--profile",
-        default="sangfor_ocr",
+        default=DEFAULT_VLM_PROFILE,
         help=f"Built-in profile ({', '.join(list_profiles())}) or a YAML path.",
     )
     parser.add_argument(

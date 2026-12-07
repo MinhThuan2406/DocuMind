@@ -42,9 +42,11 @@ from src.adapters.routing import (
 )
 from src.adapters.vlm import (
     CONTAINER_LABELS,
+    DEFAULT_VLM_PROFILE,
     VlmBlock,
     VlmError,
     VlmPageRunner,
+    load_profile,
 )
 from src.adapters.vlm_content import (
     has_unmapped_glyph,
@@ -205,7 +207,7 @@ def _enrich(element: Element, words: Sequence[Word], raw: str) -> bool:
         element.metadata["bold"] = sum(
             len(word.text) for word in sized if word.bold
         ) * 2 >= sum(len(word.text) for word in sized)
-    if element.metadata["source"] != "vlm_sangfor":
+    if element.metadata["source"] != "vlm":
         return False
     native = _clean_native(words)
     if not native:
@@ -505,7 +507,7 @@ class PdfAdapter(BaseDocumentAdapter):
                         replace(word, bbox=normalize_point_or_box(word.bbox, page))
                         for word in raw_words
                     ]
-                    if unit.route == "vlm_sangfor" or stage is not None:
+                    if unit.route == "vlm" or stage is not None:
                         pdf_page = context.pdfium[unit.number - 1]
                         try:
                             image, size, dpi = render_page_image(pdf_page, unit.profile)
@@ -515,7 +517,7 @@ class PdfAdapter(BaseDocumentAdapter):
                     else:
                         image, size, dpi = None, (unit.width_pt, unit.height_pt), 0.0
 
-                    if unit.route == "vlm_sangfor":
+                    if unit.route == "vlm":
 
                         def native_crop(
                             _image: Image.Image,
@@ -671,7 +673,8 @@ class PdfAdapter(BaseDocumentAdapter):
                         language=language,
                         pages_or_slides=len(plan.units),
                         parser=(
-                            getattr(self.runner, "parser_name", "sangfor-ocr")
+                            getattr(self.runner, "parser_name", None)
+                            or load_profile(DEFAULT_VLM_PROFILE).name
                             if self.runner
                             else "pdf-text-layer"
                         ),

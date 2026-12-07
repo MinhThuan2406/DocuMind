@@ -17,6 +17,7 @@ from src.adapters.vlm.parsers import (
 )
 from src.adapters.vlm.profile import (
     CONFIGS_DIR,
+    DEFAULT_VLM_PROFILE,
     DecodingConfig,
     LayoutConfig,
     OutputConfig,
@@ -36,6 +37,7 @@ from src.adapters.vlm.runners import (
 __all__ = [
     "CONFIGS_DIR",
     "CONTAINER_LABELS",
+    "DEFAULT_VLM_PROFILE",
     "BaseVlmRunner",
     "DecodingConfig",
     "DetectorVlmRunner",

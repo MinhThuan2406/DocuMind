@@ -7,6 +7,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 CONFIGS_DIR = Path(__file__).resolve().parent / "configs"
+DEFAULT_VLM_PROFILE = "paddleocr_vl_18"
 
 
 class LayoutConfig(BaseModel):
@@ -124,7 +125,9 @@ def list_profiles() -> list[str]:
     return sorted(path.stem for path in CONFIGS_DIR.glob("*.yaml"))
 
 
-def load_profile(name_or_path: str | Path | VlmProfile) -> VlmProfile:
+def load_profile(
+    name_or_path: str | Path | VlmProfile = DEFAULT_VLM_PROFILE,
+) -> VlmProfile:
     if isinstance(name_or_path, VlmProfile):
         return name_or_path
     path = _resolve_profile_path(name_or_path)

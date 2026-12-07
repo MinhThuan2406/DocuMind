@@ -158,7 +158,7 @@ def test_docx_render_retries_once_and_updates_page_metadata(tmp_path, monkeypatc
     plan = RoutingPlan(
         "docx",
         "document",
-        (RoutingUnit(1, "vlm_sangfor", ("nested_table_broken_grid",)),),
+        (RoutingUnit(1, "vlm", ("nested_table_broken_grid",)),),
     )
     monkeypatch.setattr(render, "find_soffice", lambda _: "soffice")
     calls = []
@@ -173,7 +173,7 @@ def test_docx_render_retries_once_and_updates_page_metadata(tmp_path, monkeypatc
     expanded, pages = render.render_routed_office_unit(source, plan, 1)
     assert calls == [60, 60]
     assert expanded.unit_kind == "page"
-    assert expanded.metadata()["routing_summary"]["vlm_sangfor"] == 2
+    assert expanded.metadata()["routing_summary"]["vlm"] == 2
     assert [page.source_ref().model_dump(exclude_none=True) for page in pages] == [
         {"file": source.name, "page": index, "bbox": [0, 0, 144, 72]}
         for index in (1, 2)
@@ -257,6 +257,9 @@ def test_env_check_reports_each_missing_dependency(monkeypatch):
         ("LibreOffice", False),
         ("Japanese fonts", False),
     ]
+    assert [
+        (check.name, check.available) for check in env_check.check_environment(vlm=True)
+    ][-1] == ("PaddleOCR layout", False)
 
 
 @pytest.mark.skipif(render.find_soffice() is None, reason="LibreOffice is unavailable")

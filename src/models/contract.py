@@ -34,7 +34,7 @@ ALLOWED_ELEMENT_TYPES = frozenset(
 _ROUTES = (
     "xml_native",
     "xml_docling",
-    "vlm_sangfor",
+    "vlm",
     "hybrid_xml_vlm",
     "native_fallback",
     "skipped",
@@ -42,7 +42,7 @@ _ROUTES = (
 _ELEMENT_SOURCES = (
     "xml_native",
     "xml_docling",
-    "vlm_sangfor",
+    "vlm",
     "ocr_fallback",
     "text_layer",
 )
@@ -254,7 +254,7 @@ def _validate_source(
         )
 
     doc_type = ir.doc_type
-    is_vlm = source == "vlm_sangfor"
+    is_vlm = source == "vlm"
     if doc_type == "pdf":
         _require(
             ref.page is not None and ref.bbox is not None,
@@ -375,7 +375,7 @@ def _validate_table(table: Table, source: str) -> None:
     ref = table.source_ref
     if (
         ref.sheet
-        and source != "vlm_sangfor"
+        and source != "vlm"
         and (ref.cell or (origin_row, origin_col) != (1, 1))
     ):
         cell = _CELL_REF.fullmatch(ref.cell or "")

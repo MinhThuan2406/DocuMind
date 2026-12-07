@@ -91,7 +91,21 @@ def _japanese_fonts() -> list[str]:
     )
 
 
-def check_environment(soffice: str | Path | None = None) -> tuple[Check, ...]:
+def _paddle_layout() -> Check:
+    try:
+        importlib.import_module("paddleocr")
+    except (ImportError, OSError) as error:
+        return Check(
+            "PaddleOCR layout",
+            False,
+            f"Cannot load the PP-DocLayout detector. Install paddlepaddle and paddleocr ({error}).",
+        )
+    return Check("PaddleOCR layout", True, "PP-DocLayout detector import succeeded")
+
+
+def check_environment(
+    soffice: str | Path | None = None, *, vlm: bool = False
+) -> tuple[Check, ...]:
     try:
         importlib.import_module("docling.document_converter")
     except (ImportError, OSError) as error:
@@ -122,18 +136,22 @@ def check_environment(soffice: str | Path | None = None) -> tuple[Check, ...]:
     font_check = Check(
         "Japanese fonts", bool(fonts), ", ".join(fonts) or "No Japanese CJK font found"
     )
-    return docling, libreoffice, font_check
+    checks = (docling, libreoffice, font_check)
+    return (*checks, _paddle_layout()) if vlm else checks
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Check Phase 1 Office parsing and rendering dependencies."
+        description="Check Office parsing, rendering and VLM dependencies."
     )
     parser.add_argument(
         "--soffice", type=Path, help="Path to LibreOffice's soffice executable"
     )
+    parser.add_argument(
+        "--vlm", action="store_true", help="Also check the PDF VLM layout detector"
+    )
     args = parser.parse_args()
-    checks = check_environment(args.soffice)
+    checks = check_environment(args.soffice, vlm=args.vlm)
     for check in checks:
         state = "OK" if check.available else "MISSING"
         print(f"{state} {check.name}: {check.detail}")

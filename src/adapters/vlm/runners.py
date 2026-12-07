@@ -37,7 +37,7 @@ from src.adapters.vlm.base import (
     to_points,
 )
 from src.adapters.vlm.parsers import parse_layout, parse_page_output
-from src.adapters.vlm.profile import VlmProfile, load_profile
+from src.adapters.vlm.profile import DEFAULT_VLM_PROFILE, VlmProfile, load_profile
 from src.adapters.vlm_content import normalize_text
 
 if TYPE_CHECKING:
@@ -776,8 +776,8 @@ class DetectorVlmRunner(BaseVlmRunner):
 
 
 def create_vlm_runner(
-    profile: str | Path | VlmProfile,
-    config: VlmConfig | str,
+    profile: str | Path | VlmProfile | VlmConfig | None = DEFAULT_VLM_PROFILE,
+    config: VlmConfig | str | None = None,
     *,
     api_key: str | None = None,
     client: httpx.Client | None = None,
@@ -785,7 +785,12 @@ def create_vlm_runner(
     detector: LayoutDetector | None = None,
     sleep_fn: SleepFn | None = None,
 ) -> VlmPageRunner:
-    loaded = load_profile(profile)
+    if config is None:
+        if isinstance(profile, VlmConfig):
+            config, profile = profile, DEFAULT_VLM_PROFILE
+        else:
+            raise TypeError("create_vlm_runner() requires a VlmConfig or base URL")
+    loaded = load_profile(DEFAULT_VLM_PROFILE if profile is None else profile)
     if isinstance(config, str):
         resolved_config = VlmConfig(config, model=loaded.model, api_key=api_key)
     else:

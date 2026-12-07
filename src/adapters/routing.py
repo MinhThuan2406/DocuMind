@@ -18,7 +18,7 @@ from src.adapters.ooxml import (
 Route = Literal[
     "xml_native",
     "xml_docling",
-    "vlm_sangfor",
+    "vlm",
     "hybrid_xml_vlm",
     "native_fallback",
     "skipped",
@@ -27,7 +27,7 @@ UnitKind = Literal["page", "slide", "sheet", "document"]
 ROUTES = (
     "xml_native",
     "xml_docling",
-    "vlm_sangfor",
+    "vlm",
     "hybrid_xml_vlm",
     "native_fallback",
     "skipped",
@@ -114,7 +114,7 @@ class RoutingUnit:
 
     @property
     def needs_render(self) -> bool:
-        if self.route == "vlm_sangfor":
+        if self.route == "vlm":
             return True
         return self.route == "hybrid_xml_vlm" and len(self.embedded_region_ids) < len(
             self.delegated_region_ids
@@ -129,7 +129,7 @@ class RoutingUnit:
     ) -> list[T]:
         if self.route == "skipped":
             return []
-        if self.route == "vlm_sangfor":
+        if self.route == "vlm":
             return list(visual)
         if self.route == "hybrid_xml_vlm" and regions is not None:
             return [
@@ -223,7 +223,7 @@ class RoutingPlan:
         unit = next((unit for unit in self.units if unit.number == number), None)
         if unit is None:
             raise ValueError(f"No {self.unit_kind} unit {number}")
-        if unit.route not in {"vlm_sangfor", "hybrid_xml_vlm"}:
+        if unit.route not in {"vlm", "hybrid_xml_vlm"}:
             return self
         label = f"{self.unit_kind}:{unit.name or number}"
         codes = (
@@ -413,7 +413,7 @@ def _route_pdf(path: Path, thresholds: RoutingThresholds) -> RoutingPlan:
                     units.append(
                         RoutingUnit(
                             page.page_number,
-                            "skipped" if blank else "vlm_sangfor",
+                            "skipped" if blank else "vlm",
                             reasons,
                             width_pt=bounds[2] - bounds[0],
                             height_pt=bounds[3] - bounds[1],

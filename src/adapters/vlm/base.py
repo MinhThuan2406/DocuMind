@@ -62,7 +62,7 @@ class VlmBlock:
     bbox: BBox
     text: str = ""
     confidence: float = 0.95
-    source: str = "vlm_sangfor"
+    source: str = "vlm"
     warnings: tuple[str, ...] = ()
     merge_prev: bool = False
     angle: int = 0

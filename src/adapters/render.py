@@ -63,7 +63,7 @@ def expand_docx_pages(plan: RoutingPlan, pages: Sequence[RenderedPage]) -> Routi
     if (
         plan.doc_type != "docx"
         or plan.unit_kind != "document"
-        or plan.units[0].route != "vlm_sangfor"
+        or plan.units[0].route != "vlm"
     ):
         raise ValueError("Expected a DOCX plan delegated to full-document rendering")
     if not pages or any(
@@ -359,6 +359,6 @@ def render_routed_office_unit(
             keep_region_ids=unit.embedded_region_ids,
         )
         return fallback, ()
-    if plan.doc_type == "docx" and unit.route == "vlm_sangfor":
+    if plan.doc_type == "docx" and unit.route == "vlm":
         plan = expand_docx_pages(plan, pages)
     return plan, pages

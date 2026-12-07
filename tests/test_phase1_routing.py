@@ -72,8 +72,8 @@ def test_pdf_preflight_blank_vector_and_native_routes(tmp_path):
     plan = plan_routes(path)
     assert [unit.route for unit in plan.units] == [
         "skipped",
-        "vlm_sangfor",
-        "vlm_sangfor",
+        "vlm",
+        "vlm",
     ]
     assert plan.units[1].profile.drawing_count == 1
     assert plan.units[2].profile.median_font_size == 6
@@ -210,7 +210,7 @@ def test_docx_full_render_routing_and_track_changes_preservation(tmp_path):
     content = f"<w:p>{native}<w:drawing>{connector}</w:drawing></w:p>"
     assert (
         plan_routes(_docx(tmp_path / "plain.docx", content)).units[0].route
-        == "vlm_sangfor"
+        == "vlm"
     )
     revised = f"<w:ins>{content}</w:ins>"
     tracked = plan_routes(_docx(tmp_path / "tracked.docx", revised)).units[0]
@@ -297,7 +297,7 @@ def test_xlsx_formulas_take_priority_over_houganshi_routing(tmp_path):
     assert native.select_content(["XML formula"], visual=["VLM table"]) == [
         "XML formula"
     ]
-    assert visual.route == "vlm_sangfor"
+    assert visual.route == "vlm"
     assert visual.route_reasons == ("houganshi_grid",)
     assert visual.select_content(["XML duplicate"], visual=["VLM table"]) == [
         "VLM table"
@@ -378,7 +378,7 @@ def test_xlsx_formula_with_image_chartsheet_and_custom_thresholds(tmp_path):
     )
     assert formula_unit.delegated_region_ids == ("picture:1",)
     assert formula_unit.signals["xml_formulas"][0]["formula"] == "=SUM(1,2)"
-    assert grid_unit.route == "vlm_sangfor"
+    assert grid_unit.route == "vlm"
 
     relaxed = plan_routes(
         path, thresholds=RoutingThresholds(xlsx_houganshi_min_merges=30)
@@ -502,7 +502,7 @@ def test_pptx_full_page_picture_and_native_slide(tmp_path):
     file = tmp_path / "pictures.pptx"
     deck.save(file)
     assert [unit.route for unit in plan_routes(file).units] == [
-        "vlm_sangfor",
+        "vlm",
         "xml_native",
         "skipped",
     ]
@@ -529,7 +529,7 @@ def test_route_determinism_on_repo_samples():
     )
     units = plan_routes(layout).units
     assert units[0].route == "xml_native" and units[0].signals["formula_count"] == 175
-    assert all(unit.route == "vlm_sangfor" for unit in units[1:6])
+    assert all(unit.route == "vlm" for unit in units[1:6])
 
 
 def test_pptx_fixture_and_flowchart_routes():

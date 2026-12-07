@@ -13,6 +13,7 @@ from PIL import Image
 from pdf._test_pdf import TestPdfBuilder as PdfBuilder
 from src.adapters.pdf import PdfAdapter
 from src.adapters.vlm import (
+    DEFAULT_VLM_PROFILE,
     DetectorVlmRunner,
     LayoutBlock,
     VlmBlock,
@@ -334,7 +335,7 @@ def test_vlm_config_without_model_uses_profile_model():
     runner.parse_page_image(Image.new("RGB", (100, 100), "white"), (100.0, 100.0))
     assert runner.model_name == seen[0] == "nvidia/Nemotron-3.5-Parse"
     assert all(
-        block.source == "vlm_sangfor"
+        block.source == "vlm"
         for block in runner.parse_page_image(
             Image.new("RGB", (100, 100), "white"), (100.0, 100.0)
         )
@@ -498,3 +499,84 @@ def test_doclang_lists_split_on_ldiv_and_nested_captions_become_blocks():
     ]
     assert blocks[1].bbox == (0.0, 64.0, 256.0, 128.0)
     assert "Table 1" not in blocks[3].text
+
+
+def test_default_vlm_profile_is_paddleocr_vl_18(tmp_path: Path):
+    assert DEFAULT_VLM_PROFILE == "paddleocr_vl_18"
+    profile = load_profile()
+    assert profile.name == "paddleocr-vl-1.8"
+    assert profile.model == "PaddlePaddle/PaddleOCR-VL-1.8"
+    assert profile.layout.detector == "PP-DocLayoutV4"
+
+    runner_from_kw = create_vlm_runner(config="http://mock.local/v1")
+    runner_from_cfg = create_vlm_runner(VlmConfig("http://mock.local/v1"))
+    for runner in (runner_from_kw, runner_from_cfg):
+        assert isinstance(runner, DetectorVlmRunner)
+        assert runner.parser_name == "paddleocr-vl-1.8"
+        assert runner.model_name == "PaddlePaddle/PaddleOCR-VL-1.8"
+
+    with pytest.raises(TypeError, match="VlmConfig or base URL"):
+        create_vlm_runner("paddleocr_vl_18")
+
+    class MinimalRunner:
+        def parse_page_image(self, image, size, preflight=None, *, text_layer=None):
+            return [VlmBlock("text", (20.0, 20.0, 200.0, 50.0), "2 Experimental Setup")]
+
+    ir = PdfAdapter(MinimalRunner(), extract_diagrams=False).parse(
+        _sample_pdf(tmp_path)
+    )
+    assert ir.metadata.parser == "paddleocr-vl-1.8"
+    assert ir.elements[0].metadata["source"] == "vlm"
+
+
+def test_pdf_adapter_end_to_end_on_default_paddle_profile(tmp_path: Path):
+    responses = {
+        "Table Recognition:": "<ched/>Key<ched/>Val<nl/><fcel/>A<fcel/>1<nl/>",
+        "Formula Recognition:": r"\frac{1}{2}",
+    }
+    texts = {87: "Wrong heading text", 120: "Body paragraph read by Paddle."}
+
+    def handler(payload):
+        assert payload["model"] == "PaddlePaddle/PaddleOCR-VL-1.8"
+        image, prompt = payload["messages"][-1]["content"]
+        crop = Image.open(
+            io.BytesIO(base64.b64decode(image["image_url"]["url"].split(",")[1]))
+        )
+        text = responses.get(prompt["text"]) or texts.get(crop.height, "Key Val A 1")
+        return text, "stop"
+
+    layout = [
+        LayoutBlock("paragraph_title", (0.04, 0.025, 0.5, 0.06)),
+        LayoutBlock("text", (0.1, 0.2, 0.9, 0.25)),
+        LayoutBlock("table", (0.1, 0.3, 0.9, 0.5)),
+        LayoutBlock("display_formula", (0.3, 0.55, 0.7, 0.6)),
+    ]
+    runner = create_vlm_runner(
+        VlmConfig("http://mock.local/v1", crop_batch_size=1),
+        detector=lambda _image: layout,
+        client=_mock_client(handler),
+    )
+    ir = PdfAdapter(runner, extract_diagrams=False).parse(_sample_pdf(tmp_path))
+
+    validate_ir_contract(ir)
+    assert ir.metadata.parser == "paddleocr-vl-1.8"
+    assert ir.metadata.pages[0]["route"] == "vlm"
+    assert [e.type for e in ir.elements] == [
+        "section_header",
+        "text",
+        "table",
+        "formula",
+    ]
+    title, body, table, formula = ir.elements
+    assert title.text == "2 Experimental Setup"
+    assert title.metadata["vlm_raw_text"] == "Wrong heading text"
+    assert title.metadata["source"] == "text_layer"
+    assert body.metadata["source"] == "vlm"
+    assert [(c.row, c.col, c.text) for c in ir.tables[0].cells] == [
+        (0, 0, "Key"),
+        (0, 1, "Val"),
+        (1, 0, "A"),
+        (1, 1, "1"),
+    ]
+    assert table.table_id == ir.tables[0].id
+    assert formula.metadata["latex"] == r"\frac{1}{2}"
