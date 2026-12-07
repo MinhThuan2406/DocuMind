@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from backend.parsing.parser.xml_docling import warmup_docling
 from backend.parsing.post_processing.render.run import render_block
 from backend.parsing.pre_processing.inspect import convert_with_libreoffice
 from backend.parsing.run import parse
@@ -30,7 +32,13 @@ REGISTRY_PATH = OUTPUTS_DIR / "_registry.json"
 INPUTS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="DocuMind Parsing API", version="0.1.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    threading.Thread(target=warmup_docling, name="docling-warmup", daemon=True).start()
+    yield
+
+
+app = FastAPI(title="DocuMind Parsing API", version="0.1.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
