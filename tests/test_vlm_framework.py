@@ -66,7 +66,6 @@ def test_builtin_profiles_load_and_support_extends(tmp_path: Path):
         "granite_docling_v2_2b",
         "mineru25_pro",
         "nemotron_parse",
-        "paddleocr_vl_16",
         "paddleocr_vl_18",
         "sangfor_ocr",
     } <= set(names)
@@ -234,9 +233,11 @@ def test_detector_then_vlm_runner_paddleocr_profile():
         ]
 
     runner = create_vlm_runner(
-        "paddleocr_vl_16",
+        "paddleocr_vl_18",
         VlmConfig(
-            "http://mock.local/v1", model="PaddleOCR-VL-1.6-0.9B", crop_batch_size=1
+            "http://mock.local/v1",
+            model="PaddlePaddle/PaddleOCR-VL-1.8",
+            crop_batch_size=1,
         ),
         detector=mock_detector,
         client=_mock_client(handler),
@@ -359,7 +360,7 @@ def test_heron_detector_returns_blocks_in_reading_order(monkeypatch):
     ]
     backend = SimpleNamespace(detect=lambda _image: items)
     monkeypatch.setattr("pdf.backends.registry.get", lambda kind, name: backend)
-    profile = load_profile("paddleocr_vl_16").model_copy(deep=True)
+    profile = load_profile("paddleocr_vl_18").model_copy(deep=True)
     profile.layout.detector = "heron"
     runner = DetectorVlmRunner(profile, VlmConfig("http://mock.local/v1"))
     blocks = runner._detect([Image.new("RGB", (600, 800), "white")])[0][0]
@@ -469,7 +470,7 @@ def test_paddle_detector_recovers_tables_merged_into_figures(monkeypatch):
 
 
 def test_detector_runner_rejects_unknown_detector():
-    profile = load_profile("paddleocr_vl_16").model_copy(deep=True)
+    profile = load_profile("paddleocr_vl_18").model_copy(deep=True)
     profile.layout.detector = "unknown"
     runner = DetectorVlmRunner(profile, VlmConfig("http://mock.local/v1"))
     with pytest.raises(VlmError, match="requires passing a LayoutDetector"):
