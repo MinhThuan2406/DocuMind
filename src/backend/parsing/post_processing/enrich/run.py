@@ -5,6 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
+import re
+import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -42,18 +47,127 @@ from backend.parsing.post_processing.enrich.utils import (
 from backend.parsing.post_processing.enrich.validate import extract_xml, validate_json, validate_xml
 
 
+def _create_client(api_key: str | None = None) -> genai.Client:
+    """Create a Gemini client pinned to `v1beta` so preview models resolve."""
+    return genai.Client(api_key=_resolve_api_key(api_key), http_options={"api_version": "v1beta"})
+
+
+def _format_exc(exc: Exception, max_len: int = 180) -> str:
+    """Format an exception with its message truncated for concise progress logs."""
+    msg = " ".join(str(exc).split())
+    if len(msg) > max_len:
+        msg = msg[: max_len - 3] + "..."
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+_RETRY_DELAY_RE = re.compile(
+    r"(?:retryDelay['\"]?\s*[:=]\s*['\"]?|retry\s+in\s+)(\d+(?:\.\d+)?)s",
+    re.IGNORECASE,
+)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _is_daily_quota_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return "429" in msg and ("PerDay" in msg or "RequestsPerDay" in msg)
+
+
+def _is_retryable_api_error(exc: Exception) -> bool:
+    msg = str(exc)
+    if _is_daily_quota_error(exc):
+        return False
+    retryable_markers = (
+        "429",
+        "RESOURCE_EXHAUSTED",
+        "TooManyRequests",
+        "503",
+        "UNAVAILABLE",
+        "ServiceUnavailable",
+        "500",
+        "502",
+        "504",
+        "DEADLINE_EXCEEDED",
+        "TimeoutError",
+        "ConnectionError",
+        "RemoteProtocolError",
+    )
+    return any(m in msg for m in retryable_markers)
+
+
+def _extract_retry_delay(exc: Exception) -> float | None:
+    m = _RETRY_DELAY_RE.search(str(exc))
+    if not m:
+        return None
+    try:
+        return max(1.0, min(90.0, float(m.group(1))))
+    except ValueError:
+        return None
+
+
+class _GlobalRateLimiter:
+    """Process-wide thread-safe Gemini RPM limiter & shared 429 cooldown across event loops."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._timestamps: deque[float] = deque()
+        self._cooldown_until: float = 0.0
+
+    def notify_cooldown(self, delay_sec: float) -> None:
+        if delay_sec <= 0:
+            return
+        with self._lock:
+            target = time.monotonic() + delay_sec
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+
+    async def acquire(self) -> None:
+        rpm = _env_int("GEMINI_RPM_LIMIT", 5, minimum=0)
+        while True:
+            wait = 0.0
+            with self._lock:
+                now = time.monotonic()
+                if now < self._cooldown_until:
+                    wait = self._cooldown_until - now
+                elif rpm > 0:
+                    cutoff = now - 60.0
+                    while self._timestamps and self._timestamps[0] <= cutoff:
+                        self._timestamps.popleft()
+                    if len(self._timestamps) >= rpm:
+                        wait = (self._timestamps[0] + 60.0) - now + 0.25
+                    else:
+                        self._timestamps.append(now)
+                        return
+                else:
+                    return
+            await asyncio.sleep(max(0.1, wait))
+
+
+_GLOBAL_RATE_LIMITER = _GlobalRateLimiter()
+
+
 async def _generate_with_retry_async(
     cli: genai.Client,
     *,
     model: str,
     contents: list[Any],
     config: types.GenerateContentConfig,
-    max_retries: int = 2,
+    max_retries: int | None = None,
     tracker: _UsageTracker | None = None,
 ):
-    """Call `cli.aio.models.generate_content` with exponential backoff on transient API errors."""
+    """Call `cli.aio.models.generate_content` with global RPM pacing and 429/503-aware backoff."""
+    retries = _env_int("ENRICH_MAX_RETRIES", 5, minimum=0) if max_retries is None else max(0, max_retries)
     last_exc: Exception | None = None
-    for attempt in range(max_retries + 1):
+    for attempt in range(retries + 1):
+        await _GLOBAL_RATE_LIMITER.acquire()
         try:
             resp = await cli.aio.models.generate_content(model=model, contents=contents, config=config)
             if tracker is not None:
@@ -61,8 +175,18 @@ async def _generate_with_retry_async(
             return resp
         except Exception as exc:
             last_exc = exc
-            if attempt < max_retries:
-                await asyncio.sleep(1.5 * (2**attempt))
+            if not _is_retryable_api_error(exc) or attempt >= retries:
+                break
+            hinted = _extract_retry_delay(exc)
+            if hinted is not None:
+                delay = hinted + random.uniform(0.5, 1.5)
+                _GLOBAL_RATE_LIMITER.notify_cooldown(delay)
+            elif "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                delay = min(65.0, 12.0 * (attempt + 1)) + random.uniform(0.5, 2.0)
+                _GLOBAL_RATE_LIMITER.notify_cooldown(delay)
+            else:
+                delay = min(30.0, 2.0 * (2**attempt)) + random.uniform(0.2, 1.0)
+            await asyncio.sleep(delay)
     raise last_exc  # type: ignore[misc]
 
 
@@ -80,7 +204,7 @@ async def _enrich_text_block_async(
     tracker: _UsageTracker | None = None,
 ) -> dict[str, Any]:
     owns_client = client is None
-    cli = client or genai.Client(api_key=_resolve_api_key(api_key))
+    cli = client or _create_client(api_key)
     try:
         target_model = _resolve_model(model)
         contents = [prompt]
@@ -221,7 +345,7 @@ async def enrich_image_async(
 ) -> dict[str, Any]:
     """Run Step 1 Analysis & Routing, then dispatch to the matching branch asynchronously."""
     owns_client = client is None
-    cli = client or genai.Client(api_key=_resolve_api_key(api_key))
+    cli = client or _create_client(api_key)
     try:
         pil_img = Image.open(image).convert("RGB") if not isinstance(image, Image.Image) else image.convert("RGB")
         ctx_part = f"Document context (heading/caption/OCR): {context}" if context else ""
@@ -366,8 +490,8 @@ async def enrich_async(
     step1_thinking: str | None = "medium",
     step2_thinking: str | None = "low",
     max_repairs: int = 1,
-    max_retries: int = 2,
-    max_concurrency: int = 12,
+    max_retries: int | None = None,
+    max_concurrency: int | None = None,
     api_key: str | None = None,
     on_progress: Callable[[str, str, str], None] | None = None,
     usage_out: dict[str, Any] | None = None,
@@ -411,16 +535,30 @@ async def enrich_async(
         dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
         return dst
 
+    eff_concurrency = (
+        _env_int("ENRICH_MAX_CONCURRENCY", 2, minimum=1)
+        if max_concurrency is None
+        else max(1, max_concurrency)
+    )
+    eff_retries = (
+        _env_int("ENRICH_MAX_RETRIES", 5, minimum=0)
+        if max_retries is None
+        else max(0, max_retries)
+    )
+    eff_rpm = _env_int("GEMINI_RPM_LIMIT", 5, minimum=0)
+    rpm_note = f", rpm={eff_rpm}" if eff_rpm > 0 else ""
+
     _emit(
         f"Enriching {len(table_blocks)} table(s), {len(formula_blocks)} formula(s), "
-        f"and {len(figure_blocks)} figure(s) concurrently (max={max_concurrency})..."
+        f"and {len(figure_blocks)} figure(s) concurrently (max={eff_concurrency}{rpm_note})..."
     )
-    sem = asyncio.Semaphore(max(1, max_concurrency))
-    cli = genai.Client(api_key=_resolve_api_key(api_key))
+    sem = asyncio.Semaphore(eff_concurrency)
+    cli = _create_client(api_key)
     done_count = 0
+    failed_count = 0
 
     async def _run_table(idx: int, blk: dict[str, Any]) -> None:
-        nonlocal done_count
+        nonlocal done_count, failed_count
         payload = blk.get("payload") or {}
         heading_ctx = " > ".join(blk.get("heading_path") or [])
         table_src = payload.get("html") or payload.get("markdown") or ""
@@ -428,32 +566,34 @@ async def enrich_async(
         async with sem:
             try:
                 blk["enrichment"] = await enrich_table_async(
-                    table_src, context=ctx, model=model, max_retries=max_retries, client=cli, tracker=tracker
+                    table_src, context=ctx, model=model, max_retries=eff_retries, client=cli, tracker=tracker
                 )
                 done_count += 1
                 _emit(f"Enriched {done_count}/{total}: table {idx}/{len(table_blocks)}")
             except Exception as exc:
                 done_count += 1
-                _emit(f"Failed {done_count}/{total}: table {idx}/{len(table_blocks)} ({type(exc).__name__})")
+                failed_count += 1
+                _emit(f"Failed {done_count}/{total}: table {idx}/{len(table_blocks)} ({_format_exc(exc)})")
 
     async def _run_formula(idx: int, blk: dict[str, Any]) -> None:
-        nonlocal done_count
+        nonlocal done_count, failed_count
         payload = blk.get("payload") or {}
         heading_ctx = " > ".join(blk.get("heading_path") or [])
         latex_src = (payload.get("latex") or blk.get("text") or "").strip()
         async with sem:
             try:
                 blk["enrichment"] = await enrich_formula_async(
-                    latex_src, context=heading_ctx, model=model, max_retries=max_retries, client=cli, tracker=tracker
+                    latex_src, context=heading_ctx, model=model, max_retries=eff_retries, client=cli, tracker=tracker
                 )
                 done_count += 1
                 _emit(f"Enriched {done_count}/{total}: formula {idx}/{len(formula_blocks)}")
             except Exception as exc:
                 done_count += 1
-                _emit(f"Failed {done_count}/{total}: formula {idx}/{len(formula_blocks)} ({type(exc).__name__})")
+                failed_count += 1
+                _emit(f"Failed {done_count}/{total}: formula {idx}/{len(formula_blocks)} ({_format_exc(exc)})")
 
     async def _run_figure(idx: int, blk: dict[str, Any], img_path: Path) -> None:
-        nonlocal done_count
+        nonlocal done_count, failed_count
         payload = blk.get("payload") or {}
         heading_ctx = " > ".join(blk.get("heading_path") or [])
         ctx = " | ".join(
@@ -470,7 +610,7 @@ async def enrich_async(
                     step1_thinking=step1_thinking,
                     step2_thinking=step2_thinking,
                     max_repairs=max_repairs,
-                    max_retries=max_retries,
+                    max_retries=eff_retries,
                     client=cli,
                     tracker=tracker,
                 )
@@ -479,7 +619,8 @@ async def enrich_async(
                 _emit(f"Enriched {done_count}/{total}: figure {idx}/{len(figure_blocks)} → {enr.get('image_type', 'picture')}")
             except Exception as exc:
                 done_count += 1
-                _emit(f"Failed {done_count}/{total}: figure {idx}/{len(figure_blocks)} ({type(exc).__name__})")
+                failed_count += 1
+                _emit(f"Failed {done_count}/{total}: figure {idx}/{len(figure_blocks)} ({_format_exc(exc)})")
 
     try:
         coros = [
@@ -491,8 +632,13 @@ async def enrich_async(
     finally:
         await cli.aio.aclose()
 
+    if failed_count > 0:
+        _emit(f"Warning: {failed_count}/{total} item(s) failed enrichment")
+
     if usage_out is not None:
         usage_out.update(tracker.to_dict())
+        usage_out["failed_items"] = failed_count
+        usage_out["total_items"] = total
 
     dst = Path(output_path).resolve() if output_path is not None else src
     dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")

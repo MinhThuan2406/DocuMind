@@ -1,4 +1,14 @@
+.git
+.gitignore
 node_modules
 dist
+.vite
+.vite-temp
 .env
+.env.*
+!.env.example
 *.local
+.vscode
+.idea
+*.log
+README.md

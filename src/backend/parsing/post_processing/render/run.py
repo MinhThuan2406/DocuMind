@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from backend.parsing.post_processing.render.figure import render_figure
+from backend.parsing.post_processing.render.formula import sanitize_latex
 from backend.parsing.post_processing.render.table import render_table
 
 RenderMode = Literal["index", "preview"]
@@ -45,7 +46,7 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
     elif btype == "table":
         rendered = render_table(payload, enrichment, mode)
     elif btype == "formula":
-        latex = re.sub(r"\\label\{[^}]*\}", "", (payload.get("latex") or text).strip().strip("$").strip()).strip()
+        latex = sanitize_latex(payload.get("latex") or text)
         if latex:
             math_md = f"$$\n{latex}\n$$" if payload.get("display", True) else f"${latex}$"
             desc = ((enrichment or {}).get("description") or "").strip() if mode == "index" else ""

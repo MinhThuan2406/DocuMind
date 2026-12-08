@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import type { DocumentRecord } from "../types/ir";
+import { CopyAllLogsButton, CopyDocLogsButton } from "./debug-logs/CopyAllLogsButton";
 import { FileFormatIcon } from "./FileFormatIcon";
 import { StatusPill } from "./StatusPill";
 
@@ -191,13 +192,14 @@ export function UploadView({
 
         {/* Documents List */}
         <div className="rounded-xl border border-[#e7e7e7] bg-white shadow-xs">
-          <div className="flex items-center justify-between border-b border-[#e7e7e7] px-5 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e7e7e7] px-5 py-3.5">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold text-[#171717]">Documents</h2>
               <span className="rounded-full bg-[#f7f7f8] px-2 py-0.5 text-[11px] font-medium text-[#777777]">
                 {documents.length}
               </span>
             </div>
+            <CopyAllLogsButton documents={documents} />
           </div>
 
           {documents.length === 0 ? (
@@ -266,24 +268,27 @@ export function UploadView({
                         )}
 
                         {logs.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedLogs((prev) => ({
-                                ...prev,
-                                [doc.doc_id]: !prev[doc.doc_id],
-                              }))
-                            }
-                            className="inline-flex items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2 py-1 text-[11px] text-[#777777] hover:bg-[#f7f7f8] hover:text-[#171717]"
-                            title="Toggle pipeline logs"
-                          >
-                            <span>Logs ({logs.length})</span>
-                            {isExpanded ? (
-                              <ChevronUp className="h-3 w-3" />
-                            ) : (
-                              <ChevronDown className="h-3 w-3" />
-                            )}
-                          </button>
+                          <div className="inline-flex items-center overflow-hidden rounded-md border border-[#e7e7e7] bg-white text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedLogs((prev) => ({
+                                  ...prev,
+                                  [doc.doc_id]: !prev[doc.doc_id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[#777777] hover:bg-[#f7f7f8] hover:text-[#171717]"
+                              title="Toggle pipeline logs"
+                            >
+                              <span>Logs ({logs.length})</span>
+                              {isExpanded ? (
+                                <ChevronUp className="h-3 w-3" />
+                              ) : (
+                                <ChevronDown className="h-3 w-3" />
+                              )}
+                            </button>
+                            <CopyDocLogsButton doc={doc} />
+                          </div>
                         )}
 
                         <button

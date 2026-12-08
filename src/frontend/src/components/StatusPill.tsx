@@ -1,7 +1,7 @@
 import { AlertCircle, CheckCircle2, Clock, Loader2, ShieldAlert, XCircle } from "lucide-react";
 
 interface StatusPillProps {
-  status: string;
+  status?: string | null;
   compact?: boolean;
 }
 
@@ -27,11 +27,12 @@ const STYLES: Record<string, { bg: string; text: string; label: string }> = {
 };
 
 export function StatusPill({ status, compact = false }: StatusPillProps) {
-  const key = status.toLowerCase();
+  const safeStatus = (status ?? "unknown").toString();
+  const key = safeStatus.toLowerCase();
   const cfg = STYLES[key] ?? {
     bg: "bg-[#f7f7f8]",
     text: "text-[#555555]",
-    label: status,
+    label: safeStatus,
   };
 
   const renderIcon = () => {

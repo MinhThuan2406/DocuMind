@@ -239,7 +239,8 @@ def convert_with_libreoffice(
                 f"LibreOffice conversion failed ({src.name} -> .{target_format}, "
                 f"exit={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
             )
-        shutil.move(str(produced), str(dst))
+        shutil.copyfile(produced, dst)
+        produced.unlink(missing_ok=True)
         return dst
 
 

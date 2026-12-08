@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
+from backend.parsing.post_processing.render.formula import sanitize_latex
 from backend.parsing.post_processing.render.table import render_table
 
 RenderMode = Literal["index", "preview"]
@@ -158,7 +159,7 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                     parts.append(tbl_md)
 
         if itype == "formula":
-            latex = re.sub(r"\\label\{[^}]*\}", "", (enrichment.get("formula_latex") or "").strip().strip("$").strip()).strip()
+            latex = sanitize_latex(enrichment.get("formula_latex") or "")
             if latex:
                 parts.append(f"$$\n{latex}\n$$")
 
@@ -193,7 +194,7 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
             if (enrichment.get("formula_latex") or "").strip():
                 all_formulas.insert(0, enrichment["formula_latex"])
             for raw_f in all_formulas:
-                latex = re.sub(r"\\label\{[^}]*\}", "", (raw_f or "").strip().strip("$").strip()).strip()
+                latex = sanitize_latex(raw_f or "")
                 if latex:
                     parts.append(f"$$\n{latex}\n$$")
             for ch in enrichment.get("charts") or []:
@@ -222,7 +223,7 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
             return f"![{caption}]({img_path})" if img_path else ""
 
         if itype == "formula":
-            latex = re.sub(r"\\label\{[^}]*\}", "", (enrichment.get("formula_latex") or "").strip().strip("$").strip()).strip()
+            latex = sanitize_latex(enrichment.get("formula_latex") or "")
             if latex:
                 return f"$$\n{latex}\n$$"
             return f"![{caption}]({img_path})" if img_path else ""

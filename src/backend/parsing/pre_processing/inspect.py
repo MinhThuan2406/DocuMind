@@ -321,5 +321,5 @@ def inspect(
 
     dst = out_dir / src.name
     if dst.resolve() != src:
-        shutil.copy2(src, dst)
+        shutil.copyfile(src, dst)
     return InspectionResult(src, dst, target_fmt, converted=False, method="passthrough")

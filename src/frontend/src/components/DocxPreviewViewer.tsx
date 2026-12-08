@@ -1,6 +1,6 @@
 import { renderAsync } from "docx-preview";
-import { ExternalLink, FileText, ZoomIn, ZoomOut } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ExternalLink, FileText, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 interface DocxPreviewViewerProps {
   filename: string;
@@ -8,10 +8,22 @@ interface DocxPreviewViewerProps {
 }
 
 export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const [zoom, setZoom] = useState(85);
+  const [zoom, setZoom] = useState(75);
+  const [contentSize, setContentSize] = useState<{ width: number; height: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const fitToWidth = useCallback((rawWidth?: number, maxZoom = 100) => {
+    const container = containerRef.current;
+    const host = hostRef.current;
+    const w = rawWidth ?? host?.scrollWidth ?? 0;
+    if (!container || w <= 0) return;
+    const availW = Math.max(200, container.clientWidth - 32);
+    const nextZoom = Math.max(30, Math.min(maxZoom, Math.floor((availW / w) * 100)));
+    setZoom(nextZoom);
+  }, []);
 
   useEffect(() => {
     if (!sourceUrl) {
@@ -24,6 +36,7 @@ export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProp
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setContentSize(null);
     host.innerHTML = "";
 
     fetch(sourceUrl)
@@ -43,6 +56,15 @@ export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProp
           renderFootnotes: true,
         });
       })
+      .then(() => {
+        if (cancelled || !hostRef.current) return;
+        const w = hostRef.current.scrollWidth;
+        const h = hostRef.current.scrollHeight;
+        if (w > 0 && h > 0) {
+          setContentSize({ width: w, height: h });
+          fitToWidth(w, 75);
+        }
+      })
       .catch((err: unknown) => {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : "Failed to render DOCX preview");
@@ -55,7 +77,23 @@ export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProp
     return () => {
       cancelled = true;
     };
-  }, [sourceUrl, filename]);
+  }, [sourceUrl, filename, fitToWidth]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const w = host.scrollWidth;
+      const h = host.scrollHeight;
+      if (w > 0 && h > 0) {
+        setContentSize((prev) =>
+          prev && prev.width === w && prev.height === h ? prev : { width: w, height: h },
+        );
+      }
+    });
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, []);
 
   return (
     <div className="flex h-full flex-col bg-[#f7f7f8]">
@@ -71,7 +109,7 @@ export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProp
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.max(50, z - 10))}
+            onClick={() => setZoom((z) => Math.max(30, z - 10))}
             className="rounded border border-[#e7e7e7] p-1 text-[#555555] hover:bg-[#f7f7f8]"
             title="Zoom out"
           >
@@ -86,6 +124,14 @@ export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProp
           >
             <ZoomIn className="h-3.5 w-3.5" />
           </button>
+          <button
+            type="button"
+            onClick={() => fitToWidth()}
+            className="rounded border border-[#e7e7e7] p-1 text-[#555555] hover:bg-[#f7f7f8]"
+            title="Fit to width"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
           {sourceUrl && (
             <a
               href={sourceUrl}
@@ -99,7 +145,7 @@ export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProp
         </div>
       </div>
 
-      <div className="relative flex-1 overflow-auto p-4">
+      <div ref={containerRef} className="relative flex-1 overflow-auto p-4">
         {loading && (
           <div className="flex h-full items-center justify-center text-xs text-[#777777]">
             Rendering DOCX preview...
@@ -111,13 +157,24 @@ export function DocxPreviewViewer({ filename, sourceUrl }: DocxPreviewViewerProp
           </div>
         )}
         <div
-          style={{
-            transform: `scale(${zoom / 100})`,
-            transformOrigin: "top center",
-          }}
-          className={loading || error ? "hidden" : "mx-auto w-fit"}
+          className={loading || error ? "hidden" : "mx-auto"}
+          style={
+            contentSize
+              ? {
+                  width: `${Math.round((contentSize.width * zoom) / 100)}px`,
+                  height: `${Math.round((contentSize.height * zoom) / 100)}px`,
+                }
+              : undefined
+          }
         >
-          <div ref={hostRef} />
+          <div
+            ref={hostRef}
+            style={{
+              width: contentSize ? `${contentSize.width}px` : "fit-content",
+              transform: `scale(${zoom / 100})`,
+              transformOrigin: "top left",
+            }}
+          />
         </div>
       </div>
     </div>

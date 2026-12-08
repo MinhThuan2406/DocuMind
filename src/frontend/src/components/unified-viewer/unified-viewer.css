@@ -1,0 +1,16 @@
+.documind-docx-unified .documind-docx-wrapper {
+  background: transparent !important;
+  padding: 0 !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.documind-docx-unified section.documind-docx {
+  border-radius: 0.5rem !important;
+  border: 1px solid #e7e7e7 !important;
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05) !important;
+  overflow: hidden;
+  margin-bottom: 0 !important;
+}

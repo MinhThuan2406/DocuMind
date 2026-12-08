@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import threading
@@ -47,7 +48,8 @@ app.add_middleware(
 )
 app.mount("/files", StaticFiles(directory=str(OUTPUTS_DIR)), name="files")
 
-_executor = ThreadPoolExecutor(max_workers=2)
+_MAX_WORKERS = max(1, int(os.getenv("DOCUMIND_MAX_WORKERS", "1") or "1"))
+_executor = ThreadPoolExecutor(max_workers=_MAX_WORKERS)
 _lock = threading.Lock()
 _MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+(\"[^\"]*\"))?\)")
 
@@ -83,7 +85,9 @@ def _append_log(doc_id: str, stage: str, action: str, message: str, **extra: Any
     entry = {"ts": _now_iso(), "stage": stage, "action": action, "message": message}
     with _lock:
         reg = _load_registry()
-        rec = reg.get(doc_id, {"doc_id": doc_id})
+        rec = reg.get(doc_id)
+        if rec is None:
+            return
         logs = list(rec.get("logs") or [])
         logs.append(entry)
         rec["stage"] = stage

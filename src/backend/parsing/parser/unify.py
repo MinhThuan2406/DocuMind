@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from backend.parsing.post_processing.render.formula import sanitize_latex
+
 SCHEMA_VERSION = "1.0.0"
 
 _DOCLING_HEADING_LABELS = {"title", "section_header"}
@@ -15,6 +17,30 @@ _PADDLE_HEADING_MAP = {"doc_title": 1, "paragraph_title": 2}
 _PADDLE_PARAGRAPH_LABELS = {"text", "abstract", "aside_text"}
 _PADDLE_LIST_LABELS = {"reference", "content"}
 _PADDLE_FIGURE_LABELS = {"image", "chart", "seal"}
+
+_FULLWIDTH_ALNUM_TABLE = str.maketrans(
+    "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+)
+_RE_NUM_FW_COMMA = re.compile(r"(?<=\d)，(?=\d)")
+_RE_NUM_FW_DOT = re.compile(r"(?<=\d)．(?=\d)")
+_RE_NUM_FW_PERCENT = re.compile(r"(?<=\d)％")
+
+
+def _normalize_text(text: str) -> str:
+    """Normalize full-width ASCII alphanumerics (`０-９`, `Ａ-Ｚ`, `ａ-ｚ`) and
+    numeric punctuation (`3，000` -> `3,000`, `10．5` -> `10.5`, `50％` -> `50%`) to half-width.
+
+    Preserves CJK sentence punctuation (`，`, `。`, `、`, `（`, `）`), circled numbers
+    (`①`, `②`), and superscripts (`m²`) that broad NFKC normalization would alter.
+    """
+    if not text:
+        return text
+    out = text.translate(_FULLWIDTH_ALNUM_TABLE)
+    out = _RE_NUM_FW_COMMA.sub(",", out)
+    out = _RE_NUM_FW_DOT.sub(".", out)
+    out = _RE_NUM_FW_PERCENT.sub("%", out)
+    return out
 
 
 def _make_block(
@@ -71,7 +97,7 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
         c0 = c.get("start_col_offset_idx", 0)
         rs = max(1, int(c.get("row_span", 1) or 1))
         cs = max(1, int(c.get("col_span", 1) or 1))
-        txt = (c.get("text") or "").strip().replace("\n", " ")
+        txt = _normalize_text((c.get("text") or "").strip().replace("\n", " "))
         if 0 <= r0 < max_r and 0 <= c0 < max_c:
             cell_at[(r0, c0)] = c
             for dr in range(rs):
@@ -101,7 +127,7 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
                 attrs += f' rowspan="{rs}"'
             if cs > 1:
                 attrs += f' colspan="{cs}"'
-            val = (c.get("text") or "").strip().replace("\n", " ")
+            val = _normalize_text((c.get("text") or "").strip().replace("\n", " "))
             parts.append(f"<{tag}{attrs}>{val}</{tag}>")
         html_rows.append(f"<tr>{''.join(parts)}</tr>")
     html_rows.append("</table>")
@@ -152,7 +178,7 @@ def from_docling(
                 ref_map[item["self_ref"]] = item
 
     blocks: list[dict[str, Any]] = []
-    heading_path: list[str] = [sheet_name] if sheet_name else []
+    heading_path: list[str] = [_normalize_text(sheet_name)] if sheet_name else []
     order = 0
     visited: set[str] = set()
 
@@ -183,7 +209,7 @@ def from_docling(
             if lbl == "list":
                 items.extend(_collect_list(target, depth + 1))
             else:
-                txt = (target.get("text") or target.get("orig") or "").strip()
+                txt = _normalize_text((target.get("text") or target.get("orig") or "").strip())
                 if txt:
                     items.append({"text": txt, "level": depth})
         return items
@@ -207,7 +233,7 @@ def from_docling(
                         order += 1
                         blocks.append(_make_block(order, "list", heading_path, "", {"ordered": False, "items": list_items}, _prov(item)))
                 elif lbl == "sheet":
-                    sname = (item.get("name") or "").strip()
+                    sname = _normalize_text((item.get("name") or "").strip())
                     if sname:
                         heading_path = _update_heading_path(heading_path, 1, sname)
                         order += 1
@@ -218,7 +244,7 @@ def from_docling(
                 continue
 
             if ref.startswith("#/texts/"):
-                txt = (item.get("text") or item.get("orig") or "").strip()
+                txt = _normalize_text((item.get("text") or item.get("orig") or "").strip())
                 if txt:
                     if lbl in _DOCLING_HEADING_LABELS:
                         lvl = 1 if lbl == "title" else int(item.get("level") or 2)
@@ -227,7 +253,7 @@ def from_docling(
                         blocks.append(_make_block(order, "heading", heading_path, txt, {"level": lvl}, _prov(item)))
                     elif lbl == "formula":
                         order += 1
-                        blocks.append(_make_block(order, "formula", heading_path, "", {"latex": txt, "display": True}, _prov(item)))
+                        blocks.append(_make_block(order, "formula", heading_path, "", {"latex": sanitize_latex(txt), "display": True}, _prov(item)))
                     elif lbl == "code":
                         order += 1
                         blocks.append(_make_block(order, "code", heading_path, txt, {"language": item.get("code_language", "")}, _prov(item)))
@@ -357,9 +383,25 @@ def _crop_pdf_figure(
 _HEADING_LABELS = {"doc_title", "paragraph_title", "title", "section_title"}
 
 
+def _valid_bbox(blk: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    bb = blk.get("block_bbox")
+    if isinstance(bb, (list, tuple)) and len(bb) == 4:
+        return (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+    return None
+
+
+def _x_overlap_ratio(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    aw = max(1.0, a[2] - a[0])
+    bw = max(1.0, b[2] - b[0])
+    ov = min(a[2], b[2]) - max(a[0], b[0])
+    return ov / min(aw, bw)
+
+
 def _merge_paddle_reading_order(res_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order PaddleOCR-VL blocks by `block_order` while placing `block_order=None` blocks (e.g. images/charts)
-    in their true geometric/column position instead of shoving them to the end of the page.
+    """Order PaddleOCR-VL blocks by `block_order` while placing `block_order=None` blocks
+    (e.g. tables, images, charts, headers, footers) using general 2D geometric precedence
+    (same-column vertical order, cross-column left-to-right order, and clean horizontal band cuts),
+    with `block_id` as tie-breaker.
     """
     ordered = sorted(
         (b for b in res_list if b.get("block_order") is not None),
@@ -377,53 +419,271 @@ def _merge_paddle_reading_order(res_list: list[dict[str, Any]]) -> list[dict[str
     if not ordered:
         return unordered
 
-    def _valid_bbox(blk: dict[str, Any]) -> tuple[float, float, float, float] | None:
-        bb = blk.get("block_bbox")
-        if isinstance(bb, (list, tuple)) and len(bb) == 4:
-            return (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
-        return None
+    all_bboxes = [bb for bb in (_valid_bbox(b) for b in res_list) if bb is not None]
 
-    def _x_overlap_ratio(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
-        aw = max(1.0, a[2] - a[0])
-        bw = max(1.0, b[2] - b[0])
-        ov = min(a[2], b[2]) - max(a[0], b[0])
-        return ov / min(aw, bw)
+    def _is_band_y_cut(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+        """True if `a` sits cleanly above `b` across a page-wide horizontal band boundary
+        (not merely a coincident paragraph gap inside a multi-column region).
+        """
+        if a[3] > b[1] + 4.0:
+            return False
+        cut_y = 0.5 * (a[3] + b[1])
+        # No block may vertically bridge the cut
+        if any(bb[1] < cut_y - 2.0 and bb[3] > cut_y + 2.0 for bb in all_bboxes):
+            return False
+        # If `a` and `b` are horizontally disjoint, guard against coincident gaps inside
+        # multi-column regions: if `b`'s column already exists above `cut_y` AND `a`'s column
+        # continues below `cut_y` (both disjoint from the opposite column), this is a multi-column
+        # band rather than a page-wide horizontal cut.
+        if _x_overlap_ratio(a, b) <= 0.0:
+            b_col_above = any(
+                bb[3] <= cut_y + 4.0 and _x_overlap_ratio(bb, b) >= 0.20 and _x_overlap_ratio(bb, a) <= 0.0
+                for bb in all_bboxes
+            )
+            a_col_below = any(
+                bb[1] >= cut_y - 4.0 and _x_overlap_ratio(bb, a) >= 0.20 and _x_overlap_ratio(bb, b) <= 0.0
+                for bb in all_bboxes
+            )
+            if b_col_above and a_col_below:
+                return False
+        return True
+
+    def _geom_relation(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> int:
+        """Return -1 if `a` geometrically precedes `b`, +1 if `b` precedes `a`, 0 if unconstrained."""
+        # 1. Clean horizontal band separation across the page (works regardless of X alignment)
+        if _is_band_y_cut(a, b):
+            return -1
+        if _is_band_y_cut(b, a):
+            return 1
+
+        # 2. Same-column / horizontally overlapping vertical precedence
+        if _x_overlap_ratio(a, b) >= 0.20:
+            ay_mid = 0.5 * (a[1] + a[3])
+            by_mid = 0.5 * (b[1] + b[3])
+            if a[1] < b[1] and ay_mid < by_mid:
+                return -1
+            if b[1] < a[1] and by_mid < ay_mid:
+                return 1
+
+        # 3. Side-by-side column left-to-right precedence (strictly disjoint X, overlapping Y)
+        y_ov = min(a[3], b[3]) - max(a[1], b[1])
+        if y_ov > 0.0:
+            if a[2] <= b[0] + 12.0:
+                return -1
+            if b[2] <= a[0] + 12.0:
+                return 1
+
+        return 0
 
     result = list(ordered)
     for u in unordered:
         ub = _valid_bbox(u)
         uid = u.get("block_id")
-        insert_at: int | None = None
+        n = len(result)
 
         if ub is not None:
-            uy1, uy_mid = ub[1], 0.5 * (ub[1] + ub[3])
-            last_col_above: int | None = None
-            for idx, cur in enumerate(result):
+            # Compute pairwise relation between each existing block `cur` and `u`:
+            # rel[i] == -1 means `cur` must precede `u` (violated if inserted at pos <= i)
+            # rel[i] == +1 means `u` must precede `cur` (violated if inserted at pos > i)
+            rels: list[int] = []
+            for cur in result:
                 cb = _valid_bbox(cur)
-                if cb is None:
-                    continue
-                if _x_overlap_ratio(ub, cb) >= 0.25:
-                    cy1, cy_mid = cb[1], 0.5 * (cb[1] + cb[3])
-                    if uy1 < cy1 and uy_mid < cy_mid:
+                rels.append(_geom_relation(cb, ub) if cb is not None else 0)
+
+            best_pos = n
+            best_key: tuple[int, int, int] | None = None
+            for pos in range(n + 1):
+                geom_viol = 0
+                id_viol = 0
+                for idx, r in enumerate(rels):
+                    if idx < pos:
+                        if r == 1:
+                            geom_viol += 1
+                    else:
+                        if r == -1:
+                            geom_viol += 1
+                    if isinstance(uid, int):
+                        cid = result[idx].get("block_id")
+                        if isinstance(cid, int):
+                            if idx < pos and cid > uid:
+                                id_viol += 1
+                            elif idx >= pos and cid < uid:
+                                id_viol += 1
+                key = (geom_viol, id_viol, pos)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_pos = pos
+            result.insert(best_pos, u)
+        else:
+            insert_at = n
+            if isinstance(uid, int):
+                for idx, cur in enumerate(result):
+                    cid = cur.get("block_id")
+                    if isinstance(cid, int) and cid > uid:
                         insert_at = idx
                         break
-                    last_col_above = idx
-            if insert_at is None and last_col_above is not None:
-                insert_at = last_col_above + 1
-
-        if insert_at is None and isinstance(uid, int):
-            for idx, cur in enumerate(result):
-                cid = cur.get("block_id")
-                if isinstance(cid, int) and cid > uid:
-                    insert_at = idx
-                    break
-
-        if insert_at is None:
-            result.append(u)
-        else:
             result.insert(insert_at, u)
 
     return result
+
+
+def _fix_multicolumn_zigzag(
+    res_list: list[dict[str, Any]],
+    page_w: float | None = None,
+    page_h: float | None = None,
+) -> list[dict[str, Any]]:
+    """Repair fragmented multi-column reading order (e.g. `L1, L2, R1, R2, L3, R3` -> `L1, L2, L3, R1, R2, R3`).
+
+    Operates generally across arbitrary N-column regions separated by clean vertical gutters:
+    - Splits the page into macro horizontal bands across large vertical whitespace gaps.
+    - Within each band, splits around blocks that horizontally bridge side-by-side column gutters.
+    - Only reorders a contiguous sub-slice when columns are genuinely interleaved (`transitions > K - 1`)
+      AND vertical column flow is already established (`max_run >= 2`), preserving row-by-row
+      borderless key-value tables (`[0, 1, 0, 1, ...]`).
+    """
+    n = len(res_list)
+    if n < 4:
+        return list(res_list)
+
+    bboxes = [_valid_bbox(b) for b in res_list]
+    valid = [bb for bb in bboxes if bb is not None]
+    if len(valid) < 4:
+        return list(res_list)
+
+    pw = float(page_w) if page_w and float(page_w) > 0 else max(bb[2] for bb in valid)
+    ph = float(page_h) if page_h and float(page_h) > 0 else max(bb[3] for bb in valid)
+    heights = sorted(max(1.0, bb[3] - bb[1]) for bb in valid)
+    median_h = heights[len(heights) // 2]
+
+    min_gutter = max(20.0, 0.025 * pw)
+    macro_y_gap = max(2.5 * median_h, 0.04 * ph)
+
+    # 1. Partition into macro horizontal bands across large clean vertical whitespace gaps
+    band_starts = [0]
+    for i in range(1, n):
+        left_bbs = [bboxes[k] for k in range(band_starts[-1], i) if bboxes[k] is not None]
+        right_bbs = [bboxes[k] for k in range(i, n) if bboxes[k] is not None]
+        if left_bbs and right_bbs:
+            max_top_y2 = max(bb[3] for bb in left_bbs)
+            min_bot_y1 = min(bb[1] for bb in right_bbs)
+            if min_bot_y1 - max_top_y2 >= macro_y_gap:
+                band_starts.append(i)
+    band_starts.append(n)
+
+    items = list(res_list)
+
+    def _reorder_subslice(s: int, e: int) -> None:
+        if e - s < 4:
+            return
+        sub_bbs = [bboxes[k] for k in range(s, e)]
+        if any(bb is None for bb in sub_bbs):
+            return
+        typed_bbs = [bb for bb in sub_bbs if bb is not None]
+
+        # Project X-intervals and merge clusters separated by < min_gutter
+        intervals = sorted((bb[0], bb[2]) for bb in typed_bbs)
+        clusters: list[list[float]] = [[intervals[0][0], intervals[0][1]]]
+        for x1, x2 in intervals[1:]:
+            if x1 <= clusters[-1][1] + min_gutter:
+                clusters[-1][1] = max(clusters[-1][1], x2)
+            else:
+                clusters.append([x1, x2])
+        if len(clusters) < 2:
+            return
+
+        def _col_of(bb: tuple[float, float, float, float]) -> int:
+            cx = 0.5 * (bb[0] + bb[2])
+            for c_idx, (cx1, cx2) in enumerate(clusters):
+                if cx1 - 1.0 <= cx <= cx2 + 1.0:
+                    return c_idx
+            return min(range(len(clusters)), key=lambda idx: abs(cx - 0.5 * (clusters[idx][0] + clusters[idx][1])))
+
+        cols = [_col_of(bb) for bb in typed_bbs]
+
+        # Trim leading/trailing blocks that sit completely above or below all other columns
+        a, b = 0, len(cols)
+        while a < b:
+            c0 = cols[a]
+            other_y1 = [typed_bbs[k][1] for k in range(a + 1, b) if cols[k] != c0]
+            if other_y1 and typed_bbs[a][3] < min(other_y1):
+                a += 1
+            else:
+                break
+        while b > a:
+            cl = cols[b - 1]
+            other_y2 = [typed_bbs[k][3] for k in range(a, b - 1) if cols[k] != cl]
+            if other_y2 and typed_bbs[b - 1][1] > max(other_y2):
+                b -= 1
+            else:
+                break
+
+        if b - a < 4:
+            return
+
+        active_cols = cols[a:b]
+        distinct_cols = set(active_cols)
+        if len(distinct_cols) < 2:
+            return
+
+        transitions = sum(1 for k in range(1, len(active_cols)) if active_cols[k] != active_cols[k - 1])
+        if transitions <= len(distinct_cols) - 1:
+            return
+
+        # Require at least one consecutive vertical run >= 2 so strict [0, 1, 0, 1] key-value rows stay row-by-row
+        max_run = 1
+        cur_run = 1
+        for k in range(1, len(active_cols)):
+            if active_cols[k] == active_cols[k - 1]:
+                cur_run += 1
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                cur_run = 1
+        if max_run < 2:
+            return
+
+        # Stable group by column index (left-to-right), preserving within-column order
+        abs_a, abs_b = s + a, s + b
+        grouped = sorted(range(abs_a, abs_b), key=lambda idx: (cols[idx - s], idx))
+        items[abs_a:abs_b] = [items[idx] for idx in grouped]
+        bboxes[abs_a:abs_b] = [bboxes[idx] for idx in grouped]
+
+    # 2. Within each macro band, find side-by-side gutters and split around bridging blocks
+    for b_idx in range(len(band_starts) - 1):
+        bs, be = band_starts[b_idx], band_starts[b_idx + 1]
+        if be - bs < 4:
+            continue
+
+        gutters: list[tuple[float, float]] = []
+        for i in range(bs, be):
+            bi = bboxes[i]
+            if bi is None:
+                continue
+            for j in range(i + 1, be):
+                bj = bboxes[j]
+                if bj is None:
+                    continue
+                if min(bi[3], bj[3]) - max(bi[1], bj[1]) <= 0.0:
+                    continue
+                if bi[2] + min_gutter <= bj[0]:
+                    gutters.append((bi[2], bj[0]))
+                elif bj[2] + min_gutter <= bi[0]:
+                    gutters.append((bj[2], bi[0]))
+
+        if not gutters:
+            continue
+
+        # Identify blocks in this band that horizontally bridge any side-by-side gutter
+        seg_start = bs
+        for k in range(bs, be):
+            bk = bboxes[k]
+            is_bridge = bk is None or any(bk[0] < gx1 - 2.0 and bk[2] > gx2 + 2.0 for gx1, gx2 in gutters)
+            if is_bridge:
+                _reorder_subslice(seg_start, k)
+                seg_start = k + 1
+        _reorder_subslice(seg_start, be)
+
+    return items
 
 
 def _fix_local_heading_order(res_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -488,7 +748,7 @@ def from_paddle(
 
     blocks: list[dict[str, Any]] = []
     pages_meta: list[dict[str, Any]] = []
-    heading_path: list[str] = [sheet_name] if sheet_name else []
+    heading_path: list[str] = [_normalize_text(sheet_name)] if sheet_name else []
     order = 0
     sheet_prefix = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', sheet_name)}_" if sheet_name else ""
 
@@ -502,11 +762,15 @@ def from_paddle(
             orig_w, orig_h = (page_h, page_w) if angle in (90, 270) else (page_w, page_h)
             pages_meta.append({"page_no": page_no, "width": orig_w, "height": orig_h})
             res_list = _fix_local_heading_order(
-                _merge_paddle_reading_order(page.get("parsing_res_list") or [])
+                _fix_multicolumn_zigzag(
+                    _merge_paddle_reading_order(page.get("parsing_res_list") or []),
+                    page_w=page_w,
+                    page_h=page_h,
+                )
             )
             for blk in res_list:
                 lbl = (blk.get("block_label") or "text").strip()
-                content = (blk.get("block_content") or "").strip()
+                content = _normalize_text((blk.get("block_content") or "").strip())
                 raw_bbox = blk.get("block_bbox")
                 prov = {
                     "page_no": page_no,
@@ -538,7 +802,7 @@ def from_paddle(
                         "image_path": None,
                     }, prov))
                 elif lbl in ("display_formula", "inline_formula"):
-                    latex = content.strip("$").strip()
+                    latex = sanitize_latex(content)
                     order += 1
                     blocks.append(_make_block(order, "formula", heading_path, "", {"latex": latex, "display": lbl == "display_formula"}, prov))
                 elif lbl == "algorithm":
