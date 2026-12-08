@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from statistics import median
 
@@ -22,6 +23,14 @@ _CALLOUT_HEADING = re.compile(
 _LIST = re.compile(r"^(?:[•●・▪◦‣]\s*|[-+*]\s+|\d+[.)]\s*(?=[^\d\s]))")
 _HEADING = re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s+|^第\d+[章節]|^\(\d+\)")
 _SECTION_ID = re.compile(r"\b[A-Z]{2,}\d{4,}\b")
+_NUMBERING = (
+    (re.compile(r"^第\s*[0-9一二三四五六七八九十百千]+\s*([章節条款編部項])"), None),
+    (re.compile(r"^(\d+(?:\.\d+)*)(?:[.)]\s*|\s+)(?=\S)"), "decimal"),
+    (re.compile(r"^\(\d+\)"), "paren"),
+    (re.compile(r"^[IVX]+[.)]\s"), "roman"),
+    (re.compile(r"^[A-Z][.)]\s"), "letter"),
+)
+_CIRCLED = re.compile(r"^[①-⑳㉑-㉟]")
 _TERMINAL = (".", "。", "!", "?", "！", "？", ":", "：")
 _MEDIA = {"figure", "chart", "table"}
 _TEXT_FURNITURE = {"text", "page_header", "page_footer"}
@@ -29,13 +38,72 @@ FORMULA_LAYOUTS = {"formula", "equation", "interline_equation", "equation_block"
 _TAG_WRAPPERS = (("(", ")"), ("（", "）"), ("[", "]"), ("［", "］"))
 
 
+def _numbering(text: str) -> tuple[str, int] | None:
+    if _CIRCLED.match(text):
+        return "circled", 1
+    text = unicodedata.normalize("NFKC", text).strip()
+    for pattern, scheme in _NUMBERING:
+        if match := pattern.match(text):
+            if scheme == "decimal":
+                return scheme, match[1].count(".") + 1
+            return scheme or match[1], 1
+    return None
+
+
+def _line_height(element: Element) -> float:
+    if not element.bbox:
+        return 0.0
+    x0, y0, x1, y1 = element.bbox
+    return min(x1 - x0, y1 - y0) / (element.text.count("\n") + 1)
+
+
+def _size_ranks(sizes: list[float], limit: int = 4) -> dict[float, int]:
+    ranks: dict[float, int] = {}
+    anchor, rank = None, 0
+    for size in sorted(set(sizes), reverse=True):
+        if anchor is None:
+            anchor = size
+        elif size < 0.9 * anchor and rank < limit - 1:
+            anchor, rank = size, rank + 1
+        ranks[size] = rank
+    return ranks
+
+
+# Numbering schemes nest by typical line height, then first appearance; unnumbered headings follow height clusters.
+def assign_heading_levels(headings: list[Element]) -> None:
+    schemes = [_numbering(element.text) for element in headings]
+    sizes = [_line_height(element) for element in headings]
+    ranks = _size_ranks(sizes)
+    depths: dict[str, int] = {}
+    heights: dict[str, list[int]] = defaultdict(list)
+    for scheme, size in zip(schemes, sizes, strict=True):
+        if scheme:
+            depths[scheme[0]] = max(depths.get(scheme[0], 0), scheme[1])
+            heights[scheme[0]].append(ranks[size])
+    order = sorted(depths, key=lambda name: median(heights[name]))
+    offsets, total = {}, 0
+    for name in order:
+        offsets[name], total = total, total + depths[name]
+    numbered: dict[int, list[int]] = defaultdict(list)
+    for element, scheme, size in zip(headings, schemes, sizes, strict=True):
+        if scheme and element.type != "title":
+            numbered[ranks[size]].append(offsets[scheme[0]] + scheme[1])
+    for element, scheme, size in zip(headings, schemes, sizes, strict=True):
+        if element.type == "title":
+            level = 0
+        elif scheme:
+            level = offsets[scheme[0]] + scheme[1]
+        elif numbered[rank := ranks[size]]:
+            level = min(numbered[rank])
+        else:
+            level = 1 + sum(
+                depths[name] for name in order if median(heights[name]) < rank
+            )
+        element.metadata["heading_level"] = min(level, 6)
+
+
 def classify_text(elements: list[Element]) -> None:
-    fonts = [
-        element.metadata["font_size"]
-        for element in elements
-        if element.type == "text" and "font_size" in element.metadata
-    ]
-    body_font = median(fonts) if fonts else 0.0
+    headings = []
     for element in elements:
         text = element.text
         if element.type in ("section_header", "title") and (
@@ -55,16 +123,9 @@ def classify_text(elements: list[Element]) -> None:
             element.type = "list_item"
             element.text = normalize_list(text)
         elif element.type in ("section_header", "title"):
-            numbered = _HEADING.match(text)
-            if element.type == "title":
-                level = 0
-            elif numbered:
-                level = (numbered[1] or "").count(".") + 1
-            else:
-                font = element.metadata.get("font_size", 0)
-                level = 1 if font > 1.35 * body_font or not font else 2
-            element.metadata["heading_level"] = min(level, 6)
             element.text = re.sub(r"^<([^<>]+)>$", r"＜\1＞", text)
+            headings.append(element)
+    assign_heading_levels(headings)
 
 
 def tag_furniture(elements: list[Element], pages: dict[int, dict]) -> None:

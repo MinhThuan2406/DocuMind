@@ -12,6 +12,7 @@ from PIL import Image
 
 from pdf._test_pdf import TestPdfBuilder as PdfBuilder
 from src.adapters.pdf import PdfAdapter
+from src.adapters.pdf_postprocess import assign_heading_levels, order_elements
 from src.adapters.vlm import (
     DEFAULT_VLM_PROFILE,
     DetectorVlmRunner,
@@ -32,7 +33,7 @@ from src.adapters.vlm import (
 )
 from src.adapters.vlm.base import pixel_crop
 from src.adapters.vlm_content import parse_latex, parse_table
-from src.models import validate_ir_contract
+from src.models import Element, validate_ir_contract
 
 
 def _mock_client(handler):
@@ -964,3 +965,34 @@ def test_filter_figure_noise_and_dollar_formula_number(tmp_path: Path):
     formulas = [e for e in ir.elements if e.type == "formula"]
     assert len(formulas) == 1
     assert formulas[0].metadata["latex"] == r"a + b = c \tag{2.1}"
+
+
+def test_heading_levels_nest_numbering_schemes_across_the_document():
+    def heading(text, top, height, kind="section_header"):
+        return Element(
+            id="",
+            type=kind,
+            reading_order=0,
+            text=text,
+            page=1,
+            bbox=[50.0, top, 500.0, top + height],
+        )
+
+    headings = [
+        heading("普通保険約款", 10, 30, "title"),
+        heading("ご契約のしおり", 50, 20),
+        heading("第1条（用語の定義）", 80, 14),
+        heading("第1章　総則", 110, 20),
+        heading("第1条（用語の定義）", 140, 14),
+        heading("（1）保険金額", 170, 12),
+        heading("第2章　補償", 200, 20),
+        heading("① 対象", 260, 12),
+    ]
+    assign_heading_levels(headings)
+    levels = [element.metadata["heading_level"] for element in headings]
+    assert levels == [0, 1, 2, 1, 2, 3, 1, 4]
+    outline = order_elements(headings)
+    parents = {item["title"]: item["parent_id"] for item in outline}
+    ids = {item["title"]: item["id"] for item in outline}
+    assert parents["（1）保険金額"] == ids["第1条（用語の定義）"]
+    assert parents["第2章　補償"] == ids["普通保険約款"]
