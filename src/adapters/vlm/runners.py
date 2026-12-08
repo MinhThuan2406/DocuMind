@@ -758,6 +758,19 @@ class _PaddleLayoutDetector:
         return self.detect_pages([image])[0][0]
 
     def detect_pages(self, images: Sequence[Image.Image]) -> list[DetectedPage]:
+        pages = self._predict(images)
+        self._split_figures(images, pages)
+        return [
+            (
+                _order_paddle_boxes(
+                    data["boxes"], image.width, image.height, self._threshold
+                ),
+                data.get("warp_params"),
+            )
+            for image, data in zip(images, pages, strict=True)
+        ]
+
+    def _predict(self, images: Sequence[Image.Image]) -> list[dict]:
         bgrs = [self._np.asarray(image)[:, :, ::-1] for image in images]
         batch = {"batch_size": len(bgrs)} if len(bgrs) > 1 else {}
         results = self._model.predict(
@@ -766,18 +779,109 @@ class _PaddleLayoutDetector:
             **batch,
             **self._options,
         )
-        pages = []
-        for image, result in zip(images, results, strict=True):
-            data = result.json.get("res", result.json)
-            pages.append(
-                (
-                    _order_paddle_boxes(
-                        data["boxes"], image.width, image.height, self._threshold
-                    ),
-                    data.get("warp_params"),
-                )
-            )
+        pages = [result.json.get("res", result.json) for result in results]
+        for data in pages:
+            data["boxes"] = _absorb_into_charts(data["boxes"])
         return pages
+
+    # Detectors merge a table into a neighbouring figure; a confident table in a re-detected crop splits it.
+    def _split_figures(
+        self, images: Sequence[Image.Image], pages: Sequence[dict]
+    ) -> None:
+        jobs = []
+        for image, data in zip(images, pages, strict=True):
+            for box in data["boxes"]:
+                x0, y0, x1, y1 = box["coordinate"]
+                region = (
+                    max(0, round(x0)),
+                    max(0, round(y0)),
+                    min(image.width, round(x1)),
+                    min(image.height, round(y1)),
+                )
+                if (
+                    box["label"] in _FIGURES
+                    and _area(region) >= _FIGURE_SCAN_AREA * image.width * image.height
+                ):
+                    jobs.append((box, region, image.crop(region)))
+        if not jobs:
+            return
+        crops = [crop for *_, crop in jobs]
+        found = [
+            inner
+            for start in range(0, len(crops), len(images))
+            for inner in self._predict(crops[start : start + len(images)])
+        ]
+        splits = {}
+        for (box, region, _crop), inner in zip(jobs, found, strict=True):
+            if any(
+                item["label"] == "table"
+                and item["score"] >= _NESTED_TABLE_SCORE
+                and _area(item["coordinate"]) <= _NESTED_TABLE_SHARE * _area(region)
+                for item in inner["boxes"]
+            ):
+                splits[id(box)] = _placed(inner["boxes"], region[:2], box.get("order"))
+        for data in pages:
+            data["boxes"] = [
+                item for box in data["boxes"] for item in splits.get(id(box), [box])
+            ]
+
+
+_FIGURES = frozenset({"chart", "image"})
+_FIGURE_SCAN_AREA = 0.1
+_NESTED_TABLE_SCORE = 0.5
+_NESTED_TABLE_SHARE = 0.8
+
+
+# Charts absorb the boxes they contain, except a table detected more confidently, which is cut out.
+def _absorb_into_charts(boxes: Sequence[dict]) -> list[dict]:
+    charts = [box for box in boxes if box["label"] == "chart"]
+    kept, cuts = [], []
+    for box in boxes:
+        hosts = [
+            chart
+            for chart in charts
+            if chart is not box
+            and _covered(box["coordinate"], chart["coordinate"]) >= 0.9
+        ]
+        if not hosts:
+            kept.append(box)
+        elif box["label"] == "table" and all(
+            box["score"] > chart["score"] for chart in hosts
+        ):
+            kept.append(box)
+            cuts.extend((chart, box["coordinate"]) for chart in hosts)
+    for chart, (rx0, ry0, rx1, ry1) in cuts:
+        x0, y0, x1, y1 = chart["coordinate"]
+        if rx1 - rx0 >= 0.9 * (x1 - x0):
+            y0, y1 = (ry1, y1) if ry0 + ry1 < y0 + y1 else (y0, ry0)
+        elif ry1 - ry0 >= 0.9 * (y1 - y0):
+            x0, x1 = (rx1, x1) if rx0 + rx1 < x0 + x1 else (x0, rx0)
+        else:
+            continue
+        chart.update(coordinate=[x0, y0, x1, y1], polygon_points=None, quad=None)
+    return kept
+
+
+def _placed(
+    boxes: Sequence[dict], origin: Sequence[int], order: float | None
+) -> list[dict]:
+    dx, dy = origin
+    ranked = sorted(
+        boxes, key=lambda box: (box.get("order") is None, box.get("order") or 0)
+    )
+    placed = []
+    for rank, box in enumerate(ranked, 1):
+        x0, y0, x1, y1 = box["coordinate"]
+        moved = {
+            **box,
+            "coordinate": [x0 + dx, y0 + dy, x1 + dx, y1 + dy],
+            "order": None if order is None else order + rank / (len(ranked) + 1),
+        }
+        for key in ("polygon_points", "quad"):
+            if box.get(key) is not None:
+                moved[key] = [[px + dx, py + dy] for px, py in box[key]]
+        placed.append(moved)
+    return placed
 
 
 def _order_paddle_boxes(

@@ -394,7 +394,7 @@ def test_paddle_detector_keeps_list_slots_and_drops_inline_formulas(monkeypatch)
             assert image.shape == (800, 600, 3)
             assert (
                 options["layout_nms"]
-                and options["layout_merge_bboxes_mode"][3] == "large"
+                and options["layout_merge_bboxes_mode"][3] == "union"
             )
             return [SimpleNamespace(json={"res": {"boxes": boxes}})]
 
@@ -410,6 +410,62 @@ def test_paddle_detector_keeps_list_slots_and_drops_inline_formulas(monkeypatch)
         "table",
         "text",
     ]
+
+
+def test_paddle_detector_recovers_tables_merged_into_figures(monkeypatch):
+    def box(label, coordinate, score, order):
+        return {
+            "label": label,
+            "score": score,
+            "coordinate": coordinate,
+            "order": order,
+        }
+
+    page = [
+        box("chart", [50, 100, 550, 500], 0.4, 1),
+        box("table", [55, 105, 550, 250], 0.7, 2),
+        box("text", [60, 300, 200, 320], 0.9, 3),
+        box("image", [50, 550, 550, 780], 0.9, 4),
+    ]
+    crop = [
+        box("table", [10, 10, 300, 200], 0.8, 2),
+        box("chart", [310, 10, 490, 200], 0.9, 1),
+    ]
+    whole = [box("table", [0, 0, 500, 230], 0.9, 1)]
+    crops = []
+
+    class LayoutDetection:
+        def __init__(self, model_name):
+            pass
+
+        def predict(self, images, threshold, **options):
+            results = []
+            for image in images if isinstance(images, list) else [images]:
+                size = image.shape[:2]
+                if size != (800, 600):
+                    crops.append(size)
+                found = (
+                    page if size == (800, 600) else boxes if size == (230, 500) else []
+                )
+                results.append(
+                    SimpleNamespace(json={"res": {"boxes": [dict(b) for b in found]}})
+                )
+            return results
+
+    monkeypatch.setitem(
+        sys.modules, "paddleocr", SimpleNamespace(LayoutDetection=LayoutDetection)
+    )
+    runner = create_vlm_runner("paddleocr_vl_18", "http://mock.local/v1")
+    boxes = crop
+    blocks = runner._detect([Image.new("RGB", (600, 800), "white")])[0][0]
+    assert crops == [(250, 500), (230, 500)]
+    assert [block.label for block in blocks] == ["chart", "table", "chart", "table"]
+    assert blocks[0].bbox[1] == pytest.approx(250 / 800)
+    assert blocks[3].bbox[:2] == pytest.approx((60 / 600, 560 / 800))
+
+    boxes = whole
+    blocks = runner._detect([Image.new("RGB", (600, 800), "white")])[0][0]
+    assert [block.label for block in blocks] == ["chart", "table", "image"]
 
 
 def test_detector_runner_rejects_unknown_detector():
