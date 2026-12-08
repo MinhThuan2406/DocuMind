@@ -49,9 +49,21 @@ def _normalize_text(text: str, *, join_lines: bool = False) -> str:
     return "".join(parts).strip()
 
 
+def _with_refs(text: str, refs: list | None) -> str:
+    for start, end, label in sorted(refs or (), reverse=True):
+        text = f"{text[:start]}[^{label}]{text[end:]}"
+    return text
+
+
+def _footnote(note: dict) -> str:
+    text = _normalize_text(note["text"], join_lines=True)
+    return f"[^{note['id']}]: " + text.replace("\n", "\n    ") if note["id"] else text
+
+
 def _cell_text(cell: TableCell) -> str:
     resolved = cell.metadata.get("resolved_text", cell.text)
-    return _normalize_text(resolved if isinstance(resolved, str) else cell.text)
+    text = resolved if isinstance(resolved, str) else cell.text
+    return _normalize_text(_with_refs(text, cell.metadata.get("footnote_refs")))
 
 
 def _gfm_cell(text: str) -> str:
@@ -184,7 +196,12 @@ def _element_block(
     if kind == "formula" and metadata.get("latex"):
         return f"$$\n{metadata['latex']}\n$$"
 
-    text = _normalize_text(element.text, join_lines=kind == "text")
+    if metadata.get("footnotes"):
+        return "\n\n".join(_footnote(note) for note in metadata["footnotes"])
+    text = _normalize_text(
+        _with_refs(element.text, metadata.get("footnote_refs")),
+        join_lines=kind == "text",
+    )
     if kind in _HEADINGS:
         text = " ".join(text.split()).translate(str.maketrans("<>", "＜＞"))
         if not text:

@@ -12,7 +12,11 @@ from PIL import Image
 
 from pdf._test_pdf import TestPdfBuilder as PdfBuilder
 from src.adapters.pdf import PdfAdapter
-from src.adapters.pdf_postprocess import assign_heading_levels, order_elements
+from src.adapters.pdf_postprocess import (
+    assign_heading_levels,
+    link_footnotes,
+    order_elements,
+)
 from src.adapters.vlm import (
     DEFAULT_VLM_PROFILE,
     DetectorVlmRunner,
@@ -33,7 +37,9 @@ from src.adapters.vlm import (
 )
 from src.adapters.vlm.base import pixel_crop
 from src.adapters.vlm_content import parse_latex, parse_table
+from src.markdown import _element_block
 from src.models import Element, validate_ir_contract
+from src.models.ir import Table, TableCell
 
 
 def _mock_client(handler):
@@ -1053,3 +1059,66 @@ def test_heading_levels_nest_numbering_schemes_across_the_document():
     ids = {item["title"]: item["id"] for item in outline}
     assert parents["（1）保険金額"] == ids["第1条（用語の定義）"]
     assert parents["第2章　補償"] == ids["普通保険約款"]
+
+
+def test_footnotes_link_markers_to_notes_on_the_same_or_next_page():
+    def element(kind, text, page, table_id=None):
+        return Element(
+            id="", type=kind, reading_order=0, text=text, page=page, table_id=table_id
+        )
+
+    tables = {
+        "t1": Table(
+            id="t1",
+            num_rows=1,
+            num_cols=1,
+            cells=[TableCell(row=0, col=0, text="上限※1")],
+        )
+    }
+    elements = [
+        element("text", "責任を負います（注１）。期間(注2)とします。", 1),
+        element("text", "(注1) 第一回保険料を含みます。\n(注2) 応当日とします。", 1),
+        element(
+            "text",
+            r"Results¹ by Smith$^{\dagger}$ and Lee\(^{a}\) cover 5 m² of \(x^{*}\) land*.",
+            2,
+        ),
+        element(
+            "footnote",
+            "¹ First note.\n† Equal contribution.\n\\(^{a}\\) Physics.\n* Corresponding.",
+            2,
+        ),
+        element("table", "", 3, "t1"),
+        element("text", "金額※1は別です。", 3),
+        element("text", "※1 翌ページの注記。", 4),
+        element("text", "未定義(注3)のまま。", 4),
+    ]
+    link_footnotes(elements, tables)
+    blocks = [_element_block(item, tables, {}, set()) for item in elements]
+    assert blocks[0] == "責任を負います[^1]。期間[^2]とします。"
+    assert (
+        blocks[1]
+        == "[^1]: (注1) 第一回保険料を含みます。\n\n[^2]: (注2) 応当日とします。"
+    )
+    assert (
+        blocks[2]
+        == r"Results[^3] by Smith[^4] and Lee[^5] cover 5 m2 of \(x^{*}\) land[^6]."
+    )
+    assert blocks[3] == (
+        "[^3]: 1 First note.\n\n[^4]: † Equal contribution.\n\n"
+        "[^5]: \\(^{a}\\) Physics.\n\n[^6]: * Corresponding."
+    )
+    assert "| 上限[^7] |" in blocks[4]
+    assert blocks[5] == "金額[^7]は別です。"
+    assert blocks[6] == "[^7]: ※1 翌ページの注記。"
+    assert blocks[7] == "未定義(注3)のまま。"
+    assert [item.type for item in elements] == [
+        "text",
+        "footnote",
+        "text",
+        "footnote",
+        "table",
+        "text",
+        "footnote",
+        "text",
+    ]

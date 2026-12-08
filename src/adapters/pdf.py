@@ -32,6 +32,7 @@ from src.adapters.pdf_postprocess import (
     absorb_table_figures,
     classify_text,
     filter_figure_noise,
+    link_footnotes,
     link_media,
     link_tables,
     merge_formula_numbers,
@@ -753,6 +754,7 @@ class PdfAdapter(BaseDocumentAdapter):
             metadata["outline"] = order_elements(elements)
             link_tables(elements, tables)
             link_media(elements, tables)
+            link_footnotes(elements, tables)
             non_technical = {
                 number
                 for number, info in all_pages.items()

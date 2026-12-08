@@ -526,6 +526,116 @@ def link_media(elements: list[Element], tables: dict[str, Table]) -> None:
             )
 
 
+_SUPERSCRIPT = r"[0-9]{1,3}|[a-z]|\*{1,3}|\\ast|\\dagger|\\ddagger|[†‡§¶]"
+_NOTE_MARK = (
+    r"[(（]注\s*([0-9０-９]{0,3})[)）]"
+    r"|([※*＊][0-9０-９]{1,3})"
+    rf"|(?<![0-9m])(?:\$|\\\()\s*\{{?\}}?\^\{{?\s*({_SUPERSCRIPT})\s*\}}?\s*(?:\$|\\\))"
+    r"|(?<![0-9m])([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})"
+    r"|([†‡§¶])"
+)
+_NOTE_REF = re.compile(
+    rf"{_NOTE_MARK}|(?<=[^\s\d*])(\*{{1,3}})(?![\w*])|\$[^$\n]+\$|\\\(.+?\\\)"
+)
+_NOTE_DEF = re.compile(
+    rf"^[ \t]*(?:{_NOTE_MARK}|(\*{{1,3}})(?=\s)|([0-9]{{1,3}})(?=\s))", re.MULTILINE
+)
+_LATEX_MARKS = {r"\ast": "*", r"\dagger": "†", r"\ddagger": "‡"}
+_NOTE_HOSTS = {"footnote", "text", "list_item"}
+_REF_HOSTS = {"text", "list_item", "section_header", "title", "caption", "callout"}
+
+
+# Other LaTeX spans match without a group so markers inside formulas are skipped.
+def _note_key(match: re.Match[str]) -> str | None:
+    groups = match.groups()
+    if groups[0] is not None:
+        return "注" + unicodedata.normalize("NFKC", groups[0])
+    value = next((group for group in groups[1:] if group is not None), None)
+    return value and unicodedata.normalize("NFKC", _LATEX_MARKS.get(value, value))
+
+
+# Split a note block at line-start markers; bare stars and digits only mark notes in footnote blocks.
+def _note_segments(element: Element) -> list[dict]:
+    text, kind = element.text, element.type
+    marks = []
+    for match in _NOTE_DEF.finditer(text):
+        star, digits = match.groups()[-2:]
+        if (star or digits) and kind != "footnote":
+            continue
+        if digits and marks and _note_key(marks[-1]) != str(int(digits) - 1):
+            continue
+        marks.append(match)
+    if not marks or text[: marks[0].start()].strip():
+        return []
+    bounds = [match.start() for match in marks] + [len(text)]
+    return [
+        {"key": _note_key(match), "id": None, "text": text[start:end].strip()}
+        for match, start, end in zip(marks, bounds, bounds[1:], strict=False)
+    ]
+
+
+# A sole note takes every marker; otherwise the next note within a page wins, then an earlier one on the page.
+def _note_target(
+    targets: list[tuple[int, int, dict]], page: int, index: int
+) -> tuple[int, int, dict] | None:
+    if len(targets) == 1:
+        return targets[0]
+    following = (item for item in targets if item[1] > index and item[0] <= page + 1)
+    preceding = [item for item in targets if item[0] == page and item[1] < index]
+    return next(following, preceding[-1] if preceding else None)
+
+
+# Bind note markers in body text and table cells to the note text on the same or next page.
+def link_footnotes(elements: list[Element], tables: dict[str, Table]) -> None:
+    body = [
+        element
+        for element in elements
+        if element.type not in ("page_header", "page_footer")
+        and not element.metadata.get("is_running_furniture")
+    ]
+    notes: dict[str, list[tuple[int, int, dict]]] = defaultdict(list)
+    hosts: dict[int, tuple[Element, list[dict]]] = {}
+    for index, element in enumerate(body):
+        if element.type in _NOTE_HOSTS and (segments := _note_segments(element)):
+            hosts[index] = (element, segments)
+            for segment in segments:
+                notes[segment["key"]].append((element.page or 0, index, segment))
+    labels = 0
+    for index, element in enumerate(body):
+        if index in hosts:
+            continue
+        holders = (
+            [(element.metadata, element.text)] if element.type in _REF_HOSTS else []
+        )
+        if element.table_id in tables:
+            holders += [
+                (cell.metadata, resolved)
+                for cell in tables[element.table_id].cells
+                if isinstance(
+                    resolved := cell.metadata.get("resolved_text", cell.text), str
+                )
+            ]
+        page = element.page or 0
+        for metadata, text in holders:
+            for match in _NOTE_REF.finditer(text):
+                target = _note_target(notes.get(_note_key(match), []), page, index)
+                if target is None:
+                    continue
+                segment = target[2]
+                if segment["id"] is None:
+                    labels += 1
+                    segment["id"] = str(labels)
+                metadata.setdefault("footnote_refs", []).append(
+                    [match.start(), match.end(), segment["id"]]
+                )
+    for element, segments in hosts.values():
+        if any(segment["id"] for segment in segments):
+            element.type = "footnote"
+            element.metadata["footnotes"] = [
+                {"id": segment["id"], "text": segment["text"]} for segment in segments
+            ]
+
+
 def nearby_labels(figure: Element, candidates: list[Element]) -> list[str]:
     x0, y0, x1, y1 = figure.bbox
     expanded = (x0 - 12, y0 - 12, x1 + 12, y1 + 12)
