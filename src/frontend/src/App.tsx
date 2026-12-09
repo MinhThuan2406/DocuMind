@@ -121,10 +121,6 @@ export function App() {
           <span>›</span>
           <span className="capitalize text-[#171717]">{activeTab}</span>
         </div>
-        <span className="text-[11px] text-[#777777]">
-          {documents.length} document(s)
-          {hasProcessing ? " · Processing..." : ""}
-        </span>
       </div>
 
       {/* Main Content */}

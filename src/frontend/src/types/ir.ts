@@ -304,6 +304,10 @@ export interface UnifiedDocumentJSON {
     red_flags?: string[];
   };
   pages: UnifiedPage[];
+  pdf_meta?: {
+    mtime: number;
+    pages: UnifiedPage[];
+  };
   blocks: UnifiedBlock[];
 }
 

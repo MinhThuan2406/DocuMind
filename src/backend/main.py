@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -51,6 +52,8 @@ app.mount("/files", StaticFiles(directory=str(OUTPUTS_DIR)), name="files")
 _MAX_WORKERS = max(1, int(os.getenv("DOCUMIND_MAX_WORKERS", "1") or "1"))
 _executor = ThreadPoolExecutor(max_workers=_MAX_WORKERS)
 _lock = threading.Lock()
+_pdfium_lock = threading.Lock()
+_PAGE_CACHE_ROOT = Path(tempfile.gettempdir()) / "documind_page_cache"
 _MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+(\"[^\"]*\"))?\)")
 
 
@@ -112,22 +115,44 @@ def _find_output_source(out_dir: Path, doc_id: str, saved_input: str | None = No
     return pdf_cand if pdf_cand.is_file() else None
 
 
+def _read_source_file_from_json(out_dir: Path, doc_id: str) -> str | None:
+    jp = out_dir / f"{doc_id}.json"
+    if not jp.is_file():
+        return None
+    try:
+        doc_meta = (json.loads(jp.read_text(encoding="utf-8")).get("document") or {})
+        sf = doc_meta.get("source_file")
+        return str(sf) if sf else None
+    except Exception:
+        return None
+
+
 def _sync_registry() -> dict[str, dict[str, Any]]:
     """Merge registry with any pre-existing parsed folders in `data/outputs/runs/`."""
     with _lock:
         reg = _load_registry()
         changed = False
         for child in sorted(OUTPUTS_DIR.iterdir()):
-            if not child.is_dir() or child.name.startswith("_") or child.name in reg:
+            if not child.is_dir() or child.name.startswith("_"):
+                continue
+            if child.name in reg:
+                # Backfill missing extension on existing entries (e.g. full-dirty XLSX)
+                cur_fn = str(reg[child.name].get("filename") or "")
+                if "." not in cur_fn:
+                    sf = _read_source_file_from_json(child, child.name)
+                    if sf and "." in sf:
+                        reg[child.name]["filename"] = sf
+                        changed = True
                 continue
             has_output = any((child / f"{child.name}{ext}").exists() for ext in (".preview.md", ".index.md", ".json"))
             if not has_output:
                 continue
             inp = _find_output_source(child, child.name)
+            source_name = inp.name if inp else (_read_source_file_from_json(child, child.name) or child.name)
             mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc).isoformat()
             reg[child.name] = {
                 "doc_id": child.name,
-                "filename": inp.name if inp else child.name,
+                "filename": source_name,
                 "saved_input": inp.name if inp else None,
                 "status": "done",
                 "stage": "done",
@@ -332,6 +357,29 @@ def get_index(doc_id: str) -> dict[str, str]:
     return {"doc_id": doc_id, "content": path.read_text(encoding="utf-8")}
 
 
+def _read_pdf_pages_meta(pdf_path: Path) -> tuple[int, list[dict[str, Any]]]:
+    """Read `(mtime_ns, [{page_no, width, height}, ...])` from a PDF without rendering."""
+    import pypdfium2 as pdfium
+
+    mtime_ns = pdf_path.stat().st_mtime_ns
+    pages_meta: list[dict[str, Any]] = []
+    with _pdfium_lock:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            for idx in range(len(doc)):
+                pw, ph = doc[idx].get_size()
+                pages_meta.append(
+                    {
+                        "page_no": idx + 1,
+                        "width": round(float(pw)),
+                        "height": round(float(ph)),
+                    }
+                )
+        finally:
+            doc.close()
+    return mtime_ns, pages_meta
+
+
 @app.get("/api/documents/{doc_id}/json")
 def get_unified_json(doc_id: str, request: Request) -> dict[str, Any]:
     _get_ready_doc(doc_id)
@@ -346,6 +394,15 @@ def get_unified_json(doc_id: str, request: Request) -> dict[str, Any]:
             "preview": _rewrite_preview_images(raw_preview, doc_id, base_url) if raw_preview else "",
             "index": render_block(blk, mode="index"),
         }
+    try:
+        pdf_path = _resolve_pdf_path(doc_id)
+        mtime_ns, pdf_pages = _read_pdf_pages_meta(pdf_path)
+        data["pdf_meta"] = {"mtime": mtime_ns, "pages": pdf_pages}
+        doc_meta = data.setdefault("document", {})
+        if not doc_meta.get("num_pages") and pdf_pages:
+            doc_meta["num_pages"] = len(pdf_pages)
+    except HTTPException:
+        pass
     return data
 
 
@@ -367,225 +424,52 @@ def _resolve_pdf_path(doc_id: str) -> Path:
 
 @app.get("/api/documents/{doc_id}/pdf-bytes")
 def get_pdf_bytes(doc_id: str) -> FileResponse:
-    """Serve PDF as octet-stream for pdf.js viewer so browser download managers (e.g. IDM) do not hijack it with 204."""
-    return FileResponse(_resolve_pdf_path(doc_id), media_type="application/octet-stream")
-
-
-@app.get("/api/documents/{doc_id}/pages/{page_no}")
-def get_pdf_page_image(doc_id: str, page_no: int, scale: float = 2.0) -> FileResponse:
-    """Render a PDF page to PNG via pypdfium2 (Chromium PDFium) with on-disk cache for 100% CJK/CCITT/JBIG2 fidelity."""
-    import pypdfium2 as pdfium
-
-    if page_no < 1:
-        raise HTTPException(status_code=400, detail="page_no must be >= 1")
-    clamped_scale = max(0.5, min(3.0, float(scale)))
-    pdf_path = _resolve_pdf_path(doc_id)
-
-    cache_dir = OUTPUTS_DIR / doc_id / "_pages"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = cache_dir / f"p{page_no:04d}_{int(round(clamped_scale * 100))}.png"
-
-    if not cache_path.exists():
-        doc = pdfium.PdfDocument(str(pdf_path))
-        try:
-            if page_no > len(doc):
-                raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(doc)})")
-            pil_img = doc[page_no - 1].render(scale=clamped_scale).to_pil()
-            tmp_path = cache_path.with_suffix(".tmp.png")
-            pil_img.save(tmp_path, format="PNG")
-            tmp_path.replace(cache_path)
-        finally:
-            doc.close()
-
+    """Serve PDF as octet-stream so browser download managers (e.g. IDM) do not hijack it with 204."""
     return FileResponse(
-        cache_path,
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=3600"},
+        _resolve_pdf_path(doc_id),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "public, max-age=86400"},
     )
 
 
-def _resolve_xlsx_path(doc_id: str) -> Path:
-    rec = _sync_registry().get(doc_id)
-    if not rec:
-        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
-    out_xlsx = OUTPUTS_DIR / doc_id / f"{doc_id}.xlsx"
-    if out_xlsx.exists():
-        return out_xlsx
-    raise HTTPException(status_code=404, detail=f"XLSX source not available for '{doc_id}'")
-
-
-def _resolve_sheet_pdf(doc_id: str, sheet_name: str) -> Path | None:
-    out_dir = OUTPUTS_DIR / doc_id
-    if not out_dir.exists():
-        return None
-    safe_sheet = re.sub(r'[<>:"/\\|?*]+', "_", sheet_name).strip()
-    for candidate in (
-        out_dir / f"{doc_id}__{sheet_name}.pdf",
-        out_dir / f"{doc_id}__{safe_sheet}.pdf",
-    ):
-        if candidate.exists():
-            return candidate
-    return None
-
-
-@app.get("/api/documents/{doc_id}/sheets")
-def get_xlsx_sheets(doc_id: str) -> dict[str, Any]:
-    """Return hybrid preview data for an XLSX workbook: Excel grid for clean sheets, PDF metadata for dirty sheets."""
-    import openpyxl
-    import pypdfium2 as pdfium
-
-    xlsx_path = _resolve_xlsx_path(doc_id)
-    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
-    out_dir = OUTPUTS_DIR / doc_id
-
-    # Preserve exact original sheet order from unified JSON (includes both clean & dirty sheets),
-    # then append any remaining sheets from the workbook or `<doc_id>__<sheet>.pdf` files.
-    ordered_names: list[str] = []
-    seen_names: set[str] = set()
-    unified_path = out_dir / f"{doc_id}.json"
-    if unified_path.exists():
-        try:
-            udoc = json.loads(unified_path.read_text(encoding="utf-8"))
-            for blk in udoc.get("blocks") or []:
-                hp = blk.get("heading_path") or []
-                cand = (hp[0] if hp else "") or ""
-                if cand and cand not in seen_names:
-                    seen_names.add(cand)
-                    ordered_names.append(cand)
-        except Exception:
-            pass
-    for sname in wb.sheetnames:
-        if sname not in seen_names:
-            seen_names.add(sname)
-            ordered_names.append(sname)
-    prefix = f"{doc_id}__"
-    for pdf_f in sorted(out_dir.glob(f"{prefix}*.pdf")):
-        sname = pdf_f.stem[len(prefix):]
-        if sname and sname not in seen_names:
-            seen_names.add(sname)
-            ordered_names.append(sname)
-
-    sheets_out: list[dict[str, Any]] = []
-    max_rows_cap = 200
-    max_cols_cap = 50
-
-    try:
-        for sname in ordered_names:
-            sheet_pdf = _resolve_sheet_pdf(doc_id, sname)
-            if sheet_pdf is not None:
-                pdf_doc = pdfium.PdfDocument(str(sheet_pdf))
-                try:
-                    pages_meta: list[dict[str, Any]] = []
-                    for idx in range(len(pdf_doc)):
-                        pw, ph = pdf_doc[idx].get_size()
-                        pages_meta.append(
-                            {
-                                "page_no": idx + 1,
-                                "width": round(pw * 2),
-                                "height": round(ph * 2),
-                            }
-                        )
-                finally:
-                    pdf_doc.close()
-
-                # Prefer exact Paddle page width/height from sheet JSON if present
-                sheet_json = sheet_pdf.with_suffix(".json")
-                if sheet_json.exists():
-                    try:
-                        raw_pages = json.loads(sheet_json.read_text(encoding="utf-8"))
-                        if isinstance(raw_pages, list):
-                            for idx, rp in enumerate(raw_pages):
-                                res = rp.get("res") if isinstance(rp, dict) and isinstance(rp.get("res"), dict) else rp
-                                if isinstance(res, dict) and idx < len(pages_meta):
-                                    if res.get("width") and res.get("height"):
-                                        pages_meta[idx]["width"] = res["width"]
-                                        pages_meta[idx]["height"] = res["height"]
-                    except Exception:
-                        pass
-
-                sheets_out.append(
-                    {
-                        "name": sname,
-                        "mode": "pdf",
-                        "pdf_url": f"/files/{quote(doc_id)}/{quote(sheet_pdf.name)}",
-                        "pages": pages_meta,
-                    }
-                )
-            elif sname in wb.sheetnames:
-                ws = wb[sname]
-                total_rows = ws.max_row or 0
-                total_cols = ws.max_column or 0
-                n_rows = min(total_rows, max_rows_cap)
-                n_cols = min(total_cols, max_cols_cap)
-                rows: list[list[str]] = []
-                for r in range(1, n_rows + 1):
-                    row_vals: list[str] = []
-                    for c in range(1, n_cols + 1):
-                        val = ws.cell(row=r, column=c).value
-                        row_vals.append("" if val is None else str(val))
-                    rows.append(row_vals)
-
-                merges: list[dict[str, int]] = []
-                for rng in ws.merged_cells.ranges:
-                    if rng.min_row <= n_rows and rng.min_col <= n_cols:
-                        merges.append(
-                            {
-                                "row": rng.min_row - 1,
-                                "col": rng.min_col - 1,
-                                "rowspan": min(rng.max_row, n_rows) - rng.min_row + 1,
-                                "colspan": min(rng.max_col, n_cols) - rng.min_col + 1,
-                            }
-                        )
-
-                sheets_out.append(
-                    {
-                        "name": sname,
-                        "mode": "grid",
-                        "rows": rows,
-                        "merges": merges,
-                        "total_rows": total_rows,
-                        "total_cols": total_cols,
-                    }
-                )
-    finally:
-        wb.close()
-
-    return {"doc_id": doc_id, "sheets": sheets_out}
-
-
-@app.get("/api/documents/{doc_id}/sheets/{sheet_name}/pages/{page_no}")
-def get_xlsx_sheet_page_image(doc_id: str, sheet_name: str, page_no: int, scale: float = 2.0) -> FileResponse:
-    """Render a dirty XLSX sheet's PDF page to PNG via pypdfium2 with on-disk cache."""
+@app.get("/api/documents/{doc_id}/pages/{page_no}")
+def get_pdf_page_image(
+    doc_id: str,
+    page_no: int,
+    scale: float = 1.5,
+    v: str | None = None,  # noqa: ARG001 - cache-busting query param
+) -> FileResponse:
+    """Render a PDF page to WebP via pypdfium2 (Chromium PDFium) cached in `/tmp` (zero files in `data/`)."""
     import pypdfium2 as pdfium
 
     if page_no < 1:
         raise HTTPException(status_code=400, detail="page_no must be >= 1")
-    sheet_pdf = _resolve_sheet_pdf(doc_id, sheet_name)
-    if sheet_pdf is None:
-        raise HTTPException(status_code=404, detail=f"PDF not available for sheet '{sheet_name}'")
+    clamped_scale = max(0.5, min(2.5, float(scale)))
+    pdf_path = _resolve_pdf_path(doc_id)
+    mtime_ns = pdf_path.stat().st_mtime_ns
 
-    clamped_scale = max(0.5, min(3.0, float(scale)))
-    safe_sheet = re.sub(r"[^A-Za-z0-9_-]+", "_", sheet_name).strip("_") or "sheet"
-    cache_dir = OUTPUTS_DIR / doc_id / "_pages"
+    cache_dir = _PAGE_CACHE_ROOT / doc_id / str(mtime_ns)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = cache_dir / f"sheet_{safe_sheet}_p{page_no:04d}_{int(round(clamped_scale * 100))}.png"
+    cache_path = cache_dir / f"p{page_no:04d}_{int(round(clamped_scale * 100))}.webp"
 
     if not cache_path.exists():
-        doc = pdfium.PdfDocument(str(sheet_pdf))
-        try:
-            if page_no > len(doc):
-                raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(doc)})")
-            pil_img = doc[page_no - 1].render(scale=clamped_scale).to_pil()
-            tmp_path = cache_path.with_suffix(".tmp.png")
-            pil_img.save(tmp_path, format="PNG")
-            tmp_path.replace(cache_path)
-        finally:
-            doc.close()
+        with _pdfium_lock:
+            if not cache_path.exists():
+                doc = pdfium.PdfDocument(str(pdf_path))
+                try:
+                    if page_no > len(doc):
+                        raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(doc)})")
+                    pil_img = doc[page_no - 1].render(scale=clamped_scale).to_pil()
+                    tmp_path = cache_path.with_suffix(".tmp.webp")
+                    pil_img.save(tmp_path, format="WEBP", quality=85, method=4)
+                    tmp_path.replace(cache_path)
+                finally:
+                    doc.close()
 
     return FileResponse(
         cache_path,
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=3600"},
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
     )
 
 

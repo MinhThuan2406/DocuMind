@@ -1,6 +1,4 @@
 import {
-  ChevronLeft,
-  ChevronRight,
   Copy,
   Download,
   FileCode2,
@@ -9,16 +7,59 @@ import {
   Image as ImageIcon,
   Search,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { api } from "../api/client";
 import type { DocumentRecord, UnifiedBlock, UnifiedDocumentJSON } from "../types/ir";
-import { DocxPreviewViewer } from "./DocxPreviewViewer";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import { PdfBboxViewer } from "./PdfBboxViewer";
 import { StatusPill } from "./StatusPill";
 import { UnifiedDocumentViewer } from "./unified-viewer/UnifiedDocumentViewer";
-import { XlsxSheetViewer } from "./XlsxSheetViewer";
+
+interface BlockCardProps {
+  block: UnifiedBlock;
+  mdText: string;
+  isSelected: boolean;
+  onClick: (block: UnifiedBlock) => void;
+}
+
+const MemoBlockCard = memo(function MemoBlockCard({
+  block,
+  mdText,
+  isSelected,
+  onClick,
+}: BlockCardProps) {
+  const isExcluded = block.include_in_markdown === false;
+  const pageNo = block.provenance?.page_no;
+  return (
+    <div
+      id={`md-block-${block.id}`}
+      onClick={() => onClick(block)}
+      className={`cursor-pointer rounded-lg border p-2.5 text-xs transition-all ${
+        isSelected
+          ? "border-[#7b35d8] bg-[#f3ecfc]/50 ring-1 ring-[#7b35d8]"
+          : isExcluded
+            ? "border-dashed border-[#dcdcdc] bg-[#f7f7f8]/70 opacity-75 hover:opacity-100"
+            : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
+      }`}
+    >
+      <div className="mb-1 flex items-center justify-between text-[10px] text-[#777777]">
+        <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide">
+          <span>
+            {block.type}
+            {pageNo ? ` · p.${pageNo}` : ""}
+          </span>
+          {isExcluded && (
+            <span className="rounded bg-[#e7e7e7] px-1 py-0.2 text-[9px] font-medium normal-case text-[#555555]">
+              excluded from MD
+            </span>
+          )}
+        </span>
+        <span className="font-mono text-[10px]">{block.id}</span>
+      </div>
+      <MarkdownRenderer content={mdText} />
+    </div>
+  );
+});
 
 interface ParsingReviewViewProps {
   documents: DocumentRecord[];
@@ -59,7 +100,7 @@ export function ParsingReviewView({
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>("markdown");
   const [mdMode, setMdMode] = useState<MarkdownMode>("preview");
-  const [mdView, setMdView] = useState<MarkdownView>("blocks");
+  const [mdView, setMdView] = useState<MarkdownView>("full");
   const [fullMdCache, setFullMdCache] = useState<{
     docId: string;
     preview?: string;
@@ -69,28 +110,8 @@ export function ParsingReviewView({
   const [copiedMd, setCopiedMd] = useState(false);
   const [showExcluded, setShowExcluded] = useState(false);
   const [activePage, setActivePage] = useState(1);
-  const [activeSheet, setActiveSheet] = useState<string | null>(null);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
   const [jsonSearch, setJsonSearch] = useState("");
-  const [useUnifiedViewer, setUseUnifiedViewer] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem("documind:experimental:unified-viewer") !== "false";
-    } catch {
-      return true;
-    }
-  });
-
-  const toggleUnifiedViewer = () => {
-    setUseUnifiedViewer((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem("documind:experimental:unified-viewer", String(next));
-      } catch {
-        // Ignore storage errors
-      }
-      return next;
-    });
-  };
 
   const filteredDocs = useMemo(() => {
     return documents.filter((d) => {
@@ -125,7 +146,6 @@ export function ParsingReviewView({
     let cancelled = false;
     setError(null);
     setActivePage(1);
-    setActiveSheet(null);
     setHighlightedBlockId(null);
 
     const cached = payloadCacheRef.current[effectiveDocId];
@@ -197,22 +217,21 @@ export function ParsingReviewView({
     };
   }, [activeTab, mdView, mdMode, effectiveDocId, currentDocStatus, fullMdCache]);
 
-  const handleClickBlock = (block: UnifiedBlock) => {
-    const targetSheet = block.heading_path?.[0];
-    if (targetSheet) setActiveSheet(targetSheet);
+  const handleClickBlock = useCallback((block: UnifiedBlock) => {
     const targetPage = block.provenance?.page_no ?? 1;
     setActivePage(targetPage);
     setHighlightedBlockId(block.id);
-  };
+  }, []);
 
-  const handleSelectCanvasBlock = (block: UnifiedBlock) => {
+  const handleSelectCanvasBlock = useCallback((block: UnifiedBlock) => {
     setHighlightedBlockId(block.id);
     setActiveTab("markdown");
-    setTimeout(() => {
+    setMdView("blocks");
+    window.setTimeout(() => {
       const el = document.getElementById(`md-block-${block.id}`);
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 50);
-  };
+    }, 60);
+  }, []);
 
   const excludedCount = useMemo(() => {
     if (!payload?.blocks) return 0;
@@ -229,6 +248,21 @@ export function ParsingReviewView({
       return content.trim().length > 0;
     });
   }, [payload, mdMode, showExcluded]);
+
+  const handleSelectPage = useCallback(
+    (pageNo: number) => {
+      const match = visibleBlocks.find((b) => b.provenance?.page_no === pageNo);
+      if (!match) return;
+      setHighlightedBlockId(match.id);
+      setActiveTab("markdown");
+      setMdView("blocks");
+      window.setTimeout(() => {
+        const el = document.getElementById(`md-block-${match.id}`);
+        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 60);
+    },
+    [visibleBlocks],
+  );
 
   const fullMdContent = useMemo(() => {
     if (effectiveDocId && fullMdCache?.docId === effectiveDocId && fullMdCache[mdMode] !== undefined) {
@@ -364,8 +398,11 @@ export function ParsingReviewView({
                         {getExt(doc.filename)}
                       </span>
                     </div>
-                    <p className="mt-1.5 truncate text-xs font-medium text-[#171717]">
-                      {doc.filename}
+                    <p
+                      title={doc.filename}
+                      className="mt-1.5 truncate text-xs font-medium text-[#171717]"
+                    >
+                      {doc.filename.replace(/\.[^.]+$/, "")}
                     </p>
                     {doc.metrics?.total_latency_ms !== undefined && (
                       <p className="mt-0.5 text-[11px] text-[#777777]">
@@ -395,79 +432,22 @@ export function ParsingReviewView({
             <div className="flex h-full items-center justify-center bg-[#f7f7f8] p-6 text-xs text-[#d93645]">
               {error}
             </div>
-          ) : currentDoc && (useUnifiedViewer || (payload && !loading)) ? (
-            useUnifiedViewer ? (
-              <UnifiedDocumentViewer
-                docId={currentDoc.doc_id}
-                filename={currentDoc.filename}
-                pdfUrl={currentDoc.pdf_url}
-                sourceUrl={currentDoc.source_url}
-                pages={payload?.pages ?? []}
-                numPages={payload?.document?.num_pages}
-                blocks={visibleBlocks}
-                activePage={activePage}
-                onPageChange={setActivePage}
-                activeSheet={activeSheet}
-                onSheetChange={setActiveSheet}
-                highlightedBlockId={highlightedBlockId}
-                onSelectBlock={handleSelectCanvasBlock}
-                isLoading={loading || !payload}
-                headerRightExtra={
-                  <button
-                    type="button"
-                    onClick={toggleUnifiedViewer}
-                    className="rounded border border-[#7b35d8]/30 bg-[#f3ecfc] px-2 py-1 text-[10px] font-medium text-[#7b35d8] hover:bg-[#eadcfc]"
-                    title="Experimental Unified Viewer (click to switch back to Classic)"
-                  >
-                    Unified (Beta)
-                  </button>
-                }
-              />
-            ) : (
-              <div className="relative h-full w-full">
-                <button
-                  type="button"
-                  onClick={toggleUnifiedViewer}
-                  className="absolute top-2 right-2 z-30 rounded border border-[#e7e7e7] bg-white/90 px-2 py-1 text-[10px] font-medium text-[#555555] shadow-xs backdrop-blur-xs hover:bg-[#f7f7f8] hover:text-[#171717]"
-                  title="Switch to Experimental Unified Viewer"
-                >
-                  Classic · Try Unified
-                </button>
-                {!currentDoc.pdf_url && getExt(currentDoc.filename) === "xlsx" ? (
-                  <XlsxSheetViewer
-                    docId={currentDoc.doc_id}
-                    filename={currentDoc.filename}
-                    sourceUrl={currentDoc.source_url}
-                    blocks={visibleBlocks}
-                    activeSheet={activeSheet}
-                    onSheetChange={setActiveSheet}
-                    activePage={activePage}
-                    onPageChange={setActivePage}
-                    highlightedBlockId={highlightedBlockId}
-                    onSelectBlock={handleSelectCanvasBlock}
-                  />
-                ) : !currentDoc.pdf_url && getExt(currentDoc.filename) === "docx" ? (
-                  <DocxPreviewViewer
-                    filename={currentDoc.filename}
-                    sourceUrl={currentDoc.source_url}
-                  />
-                ) : (
-                  <PdfBboxViewer
-                    docId={currentDoc.doc_id}
-                    pdfUrl={currentDoc.pdf_url}
-                    sourceUrl={currentDoc.source_url}
-                    filename={currentDoc.filename}
-                    pages={payload?.pages ?? []}
-                    numPages={payload?.document?.num_pages}
-                    blocks={visibleBlocks}
-                    activePage={activePage}
-                    onPageChange={setActivePage}
-                    highlightedBlockId={highlightedBlockId}
-                    onSelectBlock={handleSelectCanvasBlock}
-                  />
-                )}
-              </div>
-            )
+          ) : currentDoc ? (
+            <UnifiedDocumentViewer
+              docId={currentDoc.doc_id}
+              filename={currentDoc.filename}
+              pdfUrl={currentDoc.pdf_url}
+              sourceUrl={currentDoc.source_url}
+              pages={payload?.pages ?? []}
+              pdfMeta={payload?.pdf_meta}
+              numPages={payload?.document?.num_pages}
+              blocks={visibleBlocks}
+              activePage={activePage}
+              highlightedBlockId={highlightedBlockId}
+              onSelectBlock={handleSelectCanvasBlock}
+              onSelectPage={handleSelectPage}
+              isLoading={loading || !payload}
+            />
           ) : loading ? (
             <div className="flex h-full items-center justify-center bg-[#f7f7f8] text-xs text-[#777777]">
               Loading document & unified JSON...
@@ -498,34 +478,6 @@ export function ParsingReviewView({
                     />
                   )}
                 </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    aria-label="Previous document"
-                    disabled={currentDocIndex <= 0}
-                    onClick={() =>
-                      currentDocIndex > 0 &&
-                      onSelectDoc(filteredDocs[currentDocIndex - 1].doc_id)
-                    }
-                    className="rounded border border-[#e7e7e7] p-1 text-[#171717] hover:bg-[#f7f7f8] disabled:opacity-40"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Next document"
-                    disabled={
-                      currentDocIndex < 0 || currentDocIndex >= filteredDocs.length - 1
-                    }
-                    onClick={() =>
-                      currentDocIndex < filteredDocs.length - 1 &&
-                      onSelectDoc(filteredDocs[currentDocIndex + 1].doc_id)
-                    }
-                    className="rounded border border-[#e7e7e7] p-1 text-[#171717] hover:bg-[#f7f7f8] disabled:opacity-40"
-                  >
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
               </div>
 
               {/* Pill Tabs */}
@@ -535,8 +487,8 @@ export function ParsingReviewView({
                     [
                       { id: "markdown", label: "Markdown", icon: FileText },
                       { id: "json", label: "JSON", icon: FileCode2 },
-                      { id: "diagrams", label: "Diagrams", icon: GitBranch },
-                      { id: "assets", label: "Assets", icon: ImageIcon },
+                      { id: "diagrams", label: "Recovery", icon: GitBranch },
+                      { id: "assets", label: "Images", icon: ImageIcon },
                     ] as const
                   ).map(({ id, label, icon: Icon }) => {
                     const active = activeTab === id;
@@ -563,8 +515,8 @@ export function ParsingReviewView({
                     <div className="inline-flex rounded-md border border-[#e7e7e7] bg-[#f7f7f8] p-0.5 text-[11px]">
                       {(
                         [
-                          { id: "blocks", label: "Blocks" },
                           { id: "full", label: "View" },
+                          { id: "blocks", label: "Blocks" },
                           { id: "raw", label: "Markdown" },
                         ] as const
                       ).map(({ id, label }) => (
@@ -668,41 +620,18 @@ export function ParsingReviewView({
                       )}
                     </div>
                     {visibleBlocks.map((block) => {
-                      const isSelected = block.id === highlightedBlockId;
                       const isExcluded = block.include_in_markdown === false;
                       const mdText = isExcluded
                         ? (block.text ?? "")
                         : (block.markdown?.[mdMode] ?? block.text ?? "");
-                      const pageNo = block.provenance?.page_no;
                       return (
-                        <div
+                        <MemoBlockCard
                           key={block.id}
-                          id={`md-block-${block.id}`}
-                          onClick={() => handleClickBlock(block)}
-                          className={`cursor-pointer rounded-lg border p-2.5 text-xs transition-all ${
-                            isSelected
-                              ? "border-[#7b35d8] bg-[#f3ecfc]/50 ring-1 ring-[#7b35d8]"
-                              : isExcluded
-                                ? "border-dashed border-[#dcdcdc] bg-[#f7f7f8]/70 opacity-75 hover:opacity-100"
-                                : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
-                          }`}
-                        >
-                          <div className="mb-1 flex items-center justify-between text-[10px] text-[#777777]">
-                            <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide">
-                              <span>
-                                {block.type}
-                                {pageNo ? ` · p.${pageNo}` : ""}
-                              </span>
-                              {isExcluded && (
-                                <span className="rounded bg-[#e7e7e7] px-1 py-0.2 text-[9px] font-medium normal-case text-[#555555]">
-                                  excluded from MD
-                                </span>
-                              )}
-                            </span>
-                            <span className="font-mono text-[10px]">{block.id}</span>
-                          </div>
-                          <MarkdownRenderer content={mdText} />
-                        </div>
+                          block={block}
+                          mdText={mdText}
+                          isSelected={block.id === highlightedBlockId}
+                          onClick={handleClickBlock}
+                        />
                       );
                     })}
                   </div>
@@ -754,30 +683,36 @@ export function ParsingReviewView({
                 <div className="space-y-2.5">
                   {diagramBlocks.length === 0 ? (
                     <p className="text-xs text-[#777777]">
-                      No diagrams recovered for this document.
+                      No recovered visuals for this document.
                     </p>
                   ) : (
                     <>
-                      <h3 className="text-xs font-semibold text-[#171717]">
-                        Recovered Diagrams ({diagramBlocks.length})
-                      </h3>
-                      {diagramBlocks.map((blk) => (
-                        <div
-                          key={blk.id}
-                          onClick={() => handleClickBlock(blk)}
-                          className="cursor-pointer rounded-lg border border-[#e7e7e7] p-3 hover:border-[#7b35d8]"
-                        >
-                          <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#777777]">
-                            <span className="font-semibold uppercase text-[#171717]">
-                              {blk.type} ({blk.id})
-                            </span>
-                            {blk.provenance?.page_no && (
-                              <span>Page {blk.provenance.page_no}</span>
-                            )}
+                      {diagramBlocks.map((blk) => {
+                        const rawImg =
+                          typeof blk.payload?.image_path === "string"
+                            ? blk.payload.image_path
+                            : "";
+                        const figStem = rawImg
+                          ? (rawImg.split(/[\\/]/).pop() ?? rawImg).replace(/\.[^.]+$/, "")
+                          : blk.id;
+                        return (
+                          <div
+                            key={blk.id}
+                            onClick={() => handleClickBlock(blk)}
+                            className="cursor-pointer rounded-lg border border-[#e7e7e7] p-3 hover:border-[#7b35d8]"
+                          >
+                            <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#777777]">
+                              <span className="font-mono font-semibold text-[#171717]">
+                                {figStem}
+                              </span>
+                              {blk.provenance?.page_no && (
+                                <span>Page {blk.provenance.page_no}</span>
+                              )}
+                            </div>
+                            <MarkdownRenderer content={blk.markdown?.preview ?? ""} />
                           </div>
-                          <MarkdownRenderer content={blk.markdown?.preview ?? ""} />
-                        </div>
-                      ))}
+                        );
+                      })}
                     </>
                   )}
                 </div>
@@ -785,13 +720,10 @@ export function ParsingReviewView({
                 <div className="space-y-2.5">
                   {imageAssets.length === 0 ? (
                     <p className="text-xs text-[#777777]">
-                      No image assets extracted for this document.
+                      No images extracted for this document.
                     </p>
                   ) : (
                     <>
-                      <h3 className="text-xs font-semibold text-[#171717]">
-                        Extracted Image Assets ({imageAssets.length})
-                      </h3>
                       <div className="grid grid-cols-1 gap-3">
                         {imageAssets.map((img) => (
                           <div
@@ -799,7 +731,7 @@ export function ParsingReviewView({
                             className="overflow-hidden rounded-lg border border-[#e7e7e7] bg-[#f7f7f8]"
                           >
                             <div className="border-b border-[#e7e7e7] bg-white px-3 py-1.5 text-[11px] font-medium text-[#171717]">
-                              {img.name}
+                              {img.name.split(/[\\/]/).pop() ?? img.name}
                             </div>
                             <div className="flex justify-center p-2">
                               <img
