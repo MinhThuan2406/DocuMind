@@ -61,7 +61,7 @@ export function BboxOverlay({
               borderColor: isSelected ? "#7b35d8" : color,
               backgroundColor: isSelected ? "rgba(123, 53, 216, 0.22)" : "transparent",
             }}
-            className={`pointer-events-auto absolute rounded-xs border transition-all ${
+            className={`pointer-events-auto absolute rounded-xs border ${
               isSelected
                 ? "z-20 border-2 ring-2 ring-[#7b35d8]/40"
                 : "z-10 border-dashed opacity-55 hover:opacity-100 hover:bg-[#7b35d8]/10"

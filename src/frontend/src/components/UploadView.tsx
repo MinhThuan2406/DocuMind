@@ -159,7 +159,7 @@ export function UploadView({
               />
               <span className="font-medium">VLM Enrichment</span>
               <span className="text-[#777777]">
-                (charts, diagrams & table summaries)
+                (Figure, Table & Formula)
               </span>
             </label>
 

@@ -1,14 +1,14 @@
 import {
   Copy,
-  Download,
   FileCode2,
   FileText,
-  GitBranch,
+  Files,
   Image as ImageIcon,
   Search,
+  Sparkles,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Group, Panel, Separator } from "react-resizable-panels";
+import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { api } from "../api/client";
 import type { DocumentRecord, UnifiedBlock, UnifiedDocumentJSON } from "../types/ir";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -41,7 +41,7 @@ const MemoBlockCard = memo(function MemoBlockCard({
     <div
       id={`md-block-${block.id}`}
       onClick={() => onClick(block)}
-      className={`cursor-pointer rounded-lg border p-2.5 text-xs transition-all ${
+      className={`cursor-pointer rounded-lg border p-2.5 text-xs ${
         isSelected
           ? "border-[#7b35d8] bg-[#f3ecfc]/50 ring-1 ring-[#7b35d8]"
           : isExcluded
@@ -87,6 +87,48 @@ const MemoBlockCard = memo(function MemoBlockCard({
   );
 });
 
+const MemoRenderedBlock = memo(function MemoRenderedBlock({
+  block,
+  mdText,
+  isSelected,
+  onClick,
+}: BlockCardProps) {
+  return (
+    <div
+      id={`rendered-block-${block.id}`}
+      onClick={() => onClick(block)}
+      className={`cursor-pointer rounded px-1.5 py-0.5 ${
+        isSelected
+          ? "bg-[#f3ecfc]/70 ring-1 ring-[#7b35d8]/50"
+          : "hover:bg-[#f7f7f8]"
+      }`}
+    >
+      <MarkdownRenderer content={mdText} />
+    </div>
+  );
+});
+
+const MemoRawBlock = memo(function MemoRawBlock({
+  block,
+  mdText,
+  isSelected,
+  onClick,
+}: BlockCardProps) {
+  return (
+    <div
+      id={`raw-block-${block.id}`}
+      onClick={() => onClick(block)}
+      className={`cursor-pointer rounded px-1.5 py-0.5 ${
+        isSelected
+          ? "bg-[#f3ecfc] ring-1 ring-[#7b35d8]/50"
+          : "hover:bg-white/80"
+      }`}
+    >
+      {mdText}
+    </div>
+  );
+});
+
 interface ParsingReviewViewProps {
   documents: DocumentRecord[];
   selectedDocId: string | null;
@@ -101,16 +143,6 @@ function getExt(filename?: string | null): string {
   const name = filename ?? "";
   const idx = name.lastIndexOf(".");
   return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "file";
-}
-
-function downloadText(filename: string, text: string, mime = "text/plain;charset=utf-8") {
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 export function ParsingReviewView({
@@ -132,8 +164,18 @@ export function ParsingReviewView({
     preview?: string;
     index?: string;
   } | null>(null);
-  const [fullMdLoading, setFullMdLoading] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const rightPanelRef = usePanelRef();
+
+  const handleToggleSplit = useCallback(() => {
+    const rightSize = rightPanelRef.current?.getSize()?.asPercentage ?? 40;
+    if (rightSize <= 42) {
+      rightPanelRef.current?.resize("60%");
+    } else {
+      rightPanelRef.current?.resize("40%");
+    }
+  }, [rightPanelRef]);
   const [showExcluded, setShowExcluded] = useState(false);
   const [activePage, setActivePage] = useState(1);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
@@ -173,6 +215,8 @@ export function ParsingReviewView({
     setError(null);
     setActivePage(1);
     setHighlightedBlockId(null);
+    setMdMode("preview");
+    setMdView("full");
 
     const cached = payloadCacheRef.current[effectiveDocId];
     if (cached) {
@@ -216,7 +260,6 @@ export function ParsingReviewView({
     }
 
     let cancelled = false;
-    setFullMdLoading(true);
     const fetcher =
       mdMode === "preview"
         ? api.getDocumentPreview(effectiveDocId)
@@ -233,9 +276,6 @@ export function ParsingReviewView({
       })
       .catch(() => {
         // Fallback handled in derived fullMdContent
-      })
-      .finally(() => {
-        if (!cancelled) setFullMdLoading(false);
       });
 
     return () => {
@@ -249,15 +289,26 @@ export function ParsingReviewView({
     setHighlightedBlockId(block.id);
   }, []);
 
-  const handleSelectCanvasBlock = useCallback((block: UnifiedBlock) => {
-    setHighlightedBlockId(block.id);
+  const scrollToInspectorBlock = useCallback((blockId: string) => {
+    setHighlightedBlockId(blockId);
     setActiveTab("markdown");
-    setMdView("blocks");
-    window.setTimeout(() => {
-      const el = document.getElementById(`md-block-${block.id}`);
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 60);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const el =
+          document.getElementById(`rendered-block-${blockId}`) ??
+          document.getElementById(`md-block-${blockId}`) ??
+          document.getElementById(`raw-block-${blockId}`);
+        el?.scrollIntoView({ behavior: "auto", block: "center" });
+      });
+    });
   }, []);
+
+  const handleSelectCanvasBlock = useCallback(
+    (block: UnifiedBlock) => {
+      scrollToInspectorBlock(block.id);
+    },
+    [scrollToInspectorBlock],
+  );
 
   const excludedCount = useMemo(() => {
     if (!payload?.blocks) return 0;
@@ -279,15 +330,9 @@ export function ParsingReviewView({
     (pageNo: number) => {
       const match = visibleBlocks.find((b) => b.provenance?.page_no === pageNo);
       if (!match) return;
-      setHighlightedBlockId(match.id);
-      setActiveTab("markdown");
-      setMdView("blocks");
-      window.setTimeout(() => {
-        const el = document.getElementById(`md-block-${match.id}`);
-        el?.scrollIntoView({ behavior: "smooth", block: "center" });
-      }, 60);
+      scrollToInspectorBlock(match.id);
     },
-    [visibleBlocks],
+    [visibleBlocks, scrollToInspectorBlock],
   );
 
   const fullMdContent = useMemo(() => {
@@ -339,37 +384,25 @@ export function ParsingReviewView({
     });
   }, [payload]);
 
-  const handleDownloadMarkdown = async () => {
-    if (!currentDoc) return;
-    try {
-      const res =
-        mdMode === "preview"
-          ? await api.getDocumentPreview(currentDoc.doc_id)
-          : await api.getDocumentIndex(currentDoc.doc_id);
-      downloadText(
-        `${currentDoc.doc_id}.${mdMode}.md`,
-        res.content,
-        "text/markdown;charset=utf-8",
-      );
-    } catch {
-      const fallback = visibleBlocks
-        .map((b) => b.markdown?.[mdMode] ?? "")
-        .filter(Boolean)
-        .join("\n\n");
-      downloadText(
-        `${currentDoc.doc_id}.${mdMode}.md`,
-        fallback,
-        "text/markdown;charset=utf-8",
-      );
-    }
-  };
-
   return (
-    <div className="h-full w-full overflow-hidden">
-      <Group orientation="horizontal">
-        {/* Left column: Document Queue */}
-        <Panel defaultSize="18%" minSize="15%" maxSize="28%">
-          <div className="flex h-full flex-col border-r border-[#e7e7e7] bg-white">
+    <div className="relative flex h-full w-full overflow-hidden pl-9">
+      {/* Left Collapsible Hover Sidebar (36px collapsed rail -> 240px overlay on hover, zero layout shift) */}
+      <div
+        onMouseEnter={() => setSidebarOpen(true)}
+        onMouseLeave={() => setSidebarOpen(false)}
+        className={`absolute top-0 bottom-0 left-0 z-30 border-r border-[#e7e7e7] bg-white transition-[width] duration-150 ${
+          sidebarOpen ? "w-60 shadow-lg" : "w-9"
+        }`}
+      >
+        {!sidebarOpen ? (
+          <div className="flex h-full flex-col items-center gap-2 py-3 text-[#777777]">
+            <Files className="h-4 w-4 text-[#171717]" />
+            <span className="rounded bg-[#f3f4f6] px-1 py-0.5 text-[10px] font-semibold text-[#555555]">
+              {filteredDocs.length}
+            </span>
+          </div>
+        ) : (
+          <div className="flex h-full w-60 flex-col bg-white">
             <div className="space-y-2 border-b border-[#e7e7e7] p-3">
               <div className="relative">
                 <Search className="absolute top-2 left-2.5 h-3.5 w-3.5 text-[#777777]" />
@@ -398,6 +431,29 @@ export function ParsingReviewView({
                     ? `${currentDocIndex + 1}/${filteredDocs.length}`
                     : `0/${filteredDocs.length}`}
                 </span>
+                {activeTab === "json" && payload && (
+                  <div className="flex w-full items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={jsonSearch}
+                      onChange={(e) => setJsonSearch(e.target.value)}
+                      placeholder="Filter JSON lines..."
+                      className="flex-1 rounded-md border border-[#e7e7e7] bg-[#f7f7f8] px-2.5 py-1 text-xs focus:border-[#7b35d8] focus:bg-white focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void navigator.clipboard.writeText(
+                          JSON.stringify(payload, null, 2),
+                        )
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -448,12 +504,13 @@ export function ParsingReviewView({
               )}
             </div>
           </div>
-        </Panel>
+        )}
+      </div>
 
-        <Separator className="w-1 bg-[#e7e7e7] transition-colors hover:bg-[#7b35d8]" />
-
-        {/* Center column: PDF + Bounding Box Viewer */}
-        <Panel defaultSize="46%" minSize="30%">
+      <div className="h-full min-w-0 flex-1">
+        <Group orientation="horizontal">
+          {/* Center column: PDF + Bounding Box Viewer */}
+          <Panel defaultSize="60%" minSize="40%">
           {error ? (
             <div className="flex h-full items-center justify-center bg-[#f7f7f8] p-6 text-xs text-[#d93645]">
               {error}
@@ -485,35 +542,25 @@ export function ParsingReviewView({
           )}
         </Panel>
 
-        <Separator className="w-1 bg-[#e7e7e7] transition-colors hover:bg-[#7b35d8]" />
+        <Separator
+          onDoubleClick={handleToggleSplit}
+          title="Double-click to toggle min width between PDF & Inspector"
+          className="w-1 cursor-col-resize bg-[#e7e7e7] transition-colors hover:bg-[#7b35d8]"
+        />
 
         {/* Right column: Extraction Inspector */}
-        <Panel defaultSize="36%" minSize="24%">
+        <Panel panelRef={rightPanelRef} defaultSize="40%" minSize="40%">
           <div className="flex h-full flex-col border-l border-[#e7e7e7] bg-white">
             {/* Inspector Header */}
-            <div className="border-b border-[#e7e7e7] px-4 py-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="truncate text-sm font-semibold text-[#171717]">
-                    {currentDoc?.filename ?? "No document"}
-                  </span>
-                  {currentDoc && (
-                    <StatusPill
-                      status={currentDoc.status === "processing" ? currentDoc.stage : currentDoc.status}
-                      compact
-                    />
-                  )}
-                </div>
-              </div>
-
+            <div className="border-b border-[#e7e7e7] px-4 py-2.5">
               {/* Pill Tabs */}
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
+              <div className="flex flex-col gap-2">
+                <div className="grid w-full grid-cols-4 gap-1.5">
                   {(
                     [
                       { id: "markdown", label: "Markdown", icon: FileText },
                       { id: "json", label: "JSON", icon: FileCode2 },
-                      { id: "diagrams", label: "Recovery", icon: GitBranch },
+                      { id: "diagrams", label: "Recovery", icon: Sparkles },
                       { id: "assets", label: "Images", icon: ImageIcon },
                     ] as const
                   ).map(({ id, label, icon: Icon }) => {
@@ -523,7 +570,7 @@ export function ParsingReviewView({
                         key={id}
                         type="button"
                         onClick={() => setActiveTab(id)}
-                        className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                        className={`inline-flex w-full items-center justify-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium transition-colors ${
                           active
                             ? "bg-[#171717] text-white"
                             : "text-[#777777] hover:bg-[#f7f7f8] hover:text-[#171717]"
@@ -537,39 +584,16 @@ export function ParsingReviewView({
                 </div>
 
                 {activeTab === "markdown" && payload && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <div className="inline-flex rounded-md border border-[#e7e7e7] bg-[#f7f7f8] p-0.5 text-[11px]">
-                      {(
-                        [
-                          { id: "full", label: "View" },
-                          { id: "blocks", label: "Blocks" },
-                          { id: "raw", label: "Markdown" },
-                        ] as const
-                      ).map(({ id, label }) => (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => setMdView(id)}
-                          className={`rounded px-2 py-0.5 font-medium ${
-                            mdView === id
-                              ? "bg-white text-[#171717] shadow-2xs"
-                              : "text-[#777777] hover:text-[#171717]"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="inline-flex rounded-md border border-[#e7e7e7] bg-[#f7f7f8] p-0.5 text-[11px]">
+                  <div className="flex w-full items-center gap-1.5">
+                    <div className="grid flex-[2] grid-cols-2 rounded-md border border-[#e7e7e7] bg-[#f7f7f8] p-0.5 text-xs">
                       {(["preview", "index"] as const).map((m) => (
                         <button
                           key={m}
                           type="button"
                           onClick={() => setMdMode(m)}
-                          className={`rounded px-2 py-0.5 font-medium capitalize ${
+                          className={`rounded py-0.5 text-center font-medium capitalize transition-colors ${
                             mdMode === m
-                              ? "bg-white text-[#171717] shadow-2xs"
+                              ? "bg-[#171717] text-white"
                               : "text-[#777777] hover:text-[#171717]"
                           }`}
                         >
@@ -578,26 +602,62 @@ export function ParsingReviewView({
                       ))}
                     </div>
 
+                    <div className="grid flex-[3] grid-cols-3 rounded-md border border-[#e7e7e7] bg-[#f7f7f8] p-0.5 text-xs">
+                      {(
+                        [
+                          { id: "full", label: "Rendered" },
+                          { id: "blocks", label: "Blocks" },
+                          { id: "raw", label: "Raw" },
+                        ] as const
+                      ).map(({ id, label }) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setMdView(id)}
+                          className={`rounded py-0.5 text-center font-medium transition-colors ${
+                            mdView === id
+                              ? "bg-[#171717] text-white"
+                              : "text-[#777777] hover:text-[#171717]"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
                     {mdView !== "blocks" && (
                       <button
                         type="button"
                         onClick={handleCopyMarkdown}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2 py-1 text-[11px] text-[#171717] hover:bg-[#f7f7f8]"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
                         title="Copy full Markdown"
                       >
                         <Copy className="h-3 w-3" />
                         <span>{copiedMd ? "Copied" : "Copy"}</span>
                       </button>
                     )}
-
+                  </div>
+                )}
+                {activeTab === "json" && payload && (
+                  <div className="flex w-full items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={jsonSearch}
+                      onChange={(e) => setJsonSearch(e.target.value)}
+                      placeholder="Filter JSON lines..."
+                      className="flex-1 rounded-md border border-[#e7e7e7] bg-[#f7f7f8] px-2.5 py-1 text-xs focus:border-[#7b35d8] focus:bg-white focus:outline-none"
+                    />
                     <button
                       type="button"
-                      onClick={() => void handleDownloadMarkdown()}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2 py-1 text-[11px] text-[#171717] hover:bg-[#f7f7f8]"
-                      title={`Download ${mdMode}.md`}
+                      onClick={() =>
+                        void navigator.clipboard.writeText(
+                          JSON.stringify(payload, null, 2),
+                        )
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
                     >
-                      <Download className="h-3 w-3" />
-                      <span>.md</span>
+                      <Copy className="h-3 w-3" />
+                      <span>Copy</span>
                     </button>
                   </div>
                 )}
@@ -611,24 +671,54 @@ export function ParsingReviewView({
                   Waiting for parsed document payload...
                 </p>
               ) : activeTab === "markdown" ? (
-                mdView === "full" ? (
-                  fullMdLoading ? (
-                    <p className="text-xs text-[#777777]">Loading full {mdMode}.md...</p>
-                  ) : (
-                    <div className="rounded-lg border border-[#e7e7e7] bg-white p-4 text-xs">
-                      <MarkdownRenderer content={fullMdContent} />
-                    </div>
-                  )
-                ) : mdView === "raw" ? (
-                  fullMdLoading ? (
-                    <p className="text-xs text-[#777777]">Loading raw {mdMode}.md...</p>
-                  ) : (
-                    <pre className="max-h-[75vh] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] leading-relaxed text-[#171717]">
-                      {fullMdContent}
-                    </pre>
-                  )
-                ) : (
-                  <div className="space-y-2">
+                <>
+                  <div
+                    className={
+                      mdView === "full"
+                        ? "space-y-1 rounded-lg border border-[#e7e7e7] bg-white p-3 text-xs"
+                        : "hidden"
+                    }
+                  >
+                    {visibleBlocks.map((block) => {
+                      const mdText =
+                        block.include_in_markdown === false
+                          ? (block.text ?? "")
+                          : (block.markdown?.[mdMode] ?? block.text ?? "");
+                      return (
+                        <MemoRenderedBlock
+                          key={block.id}
+                          block={block}
+                          mdText={mdText}
+                          isSelected={block.id === highlightedBlockId}
+                          onClick={handleClickBlock}
+                        />
+                      );
+                    })}
+                  </div>
+                  <pre
+                    className={
+                      mdView === "raw"
+                        ? "max-h-[75vh] space-y-2 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] leading-relaxed text-[#171717]"
+                        : "hidden"
+                    }
+                  >
+                    {visibleBlocks.map((block) => {
+                      const mdText =
+                        block.include_in_markdown === false
+                          ? (block.text ?? "")
+                          : (block.markdown?.[mdMode] ?? block.text ?? "");
+                      return (
+                        <MemoRawBlock
+                          key={block.id}
+                          block={block}
+                          mdText={mdText}
+                          isSelected={block.id === highlightedBlockId}
+                          onClick={handleClickBlock}
+                        />
+                      );
+                    })}
+                  </pre>
+                  <div className={mdView === "blocks" ? "space-y-2" : "hidden"}>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#777777]">
                       <span>
                         Click any block to jump to its source region ({visibleBlocks.length} blocks).
@@ -661,50 +751,11 @@ export function ParsingReviewView({
                       );
                     })}
                   </div>
-                )
+                </>
               ) : activeTab === "json" ? (
-                <div className="space-y-2.5">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={jsonSearch}
-                      onChange={(e) => setJsonSearch(e.target.value)}
-                      placeholder="Filter JSON lines..."
-                      className="flex-1 rounded-md border border-[#e7e7e7] bg-[#f7f7f8] px-2.5 py-1 text-xs focus:border-[#7b35d8] focus:bg-white focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void navigator.clipboard.writeText(
-                          JSON.stringify(payload, null, 2),
-                        )
-                      }
-                      className="inline-flex items-center gap-1 rounded-md border border-[#e7e7e7] px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
-                    >
-                      <Copy className="h-3 w-3" />
-                      <span>Copy</span>
-                    </button>
-                    {currentDoc && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          downloadText(
-                            `${currentDoc.doc_id}.json`,
-                            JSON.stringify(payload, null, 2),
-                            "application/json;charset=utf-8",
-                          )
-                        }
-                        className="inline-flex items-center gap-1 rounded-md border border-[#e7e7e7] px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
-                      >
-                        <Download className="h-3 w-3" />
-                        <span>.json</span>
-                      </button>
-                    )}
-                  </div>
-                  <pre className="max-h-[70vh] overflow-auto rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] leading-relaxed text-[#171717]">
-                    {filteredJsonText}
-                  </pre>
-                </div>
+                <pre className="max-h-[75vh] overflow-auto rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] leading-relaxed text-[#171717]">
+                  {filteredJsonText}
+                </pre>
               ) : activeTab === "diagrams" ? (
                 <div className="space-y-2.5">
                   {diagramBlocks.length === 0 ? (
@@ -777,6 +828,7 @@ export function ParsingReviewView({
           </div>
         </Panel>
       </Group>
+      </div>
     </div>
   );
 }

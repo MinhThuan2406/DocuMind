@@ -266,10 +266,10 @@ export function UnifiedDocumentViewer({
   const jumpToPage = useCallback(
     (pageNo: number) => {
       const clamped = Math.max(1, Math.min(totalPages || 1, pageNo));
-      suppressObserverUntilRef.current = Date.now() + 650;
+      suppressObserverUntilRef.current = Date.now() + 200;
       setCurrentPage(clamped);
       const el = pageRefs.current[clamped];
-      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (el) el.scrollIntoView({ behavior: "auto", block: "start" });
     },
     [totalPages],
   );
@@ -285,7 +285,7 @@ export function UnifiedDocumentViewer({
     }
     requestAnimationFrame(() => {
       const bboxEl = document.getElementById(`unified-bbox-${highlightedBlockId}`);
-      if (bboxEl) bboxEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (bboxEl) bboxEl.scrollIntoView({ behavior: "auto", block: "center" });
     });
   }, [highlightedBlockId, blocks, activePage, jumpToPage]);
 

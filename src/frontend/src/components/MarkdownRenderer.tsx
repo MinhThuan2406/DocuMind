@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import Markdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
@@ -40,7 +40,9 @@ interface MarkdownRendererProps {
   content: string;
 }
 
-export function MarkdownRenderer({ content }: MarkdownRendererProps) {
+export const MarkdownRenderer = memo(function MarkdownRenderer({
+  content,
+}: MarkdownRendererProps) {
   return (
     <div className="documind-md max-w-none overflow-x-auto">
       <Markdown
@@ -71,5 +73,5 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
       </Markdown>
     </div>
   );
-}
+});
 

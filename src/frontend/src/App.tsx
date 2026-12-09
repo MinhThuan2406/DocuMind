@@ -7,12 +7,36 @@ import type { DocumentRecord } from "./types/ir";
 
 type WorkspaceTab = "upload" | "review" | "conflicts";
 
+function tabFromPath(pathname: string): WorkspaceTab {
+  const seg = pathname.replace(/^\/+|\/+$/g, "").split("/")[0]?.toLowerCase();
+  if (seg === "review") return "review";
+  if (seg === "conflicts") return "conflicts";
+  return "upload";
+}
+
 export function App() {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("upload");
+  const [activeTab, setActiveTabState] = useState<WorkspaceTab>(() => tabFromPath(window.location.pathname));
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const setActiveTab = useCallback((tab: WorkspaceTab) => {
+    setActiveTabState(tab);
+    const targetPath = `/${tab}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, "", targetPath);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setActiveTabState(tabFromPath(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    if (window.location.pathname === "/") {
+      window.history.replaceState(null, "", `/${activeTab}`);
+    }
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   const fetchDocuments = useCallback(async () => {
     try {
@@ -67,8 +91,6 @@ export function App() {
     setSelectedDocId((prev) => (prev === docId ? null : prev));
   };
 
-  const selectedDoc = documents.find((d) => d.doc_id === selectedDocId) ?? null;
-
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-white text-[#171717]">
       {/* Primary Dark Navigation Bar */}
@@ -84,9 +106,9 @@ export function App() {
           <nav className="flex items-center gap-1">
             {(
               [
-                { id: "upload", label: "Upload & Pipeline", icon: Upload },
-                { id: "review", label: "Parsing Review", icon: FileSearch },
-                { id: "conflicts", label: "Conflict Dashboard", icon: GitCompareArrows },
+                { id: "upload", label: "Upload", icon: Upload },
+                { id: "review", label: "Review", icon: FileSearch },
+                { id: "conflicts", label: "Conflicts", icon: GitCompareArrows },
               ] as const
             ).map(({ id, label, icon: Icon }) => {
               const active = activeTab === id;
@@ -109,19 +131,6 @@ export function App() {
           </nav>
         </div>
       </header>
-
-      {/* Workspace Breadcrumb Header */}
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-[#e7e7e7] bg-white px-4 text-xs">
-        <div className="flex items-center gap-1.5 text-[#777777]">
-          <span>Workspace</span>
-          <span>›</span>
-          <span className="font-medium text-[#171717]">
-            {selectedDoc?.filename ?? "All documents"}
-          </span>
-          <span>›</span>
-          <span className="capitalize text-[#171717]">{activeTab}</span>
-        </div>
-      </div>
 
       {/* Main Content */}
       <main className="flex-1 overflow-hidden">

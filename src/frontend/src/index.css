@@ -28,10 +28,20 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
+  overflow: hidden;
   background-color: var(--color-surface);
   color: var(--color-text-primary);
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Keep Mermaid's temporary offscreen SVG sandboxes on <body> from stretching layout */
+body > svg {
+  position: fixed !important;
+  left: -99999px !important;
+  top: -99999px !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
 }
 
 /* Markdown typography tailored for DocuMind review cards & full-document view */

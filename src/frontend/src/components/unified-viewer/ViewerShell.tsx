@@ -1,16 +1,13 @@
 import {
   ChevronLeft,
   ChevronRight,
-  ExternalLink,
   Eye,
   EyeOff,
   Maximize2,
-  RotateCw,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import type { ReactNode, RefObject } from "react";
-import { FileFormatIcon } from "../FileFormatIcon";
 
 export interface ViewerToolbarConfig {
   page?: {
@@ -49,9 +46,6 @@ interface ViewerShellProps {
 
 /** Unified frame providing consistent top header controls and scrollable canvas across all document viewers. */
 export function ViewerShell({
-  filename,
-  badge,
-  openUrl,
   headerSubBar,
   headerRightExtra,
   scrollRef,
@@ -59,23 +53,15 @@ export function ViewerShell({
   children,
 }: ViewerShellProps) {
   const hasToolbar = Boolean(
-    toolbar && (toolbar.page || toolbar.zoom || toolbar.rotate || toolbar.bbox),
+    toolbar && (toolbar.page || toolbar.zoom || toolbar.bbox),
   );
 
   return (
     <div className="flex h-full flex-col bg-[#f7f7f8]">
-      {/* Consistent Top Header + Integrated Controls */}
+      {/* Consistent Top Header + Centered Controls */}
       <div className="flex flex-col border-b border-[#e7e7e7] bg-white">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-2 text-xs">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <FileFormatIcon filename={filename} className="h-3.5 w-3.5" />
-            <span className="truncate font-medium text-[#171717]">{filename}</span>
-            <span className="shrink-0 rounded bg-[#f3f4f6] px-1.5 py-0.5 text-[10px] font-medium text-[#555555]">
-              {badge}
-            </span>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 px-3 py-2 text-xs">
+          <div className="flex shrink-0 flex-wrap items-center justify-center gap-1.5">
             {hasToolbar && toolbar && (
               <div className="flex items-center gap-0.5 rounded-md border border-[#e7e7e7] bg-[#f7f7f8] px-1 py-0.5 text-[11px] text-[#171717]">
                 {toolbar.page && (
@@ -148,19 +134,8 @@ export function ViewerShell({
                   </>
                 )}
 
-                {toolbar.zoom && (toolbar.rotate || toolbar.bbox) && (
+                {toolbar.zoom && toolbar.bbox && (
                   <span className="mx-0.5 h-3.5 w-px bg-[#dcdcdc]" />
-                )}
-
-                {toolbar.rotate && (
-                  <button
-                    type="button"
-                    onClick={toolbar.rotate.onRotate}
-                    className="rounded p-1 hover:bg-white"
-                    title="Rotate 90°"
-                  >
-                    <RotateCw className="h-3.5 w-3.5" />
-                  </button>
                 )}
 
                 {toolbar.bbox && (
@@ -186,19 +161,6 @@ export function ViewerShell({
             )}
 
             {headerRightExtra}
-
-            {openUrl && (
-              <a
-                href={openUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 rounded border border-[#e7e7e7] bg-white px-2 py-1 text-[11px] font-medium text-[#171717] hover:bg-[#f7f7f8]"
-                title="Open original file in new tab"
-              >
-                <span>Open</span>
-                <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
           </div>
         </div>
 
