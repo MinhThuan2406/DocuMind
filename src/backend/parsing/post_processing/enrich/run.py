@@ -12,11 +12,12 @@ import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from google import genai
 from google.genai import types
 from PIL import Image
+from pydantic import BaseModel, ValidationError
 
 from backend.parsing.post_processing.enrich.prompts import (
     IMAGE_STEP1_ANALYSIS_PROMPT,
@@ -34,17 +35,24 @@ from backend.parsing.post_processing.enrich.schema import (
     TableEnrichment,
 )
 from backend.parsing.post_processing.enrich.utils import (
-    _UsageTracker,
     _compact_table_for_enrich,
-    _resolve_api_key,
-    _resolve_model,
-    _run_coro,
     _should_enrich_formula,
-    _thinking_cfg,
     json_to_mermaid,
     xml_to_json,
 )
 from backend.parsing.post_processing.enrich.validate import extract_xml, validate_json, validate_xml
+from backend.parsing.post_processing.utils import (
+    _UsageTracker,
+    _resolve_api_key,
+    _resolve_model,
+    _run_coro,
+    _thinking_cfg,
+)
+
+
+_JSON_MAX_OUTPUT_TOKENS = 16384
+_XML_MAX_OUTPUT_TOKENS = 20480
+_T = TypeVar("_T", bound=BaseModel)
 
 
 def _create_client(api_key: str | None = None) -> genai.Client:
@@ -190,6 +198,48 @@ async def _generate_with_retry_async(
     raise last_exc  # type: ignore[misc]
 
 
+async def _generate_json_validated_async(
+    cli: genai.Client,
+    *,
+    model: str,
+    contents: list[Any],
+    schema_cls: type[_T],
+    thinking: str | None,
+    max_retries: int,
+    tracker: _UsageTracker | None = None,
+    max_output_tokens: int = _JSON_MAX_OUTPUT_TOKENS,
+) -> _T:
+    """Call Gemini with structured JSON output, capping output tokens to stop loops.
+
+    If Pydantic raises ValidationError (e.g. truncated JSON from a greedy temperature=0.0 loop),
+    automatically retry once with temperature=0.2 and thinking='low' to break the loop.
+    """
+    cfg = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=schema_cls,
+        temperature=0.0,
+        max_output_tokens=max_output_tokens,
+        thinking_config=_thinking_cfg(thinking),
+    )
+    resp = await _generate_with_retry_async(
+        cli, model=model, contents=contents, config=cfg, max_retries=max_retries, tracker=tracker
+    )
+    try:
+        return schema_cls.model_validate_json(resp.text or "")
+    except ValidationError:
+        retry_cfg = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=schema_cls,
+            temperature=0.2,
+            max_output_tokens=max_output_tokens,
+            thinking_config=_thinking_cfg("low"),
+        )
+        resp2 = await _generate_with_retry_async(
+            cli, model=model, contents=contents, config=retry_cfg, max_retries=max_retries, tracker=tracker
+        )
+        return schema_cls.model_validate_json(resp2.text or "")
+
+
 async def _enrich_text_block_async(
     prompt: str,
     body_text: str,
@@ -212,20 +262,16 @@ async def _enrich_text_block_async(
             contents.append(f"Document context: {context}")
         contents.append(body_text)
 
-        resp = await _generate_with_retry_async(
+        out = await _generate_json_validated_async(
             cli,
             model=target_model,
             contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=schema_cls,
-                temperature=0.0,
-                thinking_config=_thinking_cfg(thinking),
-            ),
+            schema_cls=schema_cls,
+            thinking=thinking,
             max_retries=max_retries,
             tracker=tracker,
         )
-        return schema_cls.model_validate_json(resp.text).model_dump()
+        return out.model_dump()
     finally:
         if owns_client:
             await cli.aio.aclose()
@@ -298,20 +344,21 @@ async def _run_step2_json_async(
     if ctx_part:
         s2_contents.append(ctx_part)
     s2_contents.extend([f"Step 1 JSON description:\n{step1_json}", pil_img])
-    s2_cfg = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=ImageEnrichment,
-        temperature=0.0,
-        thinking_config=_thinking_cfg(thinking),
+    out = await _generate_json_validated_async(
+        cli,
+        model=model,
+        contents=s2_contents,
+        schema_cls=ImageEnrichment,
+        thinking=thinking,
+        max_retries=max_retries,
+        tracker=tracker,
     )
-    r2 = await _generate_with_retry_async(cli, model=model, contents=s2_contents, config=s2_cfg, max_retries=max_retries, tracker=tracker)
-    out = ImageEnrichment.model_validate_json(r2.text)
 
     for _ in range(max(0, max_repairs)):
         issues = validate_json(out)
         if not issues:
             break
-        r3 = await _generate_with_retry_async(
+        out = await _generate_json_validated_async(
             cli,
             model=model,
             contents=[
@@ -320,11 +367,11 @@ async def _run_step2_json_async(
                 f"Previous JSON:\n{out.model_dump_json(indent=2)}",
                 pil_img,
             ],
-            config=s2_cfg,
+            schema_cls=ImageEnrichment,
+            thinking=thinking,
             max_retries=max_retries,
             tracker=tracker,
         )
-        out = ImageEnrichment.model_validate_json(r3.text)
     return out
 
 
@@ -354,20 +401,15 @@ async def enrich_image_async(
 
         # Step 1: Detailed structural analysis & routing
         s1_contents = [IMAGE_STEP1_ANALYSIS_PROMPT, ctx_part, pil_img] if ctx_part else [IMAGE_STEP1_ANALYSIS_PROMPT, pil_img]
-        r1 = await _generate_with_retry_async(
+        step1 = await _generate_json_validated_async(
             cli,
             model=m1,
             contents=s1_contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=Analysis,
-                temperature=0.0,
-                thinking_config=_thinking_cfg(step1_thinking),
-            ),
+            schema_cls=Analysis,
+            thinking=step1_thinking,
             max_retries=max_retries,
             tracker=tracker,
         )
-        step1 = Analysis.model_validate_json(r1.text)
         step1_json = step1.model_dump_json(indent=2)
 
         # Branch 1 (picture): Step 1 only -> description + extracted_text (skip Step 2)
@@ -438,7 +480,11 @@ async def enrich_image_async(
             if ctx_part:
                 s2_contents.append(ctx_part)
             s2_contents.extend([f"Step 1 JSON description:\n{step1_json}", pil_img])
-            s2_cfg = types.GenerateContentConfig(temperature=0.0, thinking_config=_thinking_cfg(step2_thinking))
+            s2_cfg = types.GenerateContentConfig(
+                temperature=0.0,
+                max_output_tokens=_XML_MAX_OUTPUT_TOKENS,
+                thinking_config=_thinking_cfg(step2_thinking),
+            )
             r2 = await _generate_with_retry_async(cli, model=m2, contents=s2_contents, config=s2_cfg, max_retries=max_retries, tracker=tracker)
             xml_str = extract_xml(r2.text)
 

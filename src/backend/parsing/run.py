@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -222,7 +223,32 @@ def parse(
     unified_json_path = doc_dir / f"{stem}.json"
     unified_json_path.write_text(json.dumps(unified, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 3. Post-parser: VLM enrichment (tables & figures) + Render both Markdown modes
+    # 3. Post-parser: Annotate (strikethrough) -> VLM enrichment -> Render both Markdown modes
+    annotate_usage: dict[str, Any] = {
+        "model": "",
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+    }
+    t0 = time.perf_counter()
+    if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
+        from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
+
+        st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
+        found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
+        if found_cnt:
+            _emit(
+                on_progress,
+                "post",
+                "annotate",
+                f"Annotated strikethrough in {found_cnt} block(s) "
+                f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
+            )
+    annotate_ms = _ms(t0)
+
     enrich_usage: dict[str, Any] = {
         "model": "",
         "calls": 0,
@@ -249,18 +275,32 @@ def parse(
     assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
     _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
 
+    total_in = annotate_usage["input_tokens"] + enrich_usage["input_tokens"]
+    total_out = annotate_usage["output_tokens"] + enrich_usage["output_tokens"]
+    total_thk = annotate_usage["thinking_tokens"] + enrich_usage["thinking_tokens"]
+    total_tok = annotate_usage["total_tokens"] + enrich_usage["total_tokens"]
+    total_cost = round(float(annotate_usage["cost_usd"]) + float(enrich_usage["cost_usd"]), 6)
+
     metrics: dict[str, Any] = {
         "total_latency_ms": _ms(t_total),
         "stages": {
             "pre": {"latency_ms": norm_ms + insp_ms},
             "core": {"latency_ms": parse_ms + unify_ms},
-            "post": {"latency_ms": enrich_ms + render_ms},
+            "post": {"latency_ms": annotate_ms + enrich_ms + render_ms},
         },
         "steps": {
             "normalize": {"latency_ms": norm_ms},
             "inspect": {"latency_ms": insp_ms},
             "parse": {"latency_ms": parse_ms},
             "unify": {"latency_ms": unify_ms},
+            "annotate": {
+                "latency_ms": annotate_ms,
+                "calls": annotate_usage["calls"],
+                "input_tokens": annotate_usage["input_tokens"],
+                "output_tokens": annotate_usage["output_tokens"],
+                "thinking_tokens": annotate_usage["thinking_tokens"],
+                "cost_usd": annotate_usage["cost_usd"],
+            },
             "enrich": {
                 "latency_ms": enrich_ms,
                 "calls": enrich_usage["calls"],
@@ -272,13 +312,13 @@ def parse(
             "render": {"latency_ms": render_ms},
         },
         "tokens": {
-            "input": enrich_usage["input_tokens"],
-            "output": enrich_usage["output_tokens"],
-            "thinking": enrich_usage["thinking_tokens"],
-            "total": enrich_usage["total_tokens"],
+            "input": total_in,
+            "output": total_out,
+            "thinking": total_thk,
+            "total": total_tok,
         },
-        "cost_usd": enrich_usage["cost_usd"],
-        "model": enrich_usage["model"] or None,
+        "cost_usd": total_cost,
+        "model": enrich_usage["model"] or annotate_usage["model"] or None,
     }
 
     return ParsePipelineResult(

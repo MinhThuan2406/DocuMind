@@ -6,13 +6,14 @@ Handles: `.docx`, `.xlsx`, `.pptx`, `.md`, `.html`.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# from backend.parsing.post_processing.annotate.strikethrough.xml import prepare_office_with_strike_markers
+from backend.parsing.post_processing.annotate.strikethrough.xml import prepare_office_with_strike_markers
 
 _converter_lock = threading.Lock()
 _converter: Any = None
@@ -66,9 +67,12 @@ def parse_with_docling(input_path: str | Path) -> DoclingParseResult:
         raise FileNotFoundError(f"Input file not found: {src}")
 
     converter = _get_converter()
-    # with prepare_office_with_strike_markers(src) as docling_src:
-    #     doc = converter.convert(str(docling_src)).document
-    doc = converter.convert(str(src)).document
+    enable_strike = os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off")
+    if enable_strike:
+        with prepare_office_with_strike_markers(src) as docling_src:
+            doc = converter.convert(str(docling_src)).document
+    else:
+        doc = converter.convert(str(src)).document
     data = doc.export_to_dict()
 
     json_path = src.parent / f"{src.stem}.json"

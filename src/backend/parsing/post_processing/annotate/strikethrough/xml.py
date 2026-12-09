@@ -8,6 +8,7 @@ Docling preserves exact strikethrough spans across paragraphs, headings, lists, 
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
@@ -82,7 +83,7 @@ def _has_strike_in_zip(src: Path) -> bool:
                 return any((b"strike" in data or b":del" in data) for data in (zf.read(t) for t in targets))
             if suffix == ".xlsx":
                 targets = [n for n in ("xl/styles.xml", "xl/sharedStrings.xml") if n in names]
-                return any(b"strike" in zf.read(t) for t in targets)
+                return any((b"strike" in data or b"diagonal" in data) for data in (zf.read(t) for t in targets))
             if suffix == ".pptx":
                 targets = [n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
                 return any(b"Strike" in zf.read(t) for t in targets)
@@ -163,7 +164,8 @@ def _inject_docx(src: Path, dst: Path) -> bool:
     return any_changed
 
 
-def _get_xlsx_strike_xf_ids(styles_bytes: bytes) -> set[str]:
+def _get_xlsx_strike_xf_ids(styles_bytes: bytes) -> tuple[set[str], set[str]]:
+    """Return `(always_strike_xfs, single_diagonal_xfs)` from `xl/styles.xml`."""
     root = ET.fromstring(styles_bytes)
     strike_fonts: set[int] = set()
     fonts_el = root.find(f"{{{_SS_NS}}}fonts")
@@ -172,14 +174,35 @@ def _get_xlsx_strike_xf_ids(styles_bytes: bytes) -> set[str]:
             if _is_enabled_strike_tag(font_el.find(f"{{{_SS_NS}}}strike")):
                 strike_fonts.add(idx)
 
-    strike_xfs: set[str] = set()
+    both_diag_borders: set[int] = set()
+    single_diag_borders: set[int] = set()
+    borders_el = root.find(f"{{{_SS_NS}}}borders")
+    if borders_el is not None:
+        for idx, b_el in enumerate(borders_el.findall(f"{{{_SS_NS}}}border")):
+            up = b_el.attrib.get("diagonalUp") in ("1", "true")
+            down = b_el.attrib.get("diagonalDown") in ("1", "true")
+            diag_child = b_el.find(f"{{{_SS_NS}}}diagonal")
+            has_diag_style = diag_child is not None and bool(diag_child.attrib.get("style"))
+            if (up and down) and (has_diag_style or diag_child is not None):
+                both_diag_borders.add(idx)
+            elif (up or down) and has_diag_style:
+                single_diag_borders.add(idx)
+
+    always_xfs: set[str] = set()
+    single_diag_xfs: set[str] = set()
     xfs_el = root.find(f"{{{_SS_NS}}}cellXfs")
-    if xfs_el is not None and strike_fonts:
+    if xfs_el is not None:
         for idx, xf_el in enumerate(xfs_el.findall(f"{{{_SS_NS}}}xf")):
             fid = xf_el.attrib.get("fontId")
-            if fid is not None and fid.isdigit() and int(fid) in strike_fonts:
-                strike_xfs.add(str(idx))
-    return strike_xfs
+            bid = xf_el.attrib.get("borderId")
+            in_font = fid is not None and fid.isdigit() and int(fid) in strike_fonts
+            in_both_diag = bid is not None and bid.isdigit() and int(bid) in both_diag_borders
+            in_single_diag = bid is not None and bid.isdigit() and int(bid) in single_diag_borders
+            if in_font or in_both_diag:
+                always_xfs.add(str(idx))
+            elif in_single_diag:
+                single_diag_xfs.add(str(idx))
+    return always_xfs, single_diag_xfs
 
 
 def _inject_xlsx(src: Path, dst: Path) -> bool:
@@ -188,7 +211,10 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
 
     with zipfile.ZipFile(src, "r") as zin:
         names = set(zin.namelist())
-        strike_xfs = _get_xlsx_strike_xf_ids(zin.read("xl/styles.xml")) if "xl/styles.xml" in names else set()
+        if "xl/styles.xml" in names:
+            strike_xfs, single_diag_xfs = _get_xlsx_strike_xf_ids(zin.read("xl/styles.xml"))
+        else:
+            strike_xfs, single_diag_xfs = set(), set()
 
         shared_texts: list[str] = []
         patched_ss_bytes: bytes | None = None
@@ -221,11 +247,16 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
                 raw = zin.read(item.filename)
                 if item.filename == "xl/sharedStrings.xml" and patched_ss_bytes is not None:
                     zout.writestr(item, patched_ss_bytes)
-                elif strike_xfs and item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
+                elif (strike_xfs or single_diag_xfs) and item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
                     ws_root = ET.fromstring(raw)
                     ws_changed = False
                     for cell in ws_root.iter(f"{{{_SS_NS}}}c"):
-                        if cell.attrib.get("s") not in strike_xfs:
+                        style_id = cell.attrib.get("s")
+                        cell_ref = cell.attrib.get("r", "")
+                        is_always = style_id in strike_xfs
+                        is_single_diag = style_id in single_diag_xfs
+                        is_split_header = is_single_diag and cell_ref == "A1"
+                        if not (is_always or is_single_diag):
                             continue
                         ctype = cell.attrib.get("t", "")
                         val_text = ""
@@ -243,8 +274,20 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
                             if v_el is not None and v_el.text:
                                 val_text = v_el.text
 
-                        if not val_text.strip() or (DEL_START in val_text and DEL_END in val_text):
+                        if not val_text.strip():
                             continue
+
+                        if is_split_header:
+                            if "/" in val_text:
+                                continue
+                            parts = [p.strip() for p in re.split(r"\r?\n|\s{2,}", val_text.strip()) if p.strip()]
+                            if len(parts) < 2:
+                                continue
+                            new_val = " / ".join(parts)
+                        else:
+                            if DEL_START in val_text and DEL_END in val_text:
+                                continue
+                            new_val = f"{DEL_START}{val_text}{DEL_END}"
 
                         for tag in (f"{{{_SS_NS}}}v", f"{{{_SS_NS}}}f", f"{{{_SS_NS}}}is"):
                             for old in list(cell.findall(tag)):
@@ -252,7 +295,7 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
                         cell.attrib["t"] = "inlineStr"
                         is_new = ET.SubElement(cell, f"{{{_SS_NS}}}is")
                         t_new = ET.SubElement(is_new, f"{{{_SS_NS}}}t")
-                        t_new.text = f"{DEL_START}{val_text}{DEL_END}"
+                        t_new.text = new_val
                         ws_changed = True
 
                     if ws_changed:

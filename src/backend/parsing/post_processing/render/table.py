@@ -44,6 +44,8 @@ class _HTMLTableParser(HTMLParser):
             }
         elif t == "br" and self._cur_cell is not None:
             self._buf.append(" ")
+        elif t in ("del", "s", "strike") and self._cur_cell is not None:
+            self._buf.append("~~")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -54,6 +56,8 @@ class _HTMLTableParser(HTMLParser):
             self._cur_row.append(self._cur_cell)
             self._cur_cell = None
             self._buf = []
+        elif t in ("del", "s", "strike") and self._cur_cell is not None:
+            self._buf.append("~~")
         elif t == "tr" and self._cur_row is not None:
             if self._cur_row:
                 self.rows.append(self._cur_row)

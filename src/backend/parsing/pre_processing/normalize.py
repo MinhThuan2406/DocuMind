@@ -199,6 +199,7 @@ def convert_with_libreoffice(
     output_path: str | Path,
     target_format: CanonicalFormat,
     *,
+    filter_options: str | None = None,
     soffice_path: str | None = None,
     timeout: int = 120,
 ) -> Path:
@@ -207,6 +208,7 @@ def convert_with_libreoffice(
     dst = Path(output_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
     soffice = _find_soffice(soffice_path)
+    convert_to = f"{target_format}:{filter_options}" if filter_options else target_format
 
     with (
         tempfile.TemporaryDirectory(prefix="lo_profile_") as profile_dir,
@@ -221,7 +223,7 @@ def convert_with_libreoffice(
             "--nofirststartwizard",
             f"-env:UserInstallation={profile_uri}",
             "--convert-to",
-            target_format,
+            convert_to,
             "--outdir",
             tmp_out_dir,
             str(src),
