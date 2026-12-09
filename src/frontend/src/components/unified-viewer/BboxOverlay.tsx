@@ -6,9 +6,11 @@ const BBOX_COLORS: Record<string, string> = {
   figure: "#e99a22",
   chart: "#e99a22",
   diagram: "#e99a22",
+  caption: "#d97706",
   formula: "#0ea5e9",
   paragraph: "#2563eb",
   list: "#2563eb",
+  footnote: "#64748b",
 };
 
 interface BboxOverlayProps {

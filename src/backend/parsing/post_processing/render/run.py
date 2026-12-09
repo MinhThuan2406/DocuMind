@@ -59,7 +59,18 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
     elif btype == "figure":
         rendered = render_figure(payload, enrichment, mode)
     elif btype == "footnote":
-        rendered = f"> {text}" if text else ""
+        if text:
+            if mode == "index":
+                rendered = f"> *Footnote:* {text}"
+            else:
+                marker = (payload.get("marker") or "").strip()
+                if marker and text.startswith(marker):
+                    rest = text[len(marker):].lstrip()
+                    rendered = f"> **{marker}** {rest}" if rest else f"> **{marker}**"
+                else:
+                    rendered = f"> {text}"
+    elif btype == "caption":
+        rendered = f"*{text}*" if text else ""
 
     return rendered.strip()
 

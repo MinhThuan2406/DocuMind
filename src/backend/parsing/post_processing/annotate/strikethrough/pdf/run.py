@@ -26,7 +26,7 @@ from backend.parsing.post_processing.annotate.strikethrough.pdf.vision import (
 )
 from backend.parsing.post_processing.utils import _UsageTracker, _resolve_api_key, _run_coro
 
-STRIKE_TARGET_TYPES = {"heading", "paragraph", "list", "table", "footnote", "code", "formula"}
+STRIKE_TARGET_TYPES = {"heading", "paragraph", "list", "table", "caption", "footnote", "code", "formula"}
 
 
 def _apply_direct_wrap(block: dict[str, Any], struck_phrases: list[str]) -> bool:

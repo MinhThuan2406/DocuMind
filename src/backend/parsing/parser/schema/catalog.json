@@ -31,7 +31,7 @@
       {
         "id": "string — Stable sequential ID ('b_0001', 'b_0002', ...)",
         "order": "integer — 1-based global reading order",
-        "type": "enum['heading', 'paragraph', 'list', 'table', 'formula', 'code', 'figure', 'footnote', 'header', 'footer']",
+        "type": "enum['heading', 'paragraph', 'list', 'table', 'formula', 'code', 'figure', 'caption', 'footnote', 'header', 'footer']",
         "heading_path": "list[string] — Active section/sheet breadcrumb (e.g. ['Sales', '1. Overview'])",
         "text": "string — Primary text for text-native blocks; empty string '' for table/list/formula (stored in payload to avoid duplication)",
         "payload": "object — Type-specific structured content (see `block_types`)",
@@ -120,10 +120,19 @@
       },
       "markdown_rule": "`![{caption}]({image_path})` + rendered `enrichment` (Markdown table for chart, Mermaid for simple diagram, bullets for infographic) + `enrichment.description`"
     },
+    "caption": {
+      "text": "Orphan caption text (when not attached to an adjacent table/figure)",
+      "payload": {},
+      "markdown_rule": "`*{text}*`"
+    },
     "footnote": {
       "text": "Footnote text",
-      "payload": {},
-      "markdown_rule": "`> {text}`"
+      "payload": {
+        "marker": "string (optional) — Extracted leading marker (e.g. '※1', '(*1)', '(1)', 'Note:', '¹')",
+        "ref_block_id": "string (optional) — Preceding block ID containing the matching inline reference",
+        "detection_source": "enum['native', 'explicit', 'contextual', 'layout']"
+      },
+      "markdown_rule": "`> *Footnote:* {text}` (index) or `> **{marker}** {rest}` / `> {text}` (preview)"
     },
     "header": {
       "text": "Page header text",

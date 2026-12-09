@@ -133,7 +133,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
 
     if not enrichment:
         if mode == "preview" and img_path:
-            return f"![{caption}]({img_path})"
+            img_md = f"![{caption}]({img_path})"
+            return f"{img_md}\n\n*{caption}*" if caption else img_md
         return f"**{caption}**" if caption else ""
 
     itype = enrichment.get("image_type", "picture")
@@ -235,6 +236,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                 parts.extend(rendered_mmds)
             elif img_path:
                 parts.append(f"![{caption}]({img_path})")
+            if caption and parts:
+                parts.append(f"*{caption}*")
             return "\n\n".join(parts)
 
         if itype == "diagram_json":
@@ -248,6 +251,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                 parts.append("**Legend:** " + "; ".join(str(x) for x in diag["legend"]))
             if diag.get("notes"):
                 parts.append("**Notes:** " + "; ".join(str(x) for x in diag["notes"]))
+            if caption and parts:
+                parts.append(f"*{caption}*")
             return "\n\n".join(parts)
 
         if itype == "diagram_xml":
@@ -256,11 +261,15 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                 parts.append(f"```mxgraph\n{raw_xml}\n```")
             elif img_path:
                 parts.append(f"![{caption}]({img_path})")
+            if caption and parts:
+                parts.append(f"*{caption}*")
             return "\n\n".join(parts)
 
         # picture & composite
         if img_path:
             parts.append(f"![{caption}]({img_path})")
+        if caption and parts:
+            parts.append(f"*{caption}*")
         return "\n\n".join(parts)
 
     return ""

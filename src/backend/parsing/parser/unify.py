@@ -13,10 +13,54 @@ from backend.parsing.post_processing.render.formula import sanitize_latex
 SCHEMA_VERSION = "1.0.0"
 
 _DOCLING_HEADING_LABELS = {"title", "section_header"}
+_DOCLING_CAPTION_LABELS = {"caption"}
 _PADDLE_HEADING_MAP = {"doc_title": 1, "paragraph_title": 2}
 _PADDLE_PARAGRAPH_LABELS = {"text", "abstract", "aside_text"}
 _PADDLE_LIST_LABELS = {"reference", "content"}
 _PADDLE_FIGURE_LABELS = {"image", "chart", "seal"}
+_PADDLE_FOOTNOTE_LABELS = {"footnote", "vision_footnote"}
+_PADDLE_CAPTION_LABELS = {"figure_title", "table_title", "chart_title"}
+
+_SUPERSCRIPT_DIGIT_TABLE = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+
+# Tier 2: Unambiguous footnote markers (safe anywhere in a document; EN + JA).
+_TIER2_EXPLICIT_FOOTNOTE_RE = re.compile(
+    r"^\s*("
+    r"[（(]\s*[*＊※†‡§¶]\s*\d+\s*[）)]"  # (*1), （*1）, （＊1）, (※1)
+    r"|\[\s*[*＊※†‡§¶]\s*\d+\s*\]"  # [*1], [※1]
+    r"|(?:※\s*)?(?:注記|注)(?:\s*\d+\s*[:：)）\s]|\s*[:：)）])"  # 注:, 注1:, 注）, 注記:, ※注: (never 注意事項/注文書)
+    r"|[※†‡§¶]{1,3}\s*\d*(?:\s*[:：)）])?"  # ※, ※1, †, ††, ‡, §2, ¶1
+    r"|[*＊]{1,2}\s*\d+(?:\s*[:：)）])?"  # *1, ＊1, **1 (requires digits)
+    r"|[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?=\s*\S)"  # ¹ See Appendix A
+    r")\s*"
+)
+
+# Tier 3: Ambiguous markers & positional English note labels (require negative guards + corroboration).
+_TIER3_STAR_RE = re.compile(r"^\s*([*＊]{1,3})(?=\s|\S)")
+_TIER3_NUM_RE = re.compile(r"^\s*([（(]\s*(\d+)\s*[）)]|\[\s*(\d+)\s*\]|(\d+)\))\s*")
+_TIER3_LETTER_RE = re.compile(r"^\s*([（(]\s*([a-zA-Z])\s*[）)]|\[\s*([a-zA-Z])\s*\]|([a-zA-Z])\))\s+")
+_TIER3_EN_NOTE_RE = re.compile(
+    r"^\s*((?:Notes?|Footnote|Remark|Source)(?:\s*\d+)?\s*[:：])\s*",
+    re.IGNORECASE,
+)
+
+# Inline reference patterns collected from preceding blocks in the same section.
+_INLINE_NUM_REF_RE = re.compile(
+    r"[（(]\s*[*＊※†‡]?\s*(\d+)\s*[）)]"
+    r"|\[\s*[*＊※†‡]?\s*(\d+)\s*\]"
+    r"|[※†‡]\s*(\d+)"
+    r"|([¹²³⁴⁵⁶⁷⁸⁹⁰]+)"
+)
+_INLINE_STAR_REF_RE = re.compile(r"(?<=\S)([*＊]{1,3})(?=[\s,.;:。、）)\]」』]|$)")
+_INLINE_LETTER_REF_RE = re.compile(r"(?<=\S)(?:[（(]\s*([a-zA-Z])\s*[）)]|\[\s*([a-zA-Z])\s*\])")
+
+# Negative guard: Markdown emphasis/bold at start of a paragraph (e.g. *italic* or **Bold**).
+_MD_BOLD_START_RE = re.compile(r"^\s*\*\*(?=\S)[^\n]+?\*\*")
+_MD_ITALIC_START_RE = re.compile(r"^\s*\*(?=[^\s*\d])[^\n*]+?\*")
+_MD_INLINE_EMPHASIS_RE = re.compile(
+    r"(?:^|(?<=[\s(\[「『（]))(?:\*\*[^\s*][^\n*]*?\*\*|\*[^\s*][^\n*]*?\*)"
+)
+_BULLET_STAR_START_RE = re.compile(r"^\s*[*＊]\s+")
 
 _FULLWIDTH_ALNUM_TABLE = str.maketrans(
     "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
@@ -64,6 +108,338 @@ def _make_block(
         "provenance": provenance,
         "include_in_markdown": include_in_markdown,
     }
+
+
+def _is_markdown_emphasis(text: str) -> bool:
+    """Return True if `text` starts with Markdown bold (`**...**`) or italic (`*...*`)."""
+    if not text:
+        return False
+    return bool(_MD_BOLD_START_RE.match(text) or _MD_ITALIC_START_RE.match(text))
+
+
+def _extract_footnote_marker(text: str) -> str:
+    """Extract leading footnote marker for native/promoted footnote blocks (EN + JA)."""
+    if not text or _is_markdown_emphasis(text):
+        return ""
+    for pat in (_TIER2_EXPLICIT_FOOTNOTE_RE, _TIER3_EN_NOTE_RE, _TIER3_NUM_RE, _TIER3_LETTER_RE, _TIER3_STAR_RE):
+        m = pat.match(text)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _vertical_gap_between(a: dict[str, Any], b: dict[str, Any]) -> float | None:
+    """Compute vertical gap between two blocks' bboxes (0.0 if overlapping, None if bbox missing)."""
+    ba = (a.get("provenance") or {}).get("bbox")
+    bb = (b.get("provenance") or {}).get("bbox")
+    if not ba or not bb or len(ba) < 4 or len(bb) < 4:
+        return None
+    ay1, ay2 = float(ba[1]), float(ba[3])
+    by1, by2 = float(bb[1]), float(bb[3])
+    if ay2 <= by1:
+        return by1 - ay2
+    if by2 <= ay1:
+        return ay1 - by2
+    return 0.0
+
+
+def _match_tier3_marker(text: str) -> tuple[str, str, str] | None:
+    """Match an ambiguous Tier 3 marker. Returns `(family, key, display_marker)` or None."""
+    m = _TIER3_EN_NOTE_RE.match(text)
+    if m:
+        return ("en_note", "en_note", m.group(1).strip())
+
+    m = _TIER3_NUM_RE.match(text)
+    if m:
+        num = m.group(2) or m.group(3) or m.group(4) or ""
+        return ("num", f"num:{num}", m.group(1).strip())
+
+    m = _TIER3_LETTER_RE.match(text)
+    if m:
+        let = (m.group(2) or m.group(3) or m.group(4) or "").lower()
+        return ("let", f"let:{let}", m.group(1).strip())
+
+    m = _TIER3_STAR_RE.match(text)
+    if m:
+        raw = m.group(1).strip()
+        norm_stars = "*" * len(raw)
+        return ("star", f"star:{norm_stars}", raw)
+
+    return None
+
+
+def _promote_footnotes(
+    blocks: list[dict[str, Any]],
+    pages_meta: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Promote mislabeled `paragraph` blocks into `type="footnote"` using a 3-tier standard (EN + JA).
+
+    - Tier 1 (already `type="footnote"`): preserved as-is (`detection_source="native"`).
+    - Tier 2 (unambiguous markers: `※`, `†`, `‡`, `§`, `¶`, `(*1)`, `*1`, `¹`, `注:`, `注記:`):
+      promoted anywhere if not Markdown emphasis (`detection_source="explicit"`).
+    - Tier 3 (ambiguous markers: `*`, `(1)`, `[1]`, `1)`, `a)`, `Note:`, `Source:`):
+      guarded against Markdown emphasis & bullet-list clusters, and promoted only with >= 1 corroboration:
+        * Signal A: matching inline reference earlier in the same section (`detection_source="contextual"`).
+        * Signal B: bottom-of-page (`y1 >= 0.78 * page_h`) or immediately after a `table`/`figure`
+          (`gap <= 0.08 * page_h`) (`detection_source="layout"`).
+        * Signal C: immediately follows an already-promoted `footnote` on the same page
+          (`detection_source="layout"`).
+    """
+    page_heights: dict[int, float] = {}
+    for pm in pages_meta or []:
+        pno = pm.get("page_no")
+        ph = pm.get("height")
+        if pno is not None and ph:
+            page_heights[int(pno)] = float(ph)
+
+    section_inline_refs: dict[str, str] = {}
+
+    def _collect_inline_refs(txt: str, block_id: str, *, skip_leading: bool = False) -> None:
+        if not txt:
+            return
+        start_pos = 0
+        if skip_leading:
+            lead = _TIER3_NUM_RE.match(txt) or _TIER3_LETTER_RE.match(txt) or _BULLET_STAR_START_RE.match(txt)
+            if lead:
+                start_pos = lead.end()
+        for m in _INLINE_NUM_REF_RE.finditer(txt, pos=start_pos):
+            if m.start() == 0 and skip_leading:
+                continue
+            num = m.group(1) or m.group(2) or m.group(3)
+            if not num and m.group(4):
+                num = m.group(4).translate(_SUPERSCRIPT_DIGIT_TABLE)
+            if num:
+                section_inline_refs.setdefault(f"num:{num}", block_id)
+        star_scan_txt = _MD_INLINE_EMPHASIS_RE.sub(" ", txt[start_pos:])
+        for m in _INLINE_STAR_REF_RE.finditer(star_scan_txt):
+            norm_stars = "*" * len(m.group(1))
+            section_inline_refs.setdefault(f"star:{norm_stars}", block_id)
+        for m in _INLINE_LETTER_REF_RE.finditer(txt, pos=start_pos):
+            let = (m.group(1) or m.group(2) or "").lower()
+            if let:
+                section_inline_refs.setdefault(f"let:{let}", block_id)
+
+    def _is_bottom_of_page(blk: dict[str, Any]) -> bool:
+        prov = blk.get("provenance") or {}
+        bbox = prov.get("bbox")
+        pno = prov.get("page_no")
+        ph = page_heights.get(int(pno)) if pno is not None else None
+        if not bbox or len(bbox) < 4 or not ph or ph <= 0:
+            return False
+        return float(bbox[1]) >= 0.78 * ph
+
+    def _is_post_table_or_figure(idx: int, family: str) -> bool:
+        if idx <= 0:
+            return False
+        prev = blocks[idx - 1]
+        if prev.get("type") not in ("table", "figure"):
+            return False
+        cur = blocks[idx]
+        cur_pno = (cur.get("provenance") or {}).get("page_no")
+        prev_pno = (prev.get("provenance") or {}).get("page_no")
+        if cur_pno is not None and prev_pno is not None and cur_pno != prev_pno:
+            return False
+        ph = page_heights.get(int(cur_pno)) if cur_pno is not None else None
+        gap = _vertical_gap_between(prev, cur)
+        if ph and gap is not None:
+            return 0.0 <= gap <= 0.08 * ph
+        # No bbox metadata (e.g., Docling DOCX): allow explicit post-table note/star/letter,
+        # but avoid bare `(1)` which is commonly the next numbered item after a table.
+        return family in ("en_note", "star", "let")
+
+    def _is_consecutive_footnote(idx: int) -> bool:
+        if idx <= 0:
+            return False
+        prev = blocks[idx - 1]
+        if prev.get("type") != "footnote":
+            return False
+        cur_pno = (blocks[idx].get("provenance") or {}).get("page_no")
+        prev_pno = (prev.get("provenance") or {}).get("page_no")
+        if cur_pno is not None and prev_pno is not None and cur_pno != prev_pno:
+            return False
+        return True
+
+    def _is_bullet_list_cluster(idx: int) -> bool:
+        txt = (blocks[idx].get("text") or "").strip()
+        if not _BULLET_STAR_START_RE.match(txt):
+            return False
+        cur_pno = (blocks[idx].get("provenance") or {}).get("page_no")
+        for n_idx in (idx - 1, idx + 1):
+            if 0 <= n_idx < len(blocks):
+                nb = blocks[n_idx]
+                if nb.get("type") != "paragraph":
+                    continue
+                nb_pno = (nb.get("provenance") or {}).get("page_no")
+                if cur_pno is not None and nb_pno is not None and cur_pno != nb_pno:
+                    continue
+                if _BULLET_STAR_START_RE.match((nb.get("text") or "").strip()):
+                    return True
+        return False
+
+    for idx, blk in enumerate(blocks):
+        btype = blk.get("type")
+        if btype == "heading":
+            section_inline_refs.clear()
+            continue
+
+        bid = blk.get("id") or ""
+        if btype == "paragraph":
+            txt = (blk.get("text") or "").strip()
+            if not txt:
+                continue
+
+            if not _is_markdown_emphasis(txt):
+                # Tier 2: Unambiguous explicit footnote marker
+                t2 = _TIER2_EXPLICIT_FOOTNOTE_RE.match(txt)
+                if t2:
+                    marker = t2.group(1).strip()
+                    blk["type"] = "footnote"
+                    payload = blk.setdefault("payload", {})
+                    payload["marker"] = marker
+                    payload["detection_source"] = "explicit"
+                    continue
+
+                # Tier 3: Ambiguous marker / positional English note label
+                t3 = _match_tier3_marker(txt)
+                if t3 is not None:
+                    family, key, marker = t3
+                    # Signal A: Inline reference match (not used for `en_note`)
+                    if family != "en_note" and key in section_inline_refs:
+                        blk["type"] = "footnote"
+                        payload = blk.setdefault("payload", {})
+                        payload["marker"] = marker
+                        payload["ref_block_id"] = section_inline_refs[key]
+                        payload["detection_source"] = "contextual"
+                        continue
+
+                    # Signal B & C: Layout position (bottom of page / post-table / consecutive footnote)
+                    layout_ok = (
+                        _is_bottom_of_page(blk)
+                        or _is_post_table_or_figure(idx, family)
+                        or _is_consecutive_footnote(idx)
+                    )
+                    if layout_ok and not (family == "star" and _is_bullet_list_cluster(idx)):
+                        blk["type"] = "footnote"
+                        payload = blk.setdefault("payload", {})
+                        payload["marker"] = marker
+                        payload["detection_source"] = "layout"
+                        continue
+
+            _collect_inline_refs(txt, bid, skip_leading=True)
+        elif btype == "list":
+            for item in (blk.get("payload") or {}).get("items") or []:
+                itxt = item.get("text", "") if isinstance(item, dict) else str(item)
+                _collect_inline_refs(itxt, bid, skip_leading=True)
+        elif btype == "table":
+            payload = blk.get("payload") or {}
+            raw = payload.get("markdown") or re.sub(r"<[^>]+>", " ", payload.get("html") or "")
+            _collect_inline_refs(raw, bid, skip_leading=False)
+        elif btype == "figure":
+            ocr_txt = (blk.get("payload") or {}).get("ocr_text") or ""
+            _collect_inline_refs(ocr_txt, bid, skip_leading=False)
+
+    return blocks
+
+
+def _attach_captions(
+    blocks: list[dict[str, Any]],
+    pages_meta: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Attach standalone `caption` blocks to an adjacent `figure` or `table` block when unambiguous.
+
+    Orphan captions that have no adjacent target remain as `type="caption"` blocks instead of
+    degrading into `paragraph`. Remaining blocks are re-indexed sequentially (`b_0001..`).
+    """
+    if not blocks or not any(b.get("type") == "caption" for b in blocks):
+        return blocks
+
+    page_heights: dict[int, float] = {}
+    for pm in pages_meta or []:
+        pno = pm.get("page_no")
+        ph = pm.get("height")
+        if pno is not None and ph:
+            page_heights[int(pno)] = float(ph)
+
+    def _vertical_gap(a: dict[str, Any], b: dict[str, Any]) -> float | None:
+        ba = (a.get("provenance") or {}).get("bbox")
+        bb = (b.get("provenance") or {}).get("bbox")
+        if not ba or not bb or len(ba) < 4 or len(bb) < 4:
+            return None
+        ay1, ay2 = float(ba[1]), float(ba[3])
+        by1, by2 = float(bb[1]), float(bb[3])
+        if ay2 <= by1:
+            return by1 - ay2
+        if by2 <= ay1:
+            return ay1 - by2
+        return 0.0
+
+    attached_indices: set[int] = set()
+    n = len(blocks)
+
+    for idx, blk in enumerate(blocks):
+        if blk.get("type") != "caption":
+            continue
+        cap_text = (blk.get("text") or "").strip()
+        if not cap_text:
+            attached_indices.add(idx)
+            continue
+
+        prov = blk.get("provenance") or {}
+        page_no = prov.get("page_no")
+        src_lbl = (prov.get("source_label") or "").strip().lower()
+        ph = page_heights.get(int(page_no)) if page_no is not None else None
+        max_gap = 0.14 * ph if ph else None
+
+        if src_lbl == "table_title":
+            preferred_types = ("table",)
+            neighbor_order = (idx + 1, idx - 1)
+        elif src_lbl in ("figure_title", "chart_title"):
+            preferred_types = ("figure",)
+            neighbor_order = (idx - 1, idx + 1)
+        else:
+            preferred_types = ("figure", "table")
+            neighbor_order = (idx - 1, idx + 1)
+
+        candidates: list[tuple[int, float, int]] = []
+        for rank, n_idx in enumerate(neighbor_order):
+            if n_idx < 0 or n_idx >= n:
+                continue
+            nb = blocks[n_idx]
+            nb_type = nb.get("type")
+            if nb_type not in ("figure", "table"):
+                continue
+            nb_page = (nb.get("provenance") or {}).get("page_no")
+            if page_no is not None and nb_page is not None and nb_page != page_no:
+                continue
+            nb_payload = nb.get("payload") or {}
+            if (nb_payload.get("caption") or "").strip():
+                continue
+
+            gap = _vertical_gap(blk, nb)
+            if max_gap is not None and gap is not None and gap > max_gap:
+                continue
+
+            type_penalty = 0 if nb_type in preferred_types else 1
+            dist_score = gap if gap is not None else float(rank)
+            candidates.append((type_penalty, dist_score, n_idx))
+
+        if candidates:
+            candidates.sort()
+            target_idx = candidates[0][2]
+            blocks[target_idx]["payload"]["caption"] = cap_text
+            attached_indices.add(idx)
+
+    if not attached_indices:
+        return blocks
+
+    reindexed: list[dict[str, Any]] = []
+    for new_order, blk in enumerate(
+        (b for i, b in enumerate(blocks) if i not in attached_indices), start=1
+    ):
+        blk["order"] = new_order
+        blk["id"] = f"b_{new_order:04d}"
+        reindexed.append(blk)
+    return reindexed
 
 
 def _update_heading_path(path: list[str], level: int, title: str) -> list[str]:
@@ -258,8 +634,15 @@ def from_docling(
                         order += 1
                         blocks.append(_make_block(order, "code", heading_path, txt, {"language": item.get("code_language", "")}, _prov(item)))
                     elif lbl == "footnote":
+                        marker = _extract_footnote_marker(txt)
+                        fn_payload: dict[str, Any] = {"detection_source": "native"}
+                        if marker:
+                            fn_payload["marker"] = marker
                         order += 1
-                        blocks.append(_make_block(order, "footnote", heading_path, txt, {}, _prov(item)))
+                        blocks.append(_make_block(order, "footnote", heading_path, txt, fn_payload, _prov(item)))
+                    elif lbl in _DOCLING_CAPTION_LABELS:
+                        order += 1
+                        blocks.append(_make_block(order, "caption", heading_path, txt, {}, _prov(item)))
                     elif lbl in ("page_header", "page_footer"):
                         btype = "header" if lbl == "page_header" else "footer"
                         order += 1
@@ -293,6 +676,8 @@ def from_docling(
                 }, _prov(item)))
 
     _walk(doc.get("body") or {})
+    blocks = _attach_captions(blocks)
+    blocks = _promote_footnotes(blocks)
     doc_name = source_file or doc.get("name") or "document"
     return {
         "schema_version": SCHEMA_VERSION,
@@ -818,9 +1203,18 @@ def from_paddle(
                             angle=angle,
                         )
                     blocks.append(_make_block(order, "figure", heading_path, "", {"caption": "", "image_path": img_path, "ocr_text": content}, prov))
-                elif lbl == "footnote":
-                    order += 1
-                    blocks.append(_make_block(order, "footnote", heading_path, content, {}, prov))
+                elif lbl in _PADDLE_FOOTNOTE_LABELS:
+                    if content:
+                        marker = _extract_footnote_marker(content)
+                        fn_payload: dict[str, Any] = {"detection_source": "native"}
+                        if marker:
+                            fn_payload["marker"] = marker
+                        order += 1
+                        blocks.append(_make_block(order, "footnote", heading_path, content, fn_payload, prov))
+                elif lbl in _PADDLE_CAPTION_LABELS:
+                    if content:
+                        order += 1
+                        blocks.append(_make_block(order, "caption", heading_path, content, {}, prov))
                 elif lbl in ("header", "footer", "number"):
                     btype = "header" if lbl == "header" else "footer"
                     order += 1
@@ -833,6 +1227,8 @@ def from_paddle(
         if pdf_doc is not None:
             pdf_doc.close()
 
+    blocks = _attach_captions(blocks, pages_meta=pages_meta)
+    blocks = _promote_footnotes(blocks, pages_meta=pages_meta)
     doc_name = source_file or "document.pdf"
     return {
         "schema_version": SCHEMA_VERSION,
