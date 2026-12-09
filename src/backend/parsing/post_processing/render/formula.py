@@ -67,6 +67,9 @@ def _balance_delimiters(latex: str) -> str:
     return "".join(out)
 
 
+_STRIKE_MATH_RE = re.compile(r"~~(.+?)~~", re.DOTALL)
+
+
 def sanitize_latex(raw: str) -> str:
     """Normalize OCR-extracted LaTeX so KaTeX renders cleanly without syntax errors."""
     s = (raw or "").strip().strip("$").strip()
@@ -76,5 +79,6 @@ def sanitize_latex(raw: str) -> str:
     s = s.translate(_FULLWIDTH_MATH_TABLE)
     s = re.sub(r"\\_\{", "_{", s)
     s = _balance_delimiters(s)
+    s = _STRIKE_MATH_RE.sub(lambda m: r"\color{#888888}{\xcancel{" + m.group(1).strip() + "}}", s)
     return s.strip()
 

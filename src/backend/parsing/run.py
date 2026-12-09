@@ -69,48 +69,114 @@ def _merge_xlsx_sheets(
             blocks_by_sheet.setdefault(sname, []).append(blk)
         unify_ms += _ms(t_u)
 
-    total_dirty = len(insp.sheet_pdfs)
-    for idx, (sname, pdf_path) in enumerate(insp.sheet_pdfs, start=1):
-        _emit(on_progress, "core", "parse", f"Parsing dirty sheet {idx}/{total_dirty} ({sname}) via PaddleOCR-VL...")
+    dirty_pages: list[dict[str, Any]] = []
+    dirty_pdf: Path | None = None
+    if insp.sheet_page_ranges:
+        dirty_pdf = insp.extra_outputs[0] if insp.target_format == "xlsx" and insp.extra_outputs else insp.output_path
+
+    if dirty_pdf is not None and dirty_pdf.exists():
+        n_sheets = len(insp.sheet_page_ranges)
+        _emit(on_progress, "core", "parse", f"Parsing {n_sheets} dirty sheet(s) ({dirty_pdf.name}) via PaddleOCR-VL...")
         t_p = time.perf_counter()
-        pad_res = parse_with_paddle(pdf_path)
+        pad_res = parse_with_paddle(
+            dirty_pdf,
+            on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
+        )
         parse_ms += _ms(t_p)
         t_u = time.perf_counter()
         u_dirty = from_paddle(
             pad_res.data,
-            source_file=pdf_path.name,
+            source_file=dirty_pdf.name,
             source_format="pdf",
-            sheet_name=sname,
             red_flags=insp.red_flags,
-            pdf_path=pdf_path,
+            pdf_path=dirty_pdf,
             output_dir=doc_dir,
         )
-        sheet_blocks = u_dirty.get("blocks") or []
-        has_sheet_heading = bool(sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname)
-        if not has_sheet_heading:
-            sheet_blocks.insert(
-                0,
-                {
-                    "id": "b_0000",
-                    "order": 0,
-                    "type": "heading",
-                    "heading_path": [sname],
-                    "text": sname,
-                    "payload": {"level": 1},
-                    "enrichment": None,
-                    "provenance": {
-                        "page_no": 1,
-                        "page_end": None,
-                        "bbox": None,
-                        "source_backend": "pdf_paddle",
-                        "source_label": "sheet",
-                        "source_id": sname,
-                    },
-                    "include_in_markdown": True,
-                },
+        dirty_pages = list(u_dirty.get("pages") or [])
+        page_to_sheet: dict[int, str] = {}
+        for sname, p0, p1 in insp.sheet_page_ranges:
+            for pno in range(p0, p1 + 1):
+                page_to_sheet[pno] = sname
+
+        for blk in u_dirty.get("blocks") or []:
+            pno = int((blk.get("provenance") or {}).get("page_no") or 1)
+            sname = page_to_sheet.get(pno) or insp.sheet_page_ranges[0][0]
+            hpath = list(blk.get("heading_path") or [])
+            if not hpath or hpath[0] != sname:
+                blk["heading_path"] = [sname, *hpath]
+            blocks_by_sheet.setdefault(sname, []).append(blk)
+
+        for sname, p0, _ in insp.sheet_page_ranges:
+            sheet_blocks = blocks_by_sheet.setdefault(sname, [])
+            has_sheet_heading = bool(
+                sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname
             )
-        blocks_by_sheet[sname] = sheet_blocks
+            if not has_sheet_heading:
+                sheet_blocks.insert(
+                    0,
+                    {
+                        "id": "b_0000",
+                        "order": 0,
+                        "type": "heading",
+                        "heading_path": [sname],
+                        "text": sname,
+                        "payload": {"level": 1},
+                        "enrichment": None,
+                        "provenance": {
+                            "page_no": p0,
+                            "page_end": None,
+                            "bbox": None,
+                            "source_backend": "pdf_paddle",
+                            "source_label": "sheet",
+                            "source_id": sname,
+                        },
+                        "include_in_markdown": True,
+                    },
+                )
         unify_ms += _ms(t_u)
+    else:
+        total_dirty = len(insp.sheet_pdfs)
+        for idx, (sname, pdf_path) in enumerate(insp.sheet_pdfs, start=1):
+            _emit(on_progress, "core", "parse", f"Parsing dirty sheet {idx}/{total_dirty} ({sname}) via PaddleOCR-VL...")
+            t_p = time.perf_counter()
+            pad_res = parse_with_paddle(pdf_path)
+            parse_ms += _ms(t_p)
+            t_u = time.perf_counter()
+            u_dirty = from_paddle(
+                pad_res.data,
+                source_file=pdf_path.name,
+                source_format="pdf",
+                sheet_name=sname,
+                red_flags=insp.red_flags,
+                pdf_path=pdf_path,
+                output_dir=doc_dir,
+            )
+            sheet_blocks = u_dirty.get("blocks") or []
+            has_sheet_heading = bool(sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname)
+            if not has_sheet_heading:
+                sheet_blocks.insert(
+                    0,
+                    {
+                        "id": "b_0000",
+                        "order": 0,
+                        "type": "heading",
+                        "heading_path": [sname],
+                        "text": sname,
+                        "payload": {"level": 1},
+                        "enrichment": None,
+                        "provenance": {
+                            "page_no": 1,
+                            "page_end": None,
+                            "bbox": None,
+                            "source_backend": "pdf_paddle",
+                            "source_label": "sheet",
+                            "source_id": sname,
+                        },
+                        "include_in_markdown": True,
+                    },
+                )
+            blocks_by_sheet[sname] = sheet_blocks
+            unify_ms += _ms(t_u)
 
     t_m = time.perf_counter()
     merged_blocks: list[dict[str, Any]] = []
@@ -133,11 +199,11 @@ def _merge_xlsx_sheets(
             "source_format": "xlsx",
             "parser_backend": "xml_docling+pdf_paddle",
             "sheet_name": None,
-            "num_pages": None,
+            "num_pages": len(dirty_pages) if dirty_pages else None,
             "languages": [],
             "red_flags": list(insp.red_flags),
         },
-        "pages": [],
+        "pages": dirty_pages,
         "blocks": merged_blocks,
     }
     return unified, parse_ms, unify_ms
@@ -173,7 +239,7 @@ def parse(
     stem = insp_res.source_path.stem
 
     if insp_res.sheet_order:
-        n_dirty = len(insp_res.sheet_pdfs)
+        n_dirty = len(insp_res.sheet_page_ranges) or len(insp_res.sheet_pdfs)
         n_clean = len(insp_res.sheet_order) - n_dirty
         _emit(on_progress, "pre", "inspect", f"XLSX split: {n_clean} clean sheet(s), {n_dirty} dirty sheet(s)")
     elif insp_res.red_flags:
@@ -271,6 +337,24 @@ def parse(
     t0 = time.perf_counter()
     index_md_path = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
     preview_md_path = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
+    preview_pdf_path = doc_dir / f"{stem}.pdf"
+    dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
+    clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
+    if not preview_pdf_path.exists():
+        ext = insp_res.source_path.suffix.lower()
+        if ext == ".xlsx":
+            if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
+                import shutil
+
+                shutil.copyfile(dirty_pdf_path, preview_pdf_path)
+            else:
+                from backend.parsing.pre_processing.inspect import convert_xlsx_to_smart_pdf
+
+                convert_xlsx_to_smart_pdf(insp_res.source_path, preview_pdf_path)
+        elif ext in (".docx", ".pptx", ".xls", ".xlsm", ".xlsb", ".ods"):
+            from backend.parsing.pre_processing.normalize import convert_with_libreoffice
+
+            convert_with_libreoffice(insp_res.source_path, preview_pdf_path, "pdf")
     render_ms = _ms(t0)
     assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
     _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")

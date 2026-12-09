@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any, Literal
 
 from backend.parsing.post_processing.render.formula import sanitize_latex
