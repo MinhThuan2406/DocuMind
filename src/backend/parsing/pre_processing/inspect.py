@@ -40,6 +40,7 @@ class InspectionResult:
     extra_outputs: tuple[Path, ...] = ()
     sheet_order: tuple[str, ...] = ()
     sheet_pdfs: tuple[tuple[str, Path], ...] = ()
+    sheet_page_ranges: tuple[tuple[str, int, int], ...] = ()
 
 
 def prepare_doc_output_dir(input_path: str | Path, outputs_root: str | Path = "outputs") -> Path:
@@ -279,6 +280,18 @@ def _prepare_tall_paper_xlsx(src: Path, dst: Path) -> None:
                 page_setup.attrib["fitToWidth"] = "1"
                 page_setup.attrib["fitToHeight"] = "0"
                 data = ET.tostring(ws_root, encoding="utf-8", xml_declaration=True)
+            elif item.filename == "xl/styles.xml":
+                # Normalize Excel stacked-vertical cells (textRotation=255) to horizontal wrapped text
+                # so LibreOffice Calc (tdf#116220) does not overflow them across adjacent rows.
+                styles_root = ET.fromstring(data)
+                styles_changed = False
+                for align in styles_root.findall(f".//{{{_SS_NS}}}alignment"):
+                    if align.attrib.get("textRotation") == "255":
+                        align.attrib["textRotation"] = "0"
+                        align.attrib["wrapText"] = "1"
+                        styles_changed = True
+                if styles_changed:
+                    data = ET.tostring(styles_root, encoding="utf-8", xml_declaration=True)
             zout.writestr(item, data)
 
 
@@ -385,24 +398,51 @@ def _find_whitespace_cuts(
     return effective_w, (slices or [(0.0, effective_h)])
 
 
-def _write_sheet_pdf_with_smart_split(src_doc, page_idx: int, dst_pdf: Path) -> None:
-    """Extract `src_doc[page_idx]` into `dst_pdf`, trimming blank paper and splitting at white gaps."""
+def _append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tuple[int, int]:
+    """Append `src_doc[page_idx]` into `out_doc`, trimming blank paper and splitting at white gaps.
+
+    Returns `(start_page_1based, end_page_1based)` in `out_doc`.
+    """
     import pymupdf
 
     src_page = src_doc[page_idx]
     content_w, slices = _find_whitespace_cuts(src_page)
+    start_page = len(out_doc) + 1
+    for y0, y1 in slices:
+        slice_h = y1 - y0
+        new_page = out_doc.new_page(width=content_w, height=slice_h)
+        clip = pymupdf.Rect(0.0, y0, content_w, y1)
+        new_page.show_pdf_page(pymupdf.Rect(0.0, 0.0, content_w, slice_h), src_doc, page_idx, clip=clip)
+    return start_page, len(out_doc)
 
-    dst_pdf.parent.mkdir(parents=True, exist_ok=True)
-    out_doc = pymupdf.open()
-    try:
-        for y0, y1 in slices:
-            slice_h = y1 - y0
-            new_page = out_doc.new_page(width=content_w, height=slice_h)
-            clip = pymupdf.Rect(0.0, y0, content_w, y1)
-            new_page.show_pdf_page(pymupdf.Rect(0.0, 0.0, content_w, slice_h), src_doc, page_idx, clip=clip)
-        out_doc.save(dst_pdf, garbage=3, deflate=True)
-    finally:
-        out_doc.close()
+
+def convert_xlsx_to_smart_pdf(
+    src: Path,
+    dst: Path,
+    *,
+    soffice_path: str | None = None,
+    timeout: int = 120,
+) -> Path:
+    """Export all sheets of an XLSX workbook into a single PDF using tall paper + whitespace splitting."""
+    import pymupdf
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="xlsx_preview_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tall_xlsx = tmp_root / f"{src.stem}__tall.xlsx"
+        tall_pdf = tmp_root / f"{src.stem}__tall.pdf"
+        _prepare_tall_paper_xlsx(src, tall_xlsx)
+        convert_with_libreoffice(tall_xlsx, tall_pdf, "pdf", soffice_path=soffice_path, timeout=timeout)
+        sdoc = pymupdf.open(tall_pdf)
+        odoc = pymupdf.open()
+        try:
+            for i in range(len(sdoc)):
+                _append_sheet_pages_with_smart_split(sdoc, i, odoc)
+            odoc.save(dst, garbage=3, deflate=True)
+        finally:
+            sdoc.close()
+            odoc.close()
+    return dst
 
 
 def _split_and_convert_xlsx(
@@ -413,12 +453,12 @@ def _split_and_convert_xlsx(
     soffice_path: str | None = None,
     timeout: int = 120,
 ) -> InspectionResult:
-    """Convert red-flagged sheets to `<stem>__<sheet>.pdf` without mid-figure page cuts and keep clean sheets in `.xlsx`.
+    """Convert all red-flagged sheets into a single PDF (`<stem>__dirty.pdf` or `<stem>.pdf`) and keep clean sheets in `.xlsx`.
 
     Fast path: patches every sheet to tall continuous paper (420mm x 3500mm, fitToWidth=1),
     exports the entire workbook once via LibreOffice (1 page per sheet, zero clipping), then
-    trims trailing blank paper and vector-splits tall sheets at 100%-white horizontal gaps.
-    Falls back to per-sheet isolation if any sheet spans >1 page or Calc skips a blank sheet.
+    trims trailing blank paper and vector-splits tall sheets at 100%-white horizontal gaps into
+    one combined PDF while recording `sheet_page_ranges`.
     """
     import openpyxl
     import pymupdf
@@ -429,13 +469,16 @@ def _split_and_convert_xlsx(
     clean_sheets = [s for s in all_sheets if s not in sheet_flags]
     wb.close()
 
-    pdf_outputs: list[Path] = []
-    sheet_pdfs: list[tuple[str, Path]] = []
+    merged_pdf = out_dir / f"{src.stem}_dirty.pdf"
+    merged_pdf.parent.mkdir(parents=True, exist_ok=True)
+    sheet_page_ranges: list[tuple[str, int, int]] = []
+
     with tempfile.TemporaryDirectory(prefix="xlsx_split_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         used_tall_single_pass = False
         tall_xlsx = tmp_root / f"{src.stem}__tall.xlsx"
         combined_pdf = tmp_root / f"{src.stem}__tall.pdf"
+        out_doc = pymupdf.open()
         try:
             _prepare_tall_paper_xlsx(src, tall_xlsx)
             convert_with_libreoffice(
@@ -450,11 +493,8 @@ def _split_and_convert_xlsx(
                 if len(src_doc) == len(all_sheets):
                     sheet_to_idx = {name: i for i, name in enumerate(all_sheets)}
                     for sname in dirty_sheets:
-                        safe_sheet = re.sub(r'[<>:"/\\|?*\s]+', "_", sname).strip("_") or "sheet"
-                        pdf_dst = out_dir / f"{src.stem}__{safe_sheet}.pdf"
-                        _write_sheet_pdf_with_smart_split(src_doc, sheet_to_idx[sname], pdf_dst)
-                        pdf_outputs.append(pdf_dst)
-                        sheet_pdfs.append((sname, pdf_dst))
+                        p0, p1 = _append_sheet_pages_with_smart_split(src_doc, sheet_to_idx[sname], out_doc)
+                        sheet_page_ranges.append((sname, p0, p1))
                     used_tall_single_pass = True
             finally:
                 src_doc.close()
@@ -462,24 +502,35 @@ def _split_and_convert_xlsx(
             used_tall_single_pass = False
 
         if not used_tall_single_pass:
-            pdf_outputs.clear()
-            sheet_pdfs.clear()
+            out_doc.close()
+            out_doc = pymupdf.open()
+            sheet_page_ranges.clear()
             for sname in dirty_sheets:
                 safe_sheet = re.sub(r'[<>:"/\\|?*\s]+', "_", sname).strip("_") or "sheet"
                 tmp_xlsx = tmp_root / f"{src.stem}__{safe_sheet}.xlsx"
                 _isolate_xlsx_sheet_preserving_drawings(src, tmp_xlsx, sname)
 
-                pdf_dst = out_dir / f"{src.stem}__{safe_sheet}.pdf"
-                convert_with_libreoffice(tmp_xlsx, pdf_dst, "pdf", soffice_path=soffice_path, timeout=timeout)
-                pdf_outputs.append(pdf_dst)
-                sheet_pdfs.append((sname, pdf_dst))
+                tmp_pdf = tmp_root / f"{src.stem}__{safe_sheet}.pdf"
+                convert_with_libreoffice(tmp_xlsx, tmp_pdf, "pdf", soffice_path=soffice_path, timeout=timeout)
+                sdoc = pymupdf.open(tmp_pdf)
+                try:
+                    start_p = len(out_doc) + 1
+                    out_doc.insert_pdf(sdoc)
+                    sheet_page_ranges.append((sname, start_p, len(out_doc)))
+                finally:
+                    sdoc.close()
+
+        try:
+            out_doc.save(merged_pdf, garbage=3, deflate=True)
+        finally:
+            out_doc.close()
 
     all_flags = tuple(dict.fromkeys(f for flist in sheet_flags.values() for f in flist))
     if clean_sheets:
         wb_clean = openpyxl.load_workbook(src)
         for dirty in dirty_sheets:
             del wb_clean[dirty]
-        clean_dst = out_dir / f"{src.stem}.xlsx"
+        clean_dst = out_dir / f"{src.stem}_clean.xlsx"
         wb_clean.save(clean_dst)
         wb_clean.close()
         return InspectionResult(
@@ -489,21 +540,23 @@ def _split_and_convert_xlsx(
             converted=True,
             method="openpyxl+libreoffice",
             red_flags=all_flags,
-            extra_outputs=tuple(pdf_outputs),
+            extra_outputs=(merged_pdf,),
             sheet_order=tuple(all_sheets),
-            sheet_pdfs=tuple(sheet_pdfs),
+            sheet_pdfs=(),
+            sheet_page_ranges=tuple(sheet_page_ranges),
         )
 
     return InspectionResult(
         src,
-        pdf_outputs[0],
+        merged_pdf,
         "pdf",
         converted=True,
         method="libreoffice",
         red_flags=all_flags,
-        extra_outputs=tuple(pdf_outputs[1:]),
+        extra_outputs=(),
         sheet_order=tuple(all_sheets),
-        sheet_pdfs=tuple(sheet_pdfs),
+        sheet_pdfs=(),
+        sheet_page_ranges=tuple(sheet_page_ranges),
     )
 
 
