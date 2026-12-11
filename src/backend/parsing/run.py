@@ -81,6 +81,7 @@ def _merge_xlsx_sheets(
         pad_res = parse_with_paddle(
             dirty_pdf,
             on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
+            use_doc_orientation_classify=False,
         )
         parse_ms += _ms(t_p)
         t_u = time.perf_counter()
@@ -91,6 +92,7 @@ def _merge_xlsx_sheets(
             red_flags=insp.red_flags,
             pdf_path=dirty_pdf,
             output_dir=doc_dir,
+            synthetic_pages=True,
         )
         dirty_pages = list(u_dirty.get("pages") or [])
         page_to_sheet: dict[int, str] = {}
@@ -139,7 +141,7 @@ def _merge_xlsx_sheets(
         for idx, (sname, pdf_path) in enumerate(insp.sheet_pdfs, start=1):
             _emit(on_progress, "core", "parse", f"Parsing dirty sheet {idx}/{total_dirty} ({sname}) via PaddleOCR-VL...")
             t_p = time.perf_counter()
-            pad_res = parse_with_paddle(pdf_path)
+            pad_res = parse_with_paddle(pdf_path, use_doc_orientation_classify=False)
             parse_ms += _ms(t_p)
             t_u = time.perf_counter()
             u_dirty = from_paddle(
@@ -254,9 +256,11 @@ def parse(
     elif insp_res.target_format == "pdf":
         _emit(on_progress, "core", "parse", "Parsing PDF via PaddleOCR-VL...")
         t0 = time.perf_counter()
+        is_native_pdf = insp_res.source_path.suffix.lower() == ".pdf"
         pad_res = parse_with_paddle(
             insp_res.output_path,
             on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
+            use_doc_orientation_classify=is_native_pdf,
         )
         parse_ms = _ms(t0)
         t0 = time.perf_counter()
@@ -286,10 +290,29 @@ def parse(
         unify_ms = _ms(t0)
         _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
 
+    # 3. Post-parser: Structure -> Annotate (strikethrough) -> VLM enrichment -> Render both Markdown modes
+    from backend.parsing.post_processing.structure.run import normalize_structure
+
+    _emit(on_progress, "post", "structure", "Normalizing structure (overlaps, headers, tables, footnotes)...")
+    t0 = time.perf_counter()
+    before_blocks = unified.get("blocks") or []
+    is_docling_only = (unified.get("document") or {}).get("parser_backend") == "xml_docling"
+    unified["blocks"] = normalize_structure(
+        before_blocks,
+        pages_meta=unified.get("pages") or [],
+        merge_tables=not is_docling_only,
+    )
+    structure_ms = _ms(t0)
+    _emit(
+        on_progress,
+        "post",
+        "structure",
+        f"Normalized structure ({len(before_blocks)} → {len(unified['blocks'])} blocks)",
+    )
+
     unified_json_path = doc_dir / f"{stem}.json"
     unified_json_path.write_text(json.dumps(unified, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 3. Post-parser: Annotate (strikethrough) -> VLM enrichment -> Render both Markdown modes
     annotate_usage: dict[str, Any] = {
         "model": "",
         "calls": 0,
@@ -351,10 +374,10 @@ def parse(
                 from backend.parsing.pre_processing.inspect import convert_xlsx_to_smart_pdf
 
                 convert_xlsx_to_smart_pdf(insp_res.source_path, preview_pdf_path)
-        elif ext in (".docx", ".pptx", ".xls", ".xlsm", ".xlsb", ".ods"):
-            from backend.parsing.pre_processing.normalize import convert_with_libreoffice
+        elif ext in (".docx", ".pptx"):
+            from backend.parsing.pre_processing.office_com import convert_with_office_com
 
-            convert_with_libreoffice(insp_res.source_path, preview_pdf_path, "pdf")
+            convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
     render_ms = _ms(t0)
     assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
     _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
@@ -370,13 +393,14 @@ def parse(
         "stages": {
             "pre": {"latency_ms": norm_ms + insp_ms},
             "core": {"latency_ms": parse_ms + unify_ms},
-            "post": {"latency_ms": annotate_ms + enrich_ms + render_ms},
+            "post": {"latency_ms": structure_ms + annotate_ms + enrich_ms + render_ms},
         },
         "steps": {
             "normalize": {"latency_ms": norm_ms},
             "inspect": {"latency_ms": insp_ms},
             "parse": {"latency_ms": parse_ms},
             "unify": {"latency_ms": unify_ms},
+            "structure": {"latency_ms": structure_ms},
             "annotate": {
                 "latency_ms": annotate_ms,
                 "calls": annotate_usage["calls"],
