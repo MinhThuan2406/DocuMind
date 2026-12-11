@@ -19,6 +19,7 @@ interface BlockCardProps {
   block: UnifiedBlock;
   mdText: string;
   isSelected: boolean;
+  linkable: boolean;
   onClick: (block: UnifiedBlock) => void;
 }
 
@@ -26,6 +27,7 @@ const MemoBlockCard = memo(function MemoBlockCard({
   block,
   mdText,
   isSelected,
+  linkable,
   onClick,
 }: BlockCardProps) {
   const isExcluded = block.include_in_markdown === false;
@@ -40,17 +42,15 @@ const MemoBlockCard = memo(function MemoBlockCard({
   return (
     <div
       id={`md-block-${block.id}`}
-      onClick={() => onClick(block)}
-      className={`cursor-pointer rounded-lg border p-2.5 text-xs ${
-        isSelected
+      onClick={linkable ? () => onClick(block) : undefined}
+      className={`${linkable ? "cursor-pointer" : ""} rounded-lg border p-2.5 text-xs ${
+        isSelected && linkable
           ? "border-[#7b35d8] bg-[#f3ecfc]/50 ring-1 ring-[#7b35d8]"
           : isExcluded
             ? "border-dashed border-[#dcdcdc] bg-[#f7f7f8]/70 opacity-75 hover:opacity-100"
             : isFootnote
               ? "border-[#e2e8f0] border-l-2 border-l-[#94a3b8] bg-[#f8fafc] hover:border-[#cbd5e1] hover:bg-[#f1f5f9]/70"
-              : isCaption
-                ? "border-[#fde68a] border-l-2 border-l-[#d97706] bg-[#fffbeb]/50 hover:border-[#fcd34d]"
-                : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
+              : "border-[#e7e7e7] bg-white hover:border-[#cccccc] hover:bg-[#f7f7f8]/60"
       }`}
     >
       <div className="mb-1 flex items-center justify-between text-[10px] text-[#777777]">
@@ -58,10 +58,6 @@ const MemoBlockCard = memo(function MemoBlockCard({
           {isFootnote ? (
             <span className="rounded bg-[#e2e8f0] px-1.5 py-0.5 text-[9px] font-semibold text-[#475569]">
               footnote
-            </span>
-          ) : isCaption ? (
-            <span className="rounded bg-[#fef3c7] px-1.5 py-0.5 text-[9px] font-semibold text-[#92400e]">
-              caption
             </span>
           ) : (
             <span>{block.type}</span>
@@ -91,16 +87,19 @@ const MemoRenderedBlock = memo(function MemoRenderedBlock({
   block,
   mdText,
   isSelected,
+  linkable,
   onClick,
 }: BlockCardProps) {
   return (
     <div
       id={`rendered-block-${block.id}`}
-      onClick={() => onClick(block)}
-      className={`cursor-pointer rounded px-1.5 py-0.5 ${
-        isSelected
+      onClick={linkable ? () => onClick(block) : undefined}
+      className={`${linkable ? "cursor-pointer" : ""} rounded px-1.5 py-0.5 ${
+        isSelected && linkable
           ? "bg-[#f3ecfc]/70 ring-1 ring-[#7b35d8]/50"
-          : "hover:bg-[#f7f7f8]"
+          : linkable
+            ? "hover:bg-[#f7f7f8]"
+            : ""
       }`}
     >
       <MarkdownRenderer content={mdText} />
@@ -112,16 +111,19 @@ const MemoRawBlock = memo(function MemoRawBlock({
   block,
   mdText,
   isSelected,
+  linkable,
   onClick,
 }: BlockCardProps) {
   return (
     <div
       id={`raw-block-${block.id}`}
-      onClick={() => onClick(block)}
-      className={`cursor-pointer rounded px-1.5 py-0.5 ${
-        isSelected
+      onClick={linkable ? () => onClick(block) : undefined}
+      className={`${linkable ? "cursor-pointer" : ""} rounded px-1.5 py-0.5 ${
+        isSelected && linkable
           ? "bg-[#f3ecfc] ring-1 ring-[#7b35d8]/50"
-          : "hover:bg-white/80"
+          : linkable
+            ? "hover:bg-white/80"
+            : ""
       }`}
     >
       {mdText}
@@ -179,6 +181,11 @@ export function ParsingReviewView({
   const [showExcluded, setShowExcluded] = useState(false);
   const [activePage, setActivePage] = useState(1);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
+  const [pdfJumpRequest, setPdfJumpRequest] = useState<{
+    blockId: string;
+    pageNo: number;
+    nonce: number;
+  } | null>(null);
   const [jsonSearch, setJsonSearch] = useState("");
 
   const filteredDocs = useMemo(() => {
@@ -215,6 +222,7 @@ export function ParsingReviewView({
     setError(null);
     setActivePage(1);
     setHighlightedBlockId(null);
+    setPdfJumpRequest(null);
     setMdMode("preview");
     setMdView("full");
 
@@ -283,32 +291,12 @@ export function ParsingReviewView({
     };
   }, [activeTab, mdView, mdMode, effectiveDocId, currentDocStatus, fullMdCache]);
 
-  const handleClickBlock = useCallback((block: UnifiedBlock) => {
-    const targetPage = block.provenance?.page_no ?? 1;
-    setActivePage(targetPage);
-    setHighlightedBlockId(block.id);
-  }, []);
-
-  const scrollToInspectorBlock = useCallback((blockId: string) => {
-    setHighlightedBlockId(blockId);
-    setActiveTab("markdown");
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const el =
-          document.getElementById(`rendered-block-${blockId}`) ??
-          document.getElementById(`md-block-${blockId}`) ??
-          document.getElementById(`raw-block-${blockId}`);
-        el?.scrollIntoView({ behavior: "auto", block: "center" });
-      });
-    });
-  }, []);
-
-  const handleSelectCanvasBlock = useCallback(
-    (block: UnifiedBlock) => {
-      scrollToInspectorBlock(block.id);
-    },
-    [scrollToInspectorBlock],
-  );
+  const hasLinkableProvenance = useMemo(() => {
+    if (!payload?.blocks) return false;
+    return payload.blocks.some(
+      (b) => b.provenance?.page_no != null || b.provenance?.bbox != null,
+    );
+  }, [payload]);
 
   const excludedCount = useMemo(() => {
     if (!payload?.blocks) return 0;
@@ -326,13 +314,124 @@ export function ParsingReviewView({
     });
   }, [payload, mdMode, showExcluded]);
 
+  const diagramBlocks = useMemo(() => {
+    if (!payload?.blocks) return [];
+    return payload.blocks.filter((b) => {
+      const md = b.markdown?.preview ?? "";
+      return md.includes("```mermaid") || md.includes("```mxgraph");
+    });
+  }, [payload]);
+
+  const imageAssets = useMemo(() => {
+    if (!currentDoc) return [];
+    const blockByImgName = new Map<string, UnifiedBlock>();
+    for (const b of payload?.blocks ?? []) {
+      const rawImg = typeof b.payload?.image_path === "string" ? b.payload.image_path : "";
+      if (!rawImg) continue;
+      const norm = rawImg.replace(/\\/g, "/");
+      const base = norm.split("/").pop() ?? norm;
+      blockByImgName.set(norm, b);
+      blockByImgName.set(base, b);
+    }
+    return (currentDoc.output_files ?? [])
+      .filter((f) => /\.(png|jpe?g|webp|svg)$/i.test(f) && !/(^|\/)_pages\//i.test(f))
+      .map((f) => {
+        const norm = f.replace(/\\/g, "/");
+        const base = norm.split("/").pop() ?? norm;
+        return {
+          name: f,
+          url: `/files/${encodeURIComponent(currentDoc.doc_id)}/${f
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/")}`,
+          block: blockByImgName.get(norm) ?? blockByImgName.get(base) ?? null,
+        };
+      });
+  }, [currentDoc, payload]);
+
+  const handleClickBlock = useCallback(
+    (block: UnifiedBlock) => {
+      if (!hasLinkableProvenance) return;
+      const targetPage = block.provenance?.page_no;
+      if (!targetPage) return;
+      setActivePage(targetPage);
+      setHighlightedBlockId(block.id);
+      setPdfJumpRequest({ blockId: block.id, pageNo: targetPage, nonce: Date.now() });
+    },
+    [hasLinkableProvenance],
+  );
+
+  const scrollToElementId = useCallback((elId: string) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const el = document.getElementById(elId);
+        el?.scrollIntoView({ behavior: "auto", block: "center" });
+      });
+    });
+  }, []);
+
+  const scrollToMarkdownBlock = useCallback(
+    (blockId: string) => {
+      setHighlightedBlockId(blockId);
+      setActiveTab("markdown");
+      const targetId =
+        mdView === "full"
+          ? `rendered-block-${blockId}`
+          : mdView === "blocks"
+            ? `md-block-${blockId}`
+            : `raw-block-${blockId}`;
+      scrollToElementId(targetId);
+    },
+    [mdView, scrollToElementId],
+  );
+
+  const handleSelectCanvasBlock = useCallback(
+    (block: UnifiedBlock) => {
+      if (!hasLinkableProvenance) return;
+      if (activeTab === "diagrams") {
+        const match = diagramBlocks.find((d) => d.id === block.id);
+        if (match) {
+          setHighlightedBlockId(match.id);
+          scrollToElementId(`recovery-block-${match.id}`);
+          return;
+        }
+      } else if (activeTab === "assets") {
+        const match = imageAssets.find((img) => img.block?.id === block.id);
+        if (match?.block) {
+          setHighlightedBlockId(match.block.id);
+          scrollToElementId(`asset-block-${match.block.id}`);
+          return;
+        }
+      }
+      scrollToMarkdownBlock(block.id);
+    },
+    [hasLinkableProvenance, activeTab, diagramBlocks, imageAssets, scrollToElementId, scrollToMarkdownBlock],
+  );
+
   const handleSelectPage = useCallback(
     (pageNo: number) => {
+      if (!hasLinkableProvenance) return;
+      if (activeTab === "diagrams") {
+        const match = diagramBlocks.find((b) => b.provenance?.page_no === pageNo);
+        if (match) {
+          setHighlightedBlockId(match.id);
+          scrollToElementId(`recovery-block-${match.id}`);
+        }
+        return;
+      }
+      if (activeTab === "assets") {
+        const match = imageAssets.find((img) => img.block?.provenance?.page_no === pageNo);
+        if (match?.block) {
+          setHighlightedBlockId(match.block.id);
+          scrollToElementId(`asset-block-${match.block.id}`);
+        }
+        return;
+      }
       const match = visibleBlocks.find((b) => b.provenance?.page_no === pageNo);
       if (!match) return;
-      scrollToInspectorBlock(match.id);
+      scrollToMarkdownBlock(match.id);
     },
-    [visibleBlocks, scrollToInspectorBlock],
+    [hasLinkableProvenance, activeTab, diagramBlocks, imageAssets, visibleBlocks, scrollToElementId, scrollToMarkdownBlock],
   );
 
   const fullMdContent = useMemo(() => {
@@ -362,27 +461,6 @@ export function ParsingReviewView({
       .slice(0, 400)
       .join("\n");
   }, [payload, jsonSearch]);
-
-  const imageAssets = useMemo(() => {
-    if (!currentDoc) return [];
-    return (currentDoc.output_files ?? [])
-      .filter((f) => /\.(png|jpe?g|webp|svg)$/i.test(f) && !/(^|\/)_pages\//i.test(f))
-      .map((f) => ({
-        name: f,
-        url: `/files/${encodeURIComponent(currentDoc.doc_id)}/${f
-          .split("/")
-          .map(encodeURIComponent)
-          .join("/")}`,
-      }));
-  }, [currentDoc]);
-
-  const diagramBlocks = useMemo(() => {
-    if (!payload?.blocks) return [];
-    return payload.blocks.filter((b) => {
-      const md = b.markdown?.preview ?? "";
-      return md.includes("```mermaid") || md.includes("```mxgraph");
-    });
-  }, [payload]);
 
   return (
     <div className="relative flex h-full w-full overflow-hidden pl-9">
@@ -526,9 +604,10 @@ export function ParsingReviewView({
               numPages={payload?.document?.num_pages}
               blocks={visibleBlocks}
               activePage={activePage}
-              highlightedBlockId={highlightedBlockId}
+              highlightedBlockId={hasLinkableProvenance ? highlightedBlockId : null}
+              pdfJumpRequest={pdfJumpRequest}
               onSelectBlock={handleSelectCanvasBlock}
-              onSelectPage={handleSelectPage}
+              onSelectPage={hasLinkableProvenance ? handleSelectPage : undefined}
               isLoading={loading || !payload}
             />
           ) : loading ? (
@@ -690,6 +769,7 @@ export function ParsingReviewView({
                           block={block}
                           mdText={mdText}
                           isSelected={block.id === highlightedBlockId}
+                          linkable={hasLinkableProvenance && block.provenance?.page_no != null}
                           onClick={handleClickBlock}
                         />
                       );
@@ -713,6 +793,7 @@ export function ParsingReviewView({
                           block={block}
                           mdText={mdText}
                           isSelected={block.id === highlightedBlockId}
+                          linkable={hasLinkableProvenance && block.provenance?.page_no != null}
                           onClick={handleClickBlock}
                         />
                       );
@@ -746,6 +827,7 @@ export function ParsingReviewView({
                           block={block}
                           mdText={mdText}
                           isSelected={block.id === highlightedBlockId}
+                          linkable={hasLinkableProvenance && block.provenance?.page_no != null}
                           onClick={handleClickBlock}
                         />
                       );
@@ -772,11 +854,20 @@ export function ParsingReviewView({
                         const figStem = rawImg
                           ? (rawImg.split(/[\\/]/).pop() ?? rawImg).replace(/\.[^.]+$/, "")
                           : blk.id;
+                        const canLink = hasLinkableProvenance && blk.provenance?.page_no != null;
+                        const isSelected = canLink && blk.id === highlightedBlockId;
                         return (
                           <div
                             key={blk.id}
-                            onClick={() => handleClickBlock(blk)}
-                            className="cursor-pointer rounded-lg border border-[#e7e7e7] p-3 hover:border-[#7b35d8]"
+                            id={`recovery-block-${blk.id}`}
+                            onClick={canLink ? () => handleClickBlock(blk) : undefined}
+                            className={`${canLink ? "cursor-pointer" : ""} rounded-lg border p-3 ${
+                              isSelected
+                                ? "border-[#7b35d8] bg-[#f3ecfc]/40 ring-1 ring-[#7b35d8]"
+                                : canLink
+                                  ? "border-[#e7e7e7] hover:border-[#7b35d8]"
+                                  : "border-[#e7e7e7]"
+                            }`}
                           >
                             <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#777777]">
                               <span className="font-mono font-semibold text-[#171717]">
@@ -802,23 +893,43 @@ export function ParsingReviewView({
                   ) : (
                     <>
                       <div className="grid grid-cols-1 gap-3">
-                        {imageAssets.map((img) => (
-                          <div
-                            key={img.name}
-                            className="overflow-hidden rounded-lg border border-[#e7e7e7] bg-[#f7f7f8]"
-                          >
-                            <div className="border-b border-[#e7e7e7] bg-white px-3 py-1.5 text-[11px] font-medium text-[#171717]">
-                              {img.name.split(/[\\/]/).pop() ?? img.name}
+                        {imageAssets.map((img) => {
+                          const blk = img.block;
+                          const canLink = Boolean(
+                            hasLinkableProvenance && blk && blk.provenance?.page_no != null,
+                          );
+                          const isSelected = Boolean(canLink && blk?.id === highlightedBlockId);
+                          return (
+                            <div
+                              key={img.name}
+                              id={blk ? `asset-block-${blk.id}` : undefined}
+                              onClick={canLink && blk ? () => handleClickBlock(blk) : undefined}
+                              className={`${canLink ? "cursor-pointer" : ""} overflow-hidden rounded-lg border bg-[#f7f7f8] ${
+                                isSelected
+                                  ? "border-[#7b35d8] ring-1 ring-[#7b35d8]"
+                                  : canLink
+                                    ? "border-[#e7e7e7] hover:border-[#7b35d8]"
+                                    : "border-[#e7e7e7]"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between border-b border-[#e7e7e7] bg-white px-3 py-1.5 text-[11px] font-medium text-[#171717]">
+                                <span>{img.name.split(/[\\/]/).pop() ?? img.name}</span>
+                                {blk?.provenance?.page_no && (
+                                  <span className="text-[10px] font-normal text-[#777777]">
+                                    Page {blk.provenance.page_no}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex justify-center p-2">
+                                <img
+                                  src={img.url}
+                                  alt={img.name}
+                                  className="max-h-64 rounded object-contain"
+                                />
+                              </div>
                             </div>
-                            <div className="flex justify-center p-2">
-                              <img
-                                src={img.url}
-                                alt={img.name}
-                                className="max-h-64 rounded object-contain"
-                              />
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </>
                   )}

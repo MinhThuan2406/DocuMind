@@ -270,6 +270,7 @@ export interface UnifiedProvenance {
   page_no?: number | null;
   page_end?: number | null;
   bbox?: [number, number, number, number] | number[] | null;
+  extra_bboxes?: Array<{ page_no: number; bbox: number[] }> | null;
   source_backend?: string | null;
   source_label?: string | null;
   source_id?: string | null;

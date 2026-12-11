@@ -20,6 +20,7 @@ export interface UnifiedDocumentViewerProps {
   activePage: number;
   onPageChange?: (page: number) => void;
   highlightedBlockId: string | null;
+  pdfJumpRequest?: { blockId: string; pageNo: number; nonce: number } | null;
   onSelectBlock: (block: UnifiedBlock) => void;
   onSelectPage?: (pageNo: number) => void;
   isLoading?: boolean;
@@ -141,6 +142,7 @@ export function UnifiedDocumentViewer({
   blocks,
   activePage,
   highlightedBlockId,
+  pdfJumpRequest,
   onSelectBlock,
   onSelectPage,
   isLoading,
@@ -148,7 +150,7 @@ export function UnifiedDocumentViewer({
 }: UnifiedDocumentViewerProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
-  const lastScrolledBlockRef = useRef<string | null>(null);
+  const lastJumpNonceRef = useRef<number>(0);
   const suppressObserverUntilRef = useRef<number>(0);
 
   // Local currentPage avoids re-rendering parent ParsingReviewView (Markdown column) while scrolling
@@ -207,10 +209,24 @@ export function UnifiedDocumentViewer({
     const map = new Map<number, UnifiedBlock[]>();
     for (const b of blocks) {
       const pNo = b.provenance?.page_no;
-      if (!pNo || !b.provenance?.bbox) continue;
-      const arr = map.get(pNo) ?? [];
-      arr.push(b);
-      map.set(pNo, arr);
+      if (pNo && b.provenance?.bbox) {
+        const arr = map.get(pNo) ?? [];
+        arr.push(b);
+        map.set(pNo, arr);
+      }
+      for (const eb of b.provenance?.extra_bboxes ?? []) {
+        if (!eb.page_no || !eb.bbox || eb.bbox.length < 4) continue;
+        const arr = map.get(eb.page_no) ?? [];
+        arr.push({
+          ...b,
+          provenance: {
+            ...b.provenance,
+            page_no: eb.page_no,
+            bbox: eb.bbox,
+          },
+        });
+        map.set(eb.page_no, arr);
+      }
     }
     return map;
   }, [blocks]);
@@ -274,20 +290,19 @@ export function UnifiedDocumentViewer({
     [totalPages],
   );
 
-  // Sync when user clicks a block in the Markdown panel
+  // Sync PDF scroll ONLY when triggered from the right-hand Inspector (never yank PDF when clicking inside PDF)
   useEffect(() => {
-    if (!highlightedBlockId || lastScrolledBlockRef.current === highlightedBlockId) return;
-    lastScrolledBlockRef.current = highlightedBlockId;
-    const target = blocks.find((b) => b.id === highlightedBlockId);
-    const targetPage = target?.provenance?.page_no ?? activePage;
+    if (!pdfJumpRequest || pdfJumpRequest.nonce === lastJumpNonceRef.current) return;
+    lastJumpNonceRef.current = pdfJumpRequest.nonce;
+    const targetPage = pdfJumpRequest.pageNo || activePage;
     if (targetPage) {
       jumpToPage(targetPage);
     }
     requestAnimationFrame(() => {
-      const bboxEl = document.getElementById(`unified-bbox-${highlightedBlockId}`);
+      const bboxEl = document.getElementById(`unified-bbox-${pdfJumpRequest.blockId}`);
       if (bboxEl) bboxEl.scrollIntoView({ behavior: "auto", block: "center" });
     });
-  }, [highlightedBlockId, blocks, activePage, jumpToPage]);
+  }, [pdfJumpRequest, activePage, jumpToPage]);
 
   const safeCurrentPage = Math.max(1, Math.min(totalPages || 1, currentPage));
   const targetFitWidth = Math.max(240, containerWidth > 80 ? containerWidth - 48 : 640);
