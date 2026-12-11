@@ -23,6 +23,10 @@ services:
     env_file:
       - path: ./src/backend/.env
         required: false
+    environment:
+      - OFFICE_COM_URL=http://host.docker.internal:8001
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
       - ./src/backend:/app/src/backend:ro

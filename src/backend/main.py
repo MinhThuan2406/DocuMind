@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.parsing.parser.xml_docling import warmup_docling
 from backend.parsing.post_processing.render.run import render_block
-from backend.parsing.pre_processing.inspect import convert_with_libreoffice
+from backend.parsing.pre_processing.normalize import convert_with_libreoffice
 from backend.parsing.run import parse
 
 DEMO_ROOT = Path(__file__).resolve().parents[2]

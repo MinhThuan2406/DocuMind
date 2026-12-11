@@ -27,6 +27,7 @@ from backend.parsing.pre_processing.normalize import (
     convert_with_libreoffice,
     get_target_format,
 )
+from backend.parsing.pre_processing.office_com import convert_with_office_com
 
 
 @dataclass(frozen=True)
@@ -295,20 +296,88 @@ def _prepare_tall_paper_xlsx(src: Path, dst: Path) -> None:
             zout.writestr(item, data)
 
 
+def _collect_page_row_cut_guides(page, effective_w: float) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[float]]:
+    """Extract word y-spans, embedded image y-spans, and wide horizontal vector rule y-coords."""
+    word_spans = [(float(w[1]) - 0.5, float(w[3]) + 0.5) for w in page.get_text("words")]
+
+    img_spans: list[tuple[float, float]] = []
+    for img in page.get_images(full=False):
+        for ir in page.get_image_rects(img[0]):
+            if ir.height > 4.0 and ir.width > 4.0:
+                img_spans.append((float(ir.y0), float(ir.y1)))
+
+    min_rule_w = max(80.0, 0.30 * effective_w)
+    h_ys: set[float] = set()
+    for d in page.get_drawings():
+        for item in d.get("items") or ():
+            kind = item[0]
+            if kind == "l":
+                p1, p2 = item[1], item[2]
+                if abs(p2.y - p1.y) <= 2.0 and abs(p2.x - p1.x) >= min_rule_w:
+                    h_ys.add(round(0.5 * (p1.y + p2.y), 1))
+            elif kind == "re":
+                rr = item[1]
+                if rr.width >= min_rule_w:
+                    if rr.height <= 2.5:
+                        h_ys.add(round(0.5 * (rr.y0 + rr.y1), 1))
+                    else:
+                        h_ys.add(round(float(rr.y0), 1))
+                        h_ys.add(round(float(rr.y1), 1))
+    return word_spans, img_spans, sorted(h_ys)
+
+
+def _find_safe_row_cut(
+    word_spans: list[tuple[float, float]],
+    img_spans: list[tuple[float, float]],
+    h_rule_ys: list[float],
+    lo: float,
+    hi: float,
+    ideal: float,
+) -> float | None:
+    """Find a safe horizontal cut inside `[lo, hi]` that never slices through any word or image."""
+
+    def _is_safe(y: float) -> bool:
+        return not any(y0 < y < y1 for y0, y1 in word_spans) and not any(y0 < y < y1 for y0, y1 in img_spans)
+
+    safe_rules = [y for y in h_rule_ys if lo <= y <= hi and _is_safe(y)]
+    if safe_rules:
+        return min(safe_rules, key=lambda y: abs(y - ideal))
+
+    # Borderless tall table fallback: midpoint of inter-line gaps between text rows
+    merged_rows: list[list[float]] = []
+    for y0, y1 in sorted(word_spans):
+        if not merged_rows or y0 > merged_rows[-1][1]:
+            merged_rows.append([y0, y1])
+        else:
+            merged_rows[-1][1] = max(merged_rows[-1][1], y1)
+
+    safe_gaps: list[float] = []
+    for i in range(len(merged_rows) - 1):
+        mid = 0.5 * (merged_rows[i][1] + merged_rows[i + 1][0])
+        if lo <= mid <= hi and _is_safe(mid):
+            safe_gaps.append(mid)
+    if safe_gaps:
+        return min(safe_gaps, key=lambda y: abs(y - ideal))
+    return None
+
+
 def _find_whitespace_cuts(
     page,
     *,
     max_page_height: float = 1250.0,
+    max_unsplit_height: float = 1600.0,
     target_page_height: float = 950.0,
     min_page_height: float = 300.0,
     min_gap_pt: int = 6,
     white_threshold: int = 252,
     bottom_pad_pt: float = 24.0,
 ) -> tuple[float, list[tuple[float, float]]]:
-    """Trim trailing blank paper and compute vertical (y0, y1) slices cut only at 100%-white bands.
+    """Trim trailing blank paper and compute vertical (y0, y1) slices.
 
-    Renders a fast 72-DPI grayscale horizontal projection (1 px == 1 pt) so no image, diagram,
-    chart, or text line is ever sliced in half. Returns `(content_width, slices)`.
+    Tier 1: prefers 100%-white horizontal bands so charts, diagrams, and medium tables stay whole.
+    Tier 2: when a single unbroken block exceeds `max_unsplit_height` (e.g. a 100+ row table),
+    cuts cleanly on a safe vector row boundary that never slices through any word or embedded image.
+    Returns `(content_width, slices)`.
     """
     import pymupdf
 
@@ -365,6 +434,7 @@ def _find_whitespace_cuts(
         if b0 > 0 and b1 * scale_y < effective_h - 10.0
     ]
 
+    row_guides: tuple[list[tuple[float, float]], list[tuple[float, float]], list[float]] | None = None
     slices: list[tuple[float, float]] = []
     cur_y = 0.0
     while effective_h - cur_y > max_page_height:
@@ -381,12 +451,31 @@ def _find_whitespace_cuts(
             )
             next_y = best_mid
         else:
-            # No white gap in window (e.g. a single giant figure) -> extend to first gap after hi
+            # No white gap in window -> extend to first gap after hi if within max_unsplit_height
             after = [mid for mid, _ in candidates if mid > hi]
-            if after:
+            next_gap = after[0] if after else effective_h
+            if next_gap - cur_y <= max_unsplit_height:
+                if not after:
+                    break
                 next_y = after[0]
             else:
-                break
+                # Tier 2: giant unbroken block (> max_unsplit_height) -> safe row-boundary cut
+                if row_guides is None:
+                    row_guides = _collect_page_row_cut_guides(page, effective_w)
+                safe_y = _find_safe_row_cut(
+                    row_guides[0],
+                    row_guides[1],
+                    row_guides[2],
+                    lo=cur_y + 0.55 * max_page_height,
+                    hi=hi,
+                    ideal=ideal,
+                )
+                if safe_y is not None:
+                    next_y = safe_y
+                elif after:
+                    next_y = after[0]
+                else:
+                    break
 
         if next_y <= cur_y + 1.0 or next_y >= effective_h - 1.0:
             break
@@ -583,8 +672,8 @@ def inspect(
         flags = inspect_office_red_flags(src)
         if flags:
             dst = out_dir / f"{src.stem}.pdf"
-            convert_with_libreoffice(src, dst, "pdf", soffice_path=soffice_path, timeout=timeout)
-            return InspectionResult(src, dst, "pdf", converted=True, method="libreoffice", red_flags=flags)
+            convert_with_office_com(src, dst, "pdf", timeout=timeout)
+            return InspectionResult(src, dst, "pdf", converted=True, method="office_com", red_flags=flags)
 
     if ext == ".xlsx":
         xlsx_flags = inspect_xlsx_sheet_red_flags(src)
