@@ -13,12 +13,31 @@ from backend.parsing.post_processing.annotate.strikethrough.xml import DEL_END, 
 _DEL_RE = re.compile(re.escape(DEL_START) + r"(.*?)" + re.escape(DEL_END), re.DOTALL)
 
 
+def _wrap_md_strike(inner: str) -> str:
+    """Wrap struck text with `~~...~~` per non-empty line so `remark-gfm` renders cleanly."""
+    if not inner:
+        return ""
+    lines = inner.split("\n")
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            out.append(line)
+            continue
+        lead_len = len(line) - len(line.lstrip())
+        trail_len = len(line) - len(line.rstrip())
+        lead = line[:lead_len]
+        trail = line[len(line) - trail_len :] if trail_len else ""
+        out.append(f"{lead}~~{stripped}~~{trail}")
+    return "\n".join(out)
+
+
 def _replace_del_markers(text: str, *, html_mode: bool = False) -> str:
     if not text or DEL_START not in text:
         return text
     if html_mode:
         return _DEL_RE.sub(r"<del>\1</del>", text)
-    return _DEL_RE.sub(r"~~\1~~", text)
+    return _DEL_RE.sub(lambda m: _wrap_md_strike(m.group(1)), text)
 
 
 def normalize_del_markers(doc: dict[str, Any]) -> int:
@@ -52,28 +71,31 @@ def normalize_del_markers(doc: dict[str, Any]) -> int:
     return updated
 
 
+def _resolve_strikethrough_pdf(src_json: Path, pdf_path: str | Path | None) -> Path | None:
+    if pdf_path is not None:
+        cand = Path(pdf_path).resolve()
+        return cand if cand.exists() else None
+    for cand in (src_json.parent / f"{src_json.stem}_dirty.pdf", src_json.parent / f"{src_json.stem}.pdf"):
+        if cand.exists():
+            return cand
+    return None
+
+
 def run_strikethrough(
     unified_json_path: str | Path,
     *,
     pdf_path: str | Path | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Run both XML marker normalization and PDF strikethrough annotation."""
+    """Run both XML marker normalization and PDF strikethrough annotation (`<stem>_dirty.pdf` or `<stem>.pdf`)."""
     src = Path(unified_json_path).resolve()
     doc = json.loads(src.read_text(encoding="utf-8"))
 
     xml_updated = normalize_del_markers(doc)
     pdf_stats = {"scanned": 0, "direct_wrapped": 0, "vision_annotated": 0}
 
-    if pdf_path:
-        resolved_pdf: Path | None = Path(pdf_path).resolve()
-    else:
-        resolved_pdf = next(
-            (p for p in (src.parent / f"{src.stem}_dirty.pdf", src.parent / f"{src.stem}.pdf") if p.exists()),
-            None,
-        )
-
-    if resolved_pdf is not None and resolved_pdf.exists():
+    resolved_pdf = _resolve_strikethrough_pdf(src, pdf_path)
+    if resolved_pdf is not None:
         pdf_stats = annotate_pdf_strikethrough(doc, resolved_pdf, **kwargs)
 
     src.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -114,7 +114,9 @@ async def annotate_pdf_strikethrough_async(
             if res.route == "direct_wrap":
                 if _apply_direct_wrap(blk, res.struck_phrases):
                     direct_wrapped += 1
-                continue
+                    continue
+                # Vector detector confirmed strike line(s) on PDF, but PyMuPDF text differed
+                # from OCR text (e.g. Unicode math italics / inline formula) -> escalate to Gemini vision.
 
             crop = crop_block_image(pdfium_doc, img_cache, page_no, bbox, page_w, page_h)
             if crop is None:
@@ -132,7 +134,7 @@ async def annotate_pdf_strikethrough_async(
             on_progress("post", "annotate", f"Annotating {len(vision_queue)} struck block(s) via Gemini...")
         tracker = _UsageTracker(default_model=model or "")
         sem = asyncio.Semaphore(max(1, max_concurrency))
-        cli = genai.Client(api_key=_resolve_api_key(api_key))
+        cli = genai.Client(api_key=_resolve_api_key(api_key), http_options={"api_version": "v1beta"})
 
         async def _run_one(blk: dict[str, Any], crop_img: Image.Image) -> bool:
             async with sem:

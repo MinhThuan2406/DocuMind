@@ -80,13 +80,19 @@ def _has_strike_in_zip(src: Path) -> bool:
                     or n.startswith("word/footer")
                     or n == "word/footnotes.xml"
                 ]
-                return any((b"strike" in data or b":del" in data) for data in (zf.read(t) for t in targets))
+                return any(
+                    (b"strike" in data or b":del" in data or b"tl2br" in data or b"tr2bl" in data)
+                    for data in (zf.read(t) for t in targets)
+                )
             if suffix == ".xlsx":
                 targets = [n for n in ("xl/styles.xml", "xl/sharedStrings.xml") if n in names]
                 return any((b"strike" in data or b"diagonal" in data) for data in (zf.read(t) for t in targets))
             if suffix == ".pptx":
                 targets = [n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
-                return any(b"Strike" in zf.read(t) for t in targets)
+                return any(
+                    (b"Strike" in data or b"lnTlToBr" in data or b"lnBlToTr" in data)
+                    for data in (zf.read(t) for t in targets)
+                )
     except zipfile.BadZipFile:
         return False
     return False
@@ -101,18 +107,40 @@ def _is_docx_run_struck(run_el: ET.Element) -> bool:
     )
 
 
+def _is_docx_border_active(border_el: ET.Element | None) -> bool:
+    if border_el is None:
+        return False
+    val = border_el.attrib.get(f"{{{_W_NS}}}val") or border_el.attrib.get("val") or ""
+    return val.strip().lower() not in ("nil", "none")
+
+
+def _is_docx_cell_x_crossed(tc_el: ET.Element) -> bool:
+    """Return True if a DOCX table cell has both diagonal borders (`tl2br` and `tr2bl`)."""
+    tcpr = tc_el.find(f"{{{_W_NS}}}tcPr")
+    if tcpr is None:
+        return False
+    borders = tcpr.find(f"{{{_W_NS}}}tcBorders")
+    if borders is None:
+        return False
+    return _is_docx_border_active(borders.find(f"{{{_W_NS}}}tl2br")) and _is_docx_border_active(
+        borders.find(f"{{{_W_NS}}}tr2bl")
+    )
+
+
 def _patch_docx_xml(xml_bytes: bytes) -> tuple[bytes, bool]:
     ET.register_namespace("w", _W_NS)
     root = ET.fromstring(xml_bytes)
     changed = False
 
+    w_tc = f"{{{_W_NS}}}tc"
     w_p = f"{{{_W_NS}}}p"
     w_r = f"{{{_W_NS}}}r"
     w_t = f"{{{_W_NS}}}t"
     w_del = f"{{{_W_NS}}}del"
     w_del_text = f"{{{_W_NS}}}delText"
 
-    for p in root.iter(w_p):
+    def _patch_paragraph(p: ET.Element, *, force_struck: bool) -> None:
+        nonlocal changed
         # Convert Track Changes `<w:del><w:r><w:delText>` into regular `<w:r><w:t>` so Docling reads them
         new_children: list[ET.Element] = []
         del_run_ids: set[int] = set()
@@ -130,15 +158,24 @@ def _patch_docx_xml(xml_bytes: bytes) -> tuple[bytes, bool]:
             p[:] = new_children
 
         run_texts: list[tuple[ET.Element, bool]] = []
-        for child in p:
-            if child.tag != w_r:
-                continue
-            struck = (id(child) in del_run_ids) or _is_docx_run_struck(child)
-            for t_el in child.findall(w_t):
+        for r in p.iter(w_r):
+            struck = force_struck or (id(r) in del_run_ids) or _is_docx_run_struck(r)
+            for t_el in r.findall(w_t):
                 run_texts.append((t_el, struck))
 
         if _wrap_contiguous_struck_texts(run_texts):
             changed = True
+
+    def _walk(node: ET.Element, *, in_struck_cell: bool) -> None:
+        for child in node:
+            if child.tag == w_tc:
+                _walk(child, in_struck_cell=_is_docx_cell_x_crossed(child))
+            elif child.tag == w_p:
+                _patch_paragraph(child, force_struck=in_struck_cell)
+            else:
+                _walk(child, in_struck_cell=in_struck_cell)
+
+    _walk(root, in_struck_cell=False)
 
     if not changed:
         return xml_bytes, False
@@ -308,31 +345,57 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
     return any_changed
 
 
+def _is_pptx_diag_active(diag_el: ET.Element | None) -> bool:
+    return diag_el is not None and diag_el.find(f"{{{_A_NS}}}noFill") is None
+
+
+def _is_pptx_cell_x_crossed(tc_el: ET.Element) -> bool:
+    """Return True if a PPTX table cell has both diagonal borders (`lnTlToBr` and `lnBlToTr`)."""
+    tcpr = tc_el.find(f"{{{_A_NS}}}tcPr")
+    if tcpr is None:
+        return False
+    return _is_pptx_diag_active(tcpr.find(f"{{{_A_NS}}}lnTlToBr")) and _is_pptx_diag_active(
+        tcpr.find(f"{{{_A_NS}}}lnBlToTr")
+    )
+
+
 def _inject_pptx(src: Path, dst: Path) -> bool:
     ET.register_namespace("a", _A_NS)
     any_changed = False
+    a_tc = f"{{{_A_NS}}}tc"
     a_p = f"{{{_A_NS}}}p"
     a_r = f"{{{_A_NS}}}r"
     a_rpr = f"{{{_A_NS}}}rPr"
     a_t = f"{{{_A_NS}}}t"
+
+    def _walk(node: ET.Element, *, in_struck_cell: bool) -> bool:
+        mod = False
+        for child in node:
+            if child.tag == a_tc:
+                if _walk(child, in_struck_cell=_is_pptx_cell_x_crossed(child)):
+                    mod = True
+            elif child.tag == a_p:
+                run_texts: list[tuple[ET.Element, bool]] = []
+                for r in child.findall(a_r):
+                    rpr = r.find(a_rpr)
+                    strike_val = (rpr.attrib.get("strike") or "") if rpr is not None else ""
+                    struck = in_struck_cell or strike_val in ("sngStrike", "dblStrike")
+                    t_el = r.find(a_t)
+                    if t_el is not None:
+                        run_texts.append((t_el, struck))
+                if _wrap_contiguous_struck_texts(run_texts):
+                    mod = True
+            else:
+                if _walk(child, in_struck_cell=in_struck_cell):
+                    mod = True
+        return mod
 
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             raw = zin.read(item.filename)
             if item.filename.startswith("ppt/slides/slide") and item.filename.endswith(".xml"):
                 root = ET.fromstring(raw)
-                slide_changed = False
-                for p in root.iter(a_p):
-                    run_texts: list[tuple[ET.Element, bool]] = []
-                    for r in p.findall(a_r):
-                        rpr = r.find(a_rpr)
-                        strike_val = (rpr.attrib.get("strike") or "") if rpr is not None else ""
-                        struck = strike_val in ("sngStrike", "dblStrike")
-                        t_el = r.find(a_t)
-                        if t_el is not None:
-                            run_texts.append((t_el, struck))
-                    if _wrap_contiguous_struck_texts(run_texts):
-                        slide_changed = True
+                slide_changed = _walk(root, in_struck_cell=False)
                 if slide_changed:
                     any_changed = True
                     zout.writestr(item, ET.tostring(root, encoding="utf-8", xml_declaration=True))

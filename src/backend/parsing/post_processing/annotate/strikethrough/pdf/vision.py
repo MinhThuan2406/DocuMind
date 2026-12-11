@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 import cv2
@@ -155,6 +156,33 @@ def has_strike_cv(pil_img: Image.Image, *, btype: str = "paragraph") -> bool:
     return False
 
 
+_DUP_TD_OPEN_RE = re.compile(r"<td\b[^>]*>\s*(<td\b[^>]*>)", re.IGNORECASE)
+_DUP_TH_OPEN_RE = re.compile(r"<th\b[^>]*>\s*(<th\b[^>]*>)", re.IGNORECASE)
+_DUP_TD_CLOSE_RE = re.compile(r"</td>\s*</td>", re.IGNORECASE)
+_DUP_TH_CLOSE_RE = re.compile(r"</th>\s*</th>", re.IGNORECASE)
+
+
+_FORMULA_STRIKE_RE = re.compile(r"~~(.+?)~~", re.DOTALL)
+
+
+def _normalize_formula_strike(latex: str) -> str:
+    """Convert Markdown `~~...~~` markers in LaTeX to KaTeX-valid `\\xcancel{...}`."""
+    return _FORMULA_STRIKE_RE.sub(lambda m: r"\xcancel{" + m.group(1).strip() + "}", latex).strip()
+
+
+def _sanitize_annotated_table_html(html_s: str) -> str:
+    """Fix malformed nested/duplicated `<td><td>` or `</td></td>` tags emitted by VLM."""
+    out = html_s.strip()
+    prev = None
+    while out != prev:
+        prev = out
+        out = _DUP_TD_OPEN_RE.sub(r"\1", out)
+        out = _DUP_TH_OPEN_RE.sub(r"\1", out)
+        out = _DUP_TD_CLOSE_RE.sub("</td>", out)
+        out = _DUP_TH_CLOSE_RE.sub("</th>", out)
+    return out
+
+
 async def annotate_block_with_gemini_async(
     cli: genai.Client,
     *,
@@ -197,20 +225,23 @@ async def annotate_block_with_gemini_async(
         return False
 
     if btype == "table" and res.annotated_table_html.strip():
-        payload["html"] = res.annotated_table_html.strip()
+        payload["html"] = _sanitize_annotated_table_html(res.annotated_table_html)
         block["payload"] = payload
         return True
     if btype == "list" and res.annotated_items:
         old_items = payload.get("items") or []
         new_items = []
         for idx, txt in enumerate(res.annotated_items):
-            lvl = old_items[idx].get("level", 0) if idx < len(old_items) and isinstance(old_items[idx], dict) else 0
-            new_items.append({"text": txt, "level": lvl})
+            old = old_items[idx] if idx < len(old_items) and isinstance(old_items[idx], dict) else {}
+            entry: dict[str, Any] = {"text": txt, "level": old.get("level", 0)}
+            if "ordered" in old:
+                entry["ordered"] = old["ordered"]
+            new_items.append(entry)
         payload["items"] = new_items
         block["payload"] = payload
         return True
     if btype == "formula" and res.annotated_text.strip():
-        payload["latex"] = res.annotated_text.strip()
+        payload["latex"] = _normalize_formula_strike(res.annotated_text)
         block["payload"] = payload
         return True
     if res.annotated_text.strip():
