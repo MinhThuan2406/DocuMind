@@ -24,6 +24,7 @@ class Analysis(BaseModel):
     extracted_text: str = Field(default="", description="Verbatim text visible inside a 'picture' (screenshot, poster, sign), else empty")
     table_html: str = Field(default="", description="Clean semantic HTML `<table>...</table>` (preserving `<th>`, `rowspan`, `colspan`) ONLY when image_type == 'table', else empty")
     formula_latex: str = Field(default="", description="Pure LaTeX expression (without surrounding `$` or `$$`) ONLY when image_type == 'formula', else empty")
+    struck_through: bool = Field(default=False, description="True if the entire table, formula, diagram, chart, or picture is crossed out with an X or strike lines")
 
 
 class ChartSeries(BaseModel):
@@ -48,6 +49,10 @@ class ChartData(BaseModel):
     labels: list[str] = Field(default_factory=list, description="Category / X-axis tick labels")
     series: list[ChartSeries] = Field(default_factory=list, description="Data series")
     notes: list[str] = Field(default_factory=list, description="Annotations, threshold lines, or source footnotes if visible")
+    struck_through: bool = Field(
+        default=False,
+        description="True if the entire chart/subplot is crossed out by an X or strike line",
+    )
 
 
 class DiagramGroup(BaseModel):
@@ -67,6 +72,10 @@ class DiagramNode(BaseModel):
     color: str = Field(default="", description="Distinct fill color name or hex if meaningful (e.g. red, green, yellow), else empty")
     details: list[str] = Field(default_factory=list, description="Sub-items, UML/ER attributes or methods, or bullet lines inside this node")
     visual_note: str = Field(default="", description="Short note for any icon, embedded image, screenshot, or mini-chart inside this node, else empty")
+    struck_through: bool = Field(
+        default=False,
+        description="True if this node is crossed out or struck through by a cancellation line/X",
+    )
 
 
 class DiagramEdge(BaseModel):
@@ -94,6 +103,10 @@ class DiagramData(BaseModel):
     edges: list[DiagramEdge] = Field(default_factory=list)
     legend: list[str] = Field(default_factory=list, description="Legend / symbol explanations if visible")
     notes: list[str] = Field(default_factory=list, description="Callout notes or footnotes outside the main flow")
+    struck_through: bool = Field(
+        default=False,
+        description="True if the entire diagram is crossed out by a large X or cancellation line",
+    )
 
 
 class TableEnrichment(BaseModel):
@@ -140,4 +153,8 @@ class ImageEnrichment(BaseModel):
     diagram_xml: str | None = Field(
         default=None,
         description="Leave null during JSON extraction (populated only by the XML branch)",
+    )
+    struck_through: bool = Field(
+        default=False,
+        description="True if the entire visual/panel is crossed out by a large X or cancellation line",
     )

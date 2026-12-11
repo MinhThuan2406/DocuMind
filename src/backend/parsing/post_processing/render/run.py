@@ -37,10 +37,12 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
             if isinstance(item, dict):
                 itxt = (item.get("text") or "").strip()
                 ilvl = max(0, int(item.get("level") or 0))
+                item_ordered = item.get("ordered")
+                use_ordered = ordered if item_ordered is None else bool(item_ordered)
             else:
-                itxt, ilvl = str(item).strip(), 0
+                itxt, ilvl, use_ordered = str(item).strip(), 0, ordered
             if itxt:
-                marker = "1." if ordered else "-"
+                marker = "1." if use_ordered else "-"
                 lines.append(f"{'  ' * ilvl}{marker} {itxt}")
         rendered = "\n".join(lines)
     elif btype == "table":

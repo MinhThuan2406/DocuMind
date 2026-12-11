@@ -418,6 +418,7 @@ async def enrich_image_async(
                 image_type="picture",
                 description=step1.overview,
                 extracted_text=step1.extracted_text,
+                struck_through=step1.struck_through,
             )
             data = out.model_dump()
             data["diagram_mermaid"] = None
@@ -430,6 +431,7 @@ async def enrich_image_async(
                 image_type="table",
                 description=step1.overview,
                 table_html=step1.table_html.strip(),
+                struck_through=step1.struck_through,
             )
             data = out.model_dump()
             data["diagram_mermaid"] = None
@@ -443,6 +445,7 @@ async def enrich_image_async(
                 image_type="formula",
                 description=step1.overview,
                 formula_latex=latex,
+                struck_through=step1.struck_through,
             )
             data = out.model_dump()
             data["diagram_mermaid"] = None
@@ -470,8 +473,8 @@ async def enrich_image_async(
             out = await _run_step2_json_async(cli, m2, step2_thinking, step1_json, ctx_part, pil_img, max_repairs, max_retries, tracker=tracker)
             data = out.model_dump()
             data["image_type"] = "composite"
-            data["diagram_mermaid"] = None
-            data["chart_mermaid"] = []
+            data["diagram_mermaid"] = json_to_mermaid(out.diagram_json) if out.diagram_json else None
+            data["chart_mermaid"] = [json_to_mermaid(ch) for ch in out.charts]
             return data
 
         # Branch 4 (diagram_xml): Step 2 mxGraph XML -> validate_xml -> repair -> xml_to_json
@@ -480,10 +483,11 @@ async def enrich_image_async(
             if ctx_part:
                 s2_contents.append(ctx_part)
             s2_contents.extend([f"Step 1 JSON description:\n{step1_json}", pil_img])
+            xml_thinking = os.getenv("ENRICH_XML_THINKING", "medium").strip() or step2_thinking
             s2_cfg = types.GenerateContentConfig(
                 temperature=0.0,
                 max_output_tokens=_XML_MAX_OUTPUT_TOKENS,
-                thinking_config=_thinking_cfg(step2_thinking),
+                thinking_config=_thinking_cfg(xml_thinking),
             )
             r2 = await _generate_with_retry_async(cli, model=m2, contents=s2_contents, config=s2_cfg, max_retries=max_retries, tracker=tracker)
             xml_str = extract_xml(r2.text)
@@ -514,6 +518,7 @@ async def enrich_image_async(
                 description=step1.overview,
                 diagram_json=parsed_diagram,
                 diagram_xml=xml_str,
+                struck_through=step1.struck_through,
             )
             data = out.model_dump()
             data["diagram_mermaid"] = None

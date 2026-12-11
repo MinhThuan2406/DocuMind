@@ -127,18 +127,28 @@ def _safe_mermaid_id(raw_id: str) -> str:
     return cleaned
 
 
-def _format_mermaid_node(n: DiagramNode, indent: str = "    ") -> str:
+def _format_mermaid_node(n: DiagramNode, indent: str = "    ", *, force_strike: bool = False) -> str:
     nid = _safe_mermaid_id(n.id)
+    is_struck = force_strike or bool(getattr(n, "struck_through", False))
     parts = [n.label] + list(n.details)
-    safe_lbl = "<br/>".join(p.replace('"', "'") for p in parts if p)
+    cleaned_parts: list[str] = []
+    for p in parts:
+        if not p:
+            continue
+        safe_p = p.replace('"', "'")
+        if is_struck and "~~" not in safe_p and "<del>" not in safe_p.lower():
+            safe_p = f"<del>{safe_p}</del>"
+        cleaned_parts.append(safe_p)
+    safe_lbl = "<br/>".join(cleaned_parts)
     kind = (n.kind or "process").strip().lower()
+    suffix = ":::cancelled" if is_struck else ""
     if kind == "decision":
-        return f'{indent}{nid}{{"{safe_lbl}"}}'
+        return f'{indent}{nid}{{"{safe_lbl}"}}{suffix}'
     if kind in ("start", "end"):
-        return f'{indent}{nid}(["{safe_lbl}"])'
+        return f'{indent}{nid}(["{safe_lbl}"]){suffix}'
     if kind == "data":
-        return f'{indent}{nid}[("{safe_lbl}")]'
-    return f'{indent}{nid}["{safe_lbl}"]'
+        return f'{indent}{nid}[("{safe_lbl}")]{suffix}'
+    return f'{indent}{nid}["{safe_lbl}"]{suffix}'
 
 
 def _mermaid_arrow(style: str, direction: str) -> str:
@@ -158,8 +168,8 @@ def _chart_to_mermaid(chart: ChartData) -> str | None:
         return None
     safe_title = (chart.title or "").replace('"', "'")
 
-    if "pie" in ctype:
-        if len(chart.series) != 1 or len(chart.labels) > 8:
+    if "pie" in ctype or "donut" in ctype or "doughnut" in ctype:
+        if len(chart.series) != 1 or len(chart.labels) > 12:
             return None
         s0 = chart.series[0]
         parsed = [_parse_num_str(v) for v in s0.values[: len(chart.labels)]]
@@ -172,12 +182,10 @@ def _chart_to_mermaid(chart: ChartData) -> str | None:
         return "\n".join(lines)
 
     if any(k in ctype for k in ("bar", "line", "area")) and not chart.y2_label:
-        if len(chart.labels) > 12 or len(chart.series) > 2:
+        if len(chart.labels) > 12 or len(chart.series) > 3:
             return None
-        if len(chart.series) == 2:
-            stypes = {s.series_type for s in chart.series}
-            if stypes != {"bar", "line"}:
-                return None
+        if any(s.series_type not in (None, "bar", "line") for s in chart.series):
+            return None
 
         parsed_series = []
         for s in chart.series:
@@ -206,10 +214,48 @@ def _diagram_to_mermaid(diagram: DiagramData) -> str | None:
         return None
     lines = [f"flowchart {diagram.layout_direction}"]
     sorted_groups = [g for _, g in sorted(enumerate(diagram.groups), key=lambda t: (t[1].order or 10**9, t[0]))]
-    sorted_nodes = [n for _, n in sorted(enumerate(diagram.nodes), key=lambda t: (t[1].order or 10**9, t[0]))]
-    sorted_edges = [e for _, e in sorted(enumerate(diagram.edges), key=lambda t: (t[1].order or 10**9, t[0]))]
+    raw_nodes = [n for _, n in sorted(enumerate(diagram.nodes), key=lambda t: (t[1].order or 10**9, t[0]))]
+    raw_edges = [e for _, e in sorted(enumerate(diagram.edges), key=lambda t: (t[1].order or 10**9, t[0]))]
 
     group_ids = {g.id for g in sorted_groups}
+
+    # Deduplicate nodes that VLM occasionally emits both inside and outside groups
+    id_remap: dict[str, str] = {}
+    seen_node_keys: dict[tuple[str, str], str] = {}
+    sorted_nodes: list[DiagramNode] = []
+    for n in raw_nodes:
+        gid = n.group_id if n.group_id in group_ids else ""
+        key = (gid, re.sub(r"\s+", " ", (n.label or "").strip()).lower())
+        if key[1] and key in seen_node_keys:
+            id_remap[n.id] = seen_node_keys[key]
+            continue
+        if key[1]:
+            seen_node_keys[key] = n.id
+        id_remap[n.id] = n.id
+        sorted_nodes.append(n)
+
+    # Filter out self-loop cancellation lines (source == target with no label) and mark affected node struck_through
+    struck_node_ids: set[str] = {n.id for n in sorted_nodes if getattr(n, "struck_through", False)}
+    sorted_edges: list[DiagramEdge] = []
+    seen_edge_keys: set[tuple[str, str, str, str]] = set()
+    for e in raw_edges:
+        src = id_remap.get(e.source, e.source)
+        tgt = id_remap.get(e.target, e.target)
+        elbl = (e.label or "").strip()
+        if src and src == tgt and not elbl:
+            struck_node_ids.add(src)
+            continue
+        ekey = (src, tgt, elbl, e.direction)
+        if ekey in seen_edge_keys:
+            continue
+        seen_edge_keys.add(ekey)
+        if src != e.source or tgt != e.target:
+            e = e.model_copy(update={"source": src, "target": tgt})
+        sorted_edges.append(e)
+
+    diag_struck = bool(getattr(diagram, "struck_through", False))
+    has_any_struck = diag_struck or bool(struck_node_ids)
+
     nodes_by_group: dict[str, list[DiagramNode]] = {}
     for n in sorted_nodes:
         gid = n.group_id if n.group_id in group_ids else ""
@@ -229,7 +275,7 @@ def _diagram_to_mermaid(diagram: DiagramData) -> str | None:
         safe_t = g.title.replace('"', "'")
         lines.append(f'{ind}subgraph {_safe_mermaid_id(g.id)}["{safe_t}"]')
         for n in nodes_by_group.get(g.id, []):
-            lines.append(_format_mermaid_node(n, indent=ind + "    "))
+            lines.append(_format_mermaid_node(n, indent=ind + "    ", force_strike=diag_struck or n.id in struck_node_ids))
         for child_g in children_by_group.get(g.id, []):
             _emit_group(child_g, depth + 1)
         lines.append(f"{ind}end")
@@ -240,7 +286,7 @@ def _diagram_to_mermaid(diagram: DiagramData) -> str | None:
         if g.id not in visited:
             _emit_group(g, 1)
     for n in nodes_by_group.get("", []):
-        lines.append(_format_mermaid_node(n, indent="    "))
+        lines.append(_format_mermaid_node(n, indent="    ", force_strike=diag_struck or n.id in struck_node_ids))
 
     for e in sorted_edges:
         arrow = _mermaid_arrow(e.style, e.direction)
@@ -254,6 +300,9 @@ def _diagram_to_mermaid(diagram: DiagramData) -> str | None:
     for idx, e in enumerate(sorted_edges):
         if e.color and " " not in e.color.strip():
             lines.append(f"    linkStyle {idx} stroke:{e.color.strip()},stroke-width:2px")
+
+    if has_any_struck:
+        lines.append("    classDef cancelled fill:#fee2e2,stroke:#dc2626,stroke-dasharray:5 5,color:#991b1b")
 
     return "\n".join(lines)
 

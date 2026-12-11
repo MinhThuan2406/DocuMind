@@ -77,8 +77,11 @@ def sanitize_latex(raw: str) -> str:
         return ""
     s = re.sub(r"\\label\{[^}]*\}", "", s)
     s = s.translate(_FULLWIDTH_MATH_TABLE)
+    s = re.sub(r"\{\\cal\s+([A-Za-z]+)\}", r"\\mathcal{\1}", s)
+    s = re.sub(r"\\cal\s+([A-Za-z])", r"\\mathcal{\1}", s)
+    s = re.sub(r"\s*([_^])\s+\{", r"\1{", s)
     s = re.sub(r"\\_\{", "_{", s)
     s = _balance_delimiters(s)
-    s = _STRIKE_MATH_RE.sub(lambda m: r"\color{#888888}{\xcancel{" + m.group(1).strip() + "}}", s)
+    s = _STRIKE_MATH_RE.sub(lambda m: r"\xcancel{" + m.group(1).strip() + "}", s)
     return s.strip()
 

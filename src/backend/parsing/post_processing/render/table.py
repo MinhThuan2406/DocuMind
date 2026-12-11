@@ -221,7 +221,17 @@ def _render_table_indexing(payload: dict[str, Any], enrichment: dict[str, Any] |
     kind, header_count = _detect_table_layout(grid, row_is_header)
 
     if kind == "key_value":
-        parts.append("\n".join(f"- **{r[0]}:** {r[1]}" for r in grid if r[0] or r[1]))
+        kv_lines: list[str] = []
+        for r in grid:
+            if not (r[0] or r[1]):
+                continue
+            k = r[0].strip()
+            if k.startswith("~~") and k.endswith("~~") and len(k) > 4:
+                k = f"~~{k[2:-2].rstrip(':： ')}~~"
+            else:
+                k = k.rstrip(":： ")
+            kv_lines.append(f"- **{k}:** {r[1]}")
+        parts.append("\n".join(kv_lines))
         return "\n\n".join(parts)
 
     if kind == "with_header":
