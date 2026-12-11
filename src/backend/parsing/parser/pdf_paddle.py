@@ -77,13 +77,16 @@ def _send_pdf_chunk(
     idle_timeout: int,
     max_retries: int = 2,
     on_page_progress: Callable[[int, int], None] | None = None,
+    use_doc_orientation_classify: bool = True,
 ) -> list[dict[str, Any]]:
     endpoint = f"{base_url}/parse"
+    params = {"use_doc_orientation_classify": "true" if use_doc_orientation_classify else "false"}
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
             resp = requests.post(
                 endpoint,
+                params=params,
                 files={"file": (filename, pdf_bytes, "application/pdf")},
                 headers=_HEADERS,
                 timeout=120,
@@ -139,6 +142,7 @@ def parse_with_paddle(
     remote_url: str | None = None,
     idle_timeout: int | None = None,
     on_progress: Callable[[str], None] | None = None,
+    use_doc_orientation_classify: bool = True,
 ) -> PaddleParseResult:
     """Send a `.pdf` file to Kaggle PaddleOCR-VL-1.6 (server splits pages across GPUs + async job polling)."""
     src = Path(input_path).resolve()
@@ -148,12 +152,18 @@ def parse_with_paddle(
         raise ValueError(f"Expected .pdf file, got {src.suffix!r}")
 
     effective_idle_timeout = (
-        idle_timeout if idle_timeout is not None else int(os.getenv("KAGGLE_PADDLE_IDLE_TIMEOUT", "600"))
+        idle_timeout
+        if idle_timeout is not None
+        else int(os.getenv("PADDLE_IDLE_TIMEOUT") or os.getenv("KAGGLE_PADDLE_IDLE_TIMEOUT") or "600")
     )
 
-    target_url = (remote_url if remote_url is not None else os.getenv("KAGGLE_PADDLE_URL", "")).strip()
+    target_url = (
+        remote_url
+        if remote_url is not None
+        else (os.getenv("PADDLE_URL") or os.getenv("KAGGLE_PADDLE_URL") or "")
+    ).strip()
     if not target_url:
-        raise ValueError("Missing `KAGGLE_PADDLE_URL` in environment or `remote_url` argument.")
+        raise ValueError("Missing `PADDLE_URL` in environment or `remote_url` argument.")
 
     base_url = target_url.rstrip("/")
     chunks = _chunk_large_pdf(src)
@@ -172,6 +182,7 @@ def parse_with_paddle(
             blob,
             idle_timeout=effective_idle_timeout,
             on_page_progress=_report if on_progress else None,
+            use_doc_orientation_classify=use_doc_orientation_classify,
         )
         for offset, page_obj in enumerate(chunk_pages):
             if isinstance(page_obj, dict):

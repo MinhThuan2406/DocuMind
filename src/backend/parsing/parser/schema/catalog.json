@@ -68,11 +68,12 @@
         "items": [
           {
             "text": "string — Item text",
-            "level": "integer (0 = top-level, 1 = nested 1 level, ...)"
+            "level": "integer (0 = top-level, 1 = nested 1 level, ...)",
+            "ordered": "boolean (optional) — Per-item override for mixed nested lists (falls back to payload.ordered)"
           }
         ]
       },
-      "markdown_rule": "For each item: `'  ' * level + ('1. ' if ordered else '- ') + item.text`"
+      "markdown_rule": "For each item: `'  ' * level + ('1. ' if item_ordered else '- ') + item.text`"
     },
     "table": {
       "text": "'' (empty — table content lives in payload.html / payload.markdown)",
@@ -150,8 +151,9 @@
       "title": "heading (level=1)",
       "section_header": "heading (level=item.level or 2)",
       "group[label='sheet']": "heading (level=1, text=sheet_name) + updates heading_path",
-      "text / paragraph": "paragraph",
-      "list_item (under group[label='list'])": "list (with nesting `level` from tree depth)",
+      "group[label='inline']": "merged into single inline-formatted block (paragraph/heading/caption/footnote)",
+      "text / paragraph": "paragraph (preserves bold/italic/hyperlink formatting)",
+      "list_item (under group[label='list'])": "list (with nesting `level`, `enumerated` -> `ordered`, and inline group text)",
       "table": "table (export both html & markdown, detect colspan/rowspan)",
       "formula": "formula",
       "code": "code",
@@ -165,8 +167,8 @@
       "doc_title": "heading (level=1)",
       "paragraph_title": "heading (level=2)",
       "text / abstract / aside_text": "paragraph",
-      "reference / content": "list",
-      "table": "table (HTML from block_content + converted markdown)",
+      "reference / content": "list (detects `1.`/`2)` ordered vs `-`/`•` unordered)",
+      "table": "table (HTML from block_content + converted markdown; adjacent split pages merged via structure pass)",
       "table_title": "attached to nearest table payload.caption",
       "display_formula": "formula (display=true)",
       "inline_formula": "formula (display=false)",

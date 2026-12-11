@@ -53,14 +53,14 @@ Frontend Upload (POST /api/documents) → lưu vào data/inputs/<doc_id>.<ext>
 1. Upload `src/backend/parsing/parser/kaggle_server.ipynb` lên **Kaggle**.
 2. Ở thanh bên phải, chọn **Accelerator: `GPU T4 x2`** và bật **Internet: `On`**.
 3. Bấm **Save Version** (góc trên phải) → chọn **`Save & Run All (Commit)`** → trong *Advanced Settings* chọn **`Run with GPU for all sessions`** → bấm **Save** *(server tự chạy nền tối đa 12 tiếng, đóng tab trình duyệt vẫn chạy)*.
-4. Đợi ~4 phút rồi mở **Active Events** (góc dưới trái) → xem **Logs** → copy link `KAGGLE_PADDLE_URL = https://<random>.trycloudflare.com` (test thử bằng `GET <url>/health`). Dùng xong nhớ bấm **Cancel Run** để giữ quota GPU tuần.
+4. Đợi ~4 phút rồi mở **Active Events** (góc dưới trái) → xem **Logs** → copy link `PADDLE_URL = https://<random>.trycloudflare.com` (test thử bằng `GET <url>/health`). Dùng xong nhớ bấm **Cancel Run** để giữ quota GPU tuần.
 
 > Nếu chỉ test file sạch đi nhánh Docling (`.md`, `.html`, `.docx`/`.xlsx` không có biểu đồ/hình phức tạp) thì **chưa cần** bật Kaggle.
 
 ### 3.2. Cấu hình `.env`
 Copy `src/backend/.env.example` thành `src/backend/.env`:
 ```env
-KAGGLE_PADDLE_URL=https://your-tunnel-url.trycloudflare.com
+PADDLE_URL=https://your-tunnel-url.trycloudflare.com
 GEMINI_API_KEY=your_gemini_api_key
 GEMINI_MODEL=gemini-3-flash-preview
 ```
