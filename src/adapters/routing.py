@@ -215,27 +215,41 @@ class RoutingPlan:
     def fallback(
         self,
         number: int,
-        cause: Literal["office_render_unavailable", "vlm_timeout", "vlm_disabled"],
+        cause: Literal[
+            "office_render_unavailable",
+            "vlm_timeout",
+            "vlm_disabled",
+            "layout_empty",
+            "blank_page",
+            "vlm_error",
+        ],
         message: str,
         *,
         keep_region_ids: tuple[str, ...] = (),
+        recovered: bool | None = None,
     ) -> RoutingPlan:
         unit = next((unit for unit in self.units if unit.number == number), None)
         if unit is None:
             raise ValueError(f"No {self.unit_kind} unit {number}")
         if unit.route not in {"vlm", "hybrid_xml_vlm"}:
             return self
+        if cause == "blank_page":
+            blank = replace(unit, route="skipped", route_reasons=("blank_page",))
+            return replace(
+                self,
+                units=tuple(
+                    blank if item.number == number else item for item in self.units
+                ),
+            )
         label = f"{self.unit_kind}:{unit.name or number}"
         codes = (
             ["vlm_fallback_used"]
             if cause == "vlm_disabled"
             else [cause, "vlm_fallback_used"]
         )
-        if (
-            cause == "vlm_timeout"
-            and unit.profile
-            and not unit.profile.can_use_text_layer
-        ):
+        if recovered is None and unit.profile:
+            recovered = unit.profile.can_use_text_layer
+        if cause in {"layout_empty", "vlm_timeout", "vlm_error"} and recovered is False:
             codes[-1] = "unreadable_page"
         warnings = tuple(
             {

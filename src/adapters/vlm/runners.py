@@ -23,6 +23,7 @@ from src.adapters.vlm.base import (
     Completion,
     LayoutBlock,
     LayoutDetector,
+    LayoutEmptyError,
     OpenAIVlmClient,
     PageCorrection,
     SleepFn,
@@ -607,11 +608,9 @@ class TwoStepVlmRunner(BaseVlmRunner):
             or layout.text.strip()
             or preflight is not None
         ):
-            raise VlmError(
-                "VLM layout exceeded its token budget"
-                if layout.finish_reason == "length"
-                else "VLM returned no valid layout blocks"
-            )
+            if layout.finish_reason == "length":
+                raise VlmError("VLM layout exceeded its token budget")
+            raise LayoutEmptyError("VLM returned no valid layout blocks")
         return self._recognize_all(
             image,
             blocks,
@@ -687,11 +686,9 @@ class SinglePassVlmRunner(BaseVlmRunner):
         if not blocks and (
             completed.finish_reason == "length" or text.strip() or preflight is not None
         ):
-            raise VlmError(
-                "VLM single-pass output exceeded its token budget"
-                if completed.finish_reason == "length"
-                else "VLM returned no valid page blocks"
-            )
+            if completed.finish_reason == "length":
+                raise VlmError("VLM single-pass output exceeded its token budget")
+            raise LayoutEmptyError("VLM returned no valid page blocks")
         if not truncated:
             return blocks
         return [
@@ -1115,7 +1112,7 @@ class DetectorStream:
             try:
                 blocks, warp_params = result
                 if not blocks and job.preflight is not None:
-                    raise VlmError("Layout detector returned no valid blocks")
+                    raise LayoutEmptyError("Layout detector returned no valid blocks")
                 correction = self._runner._page_correction(
                     job.image, warp_params, job.preflight
                 )
@@ -1218,7 +1215,7 @@ class DetectorVlmRunner(BaseVlmRunner):
         image = ensure_rgb(image)
         [(blocks, warp_params)] = self._detect([image])
         if not blocks and preflight is not None:
-            raise VlmError("Layout detector returned no valid blocks")
+            raise LayoutEmptyError("Layout detector returned no valid blocks")
         correction = self._page_correction(image, warp_params, preflight)
         return self._recognize_all(
             image,

@@ -415,8 +415,11 @@ def test_continued_table_headers_and_paragraph_source_refs(tmp_path):
     )
 
 
-def test_timeout_falls_back_to_text_or_unreadable_placeholder(
-    tmp_path, mock_runner, monkeypatch
+@pytest.mark.parametrize(
+    ("status", "cause"), [(502, "vlm_error"), (None, "vlm_timeout")]
+)
+def test_vlm_failure_falls_back_to_text_or_unreadable_placeholder(
+    tmp_path, mock_runner, monkeypatch, status, cause
 ):
     native = _pdf(tmp_path, "Native reading")
     image = Image.new("RGB", (15, 15), "black")
@@ -429,22 +432,27 @@ def test_timeout_falls_back_to_text_or_unreadable_placeholder(
     monkeypatch.setattr(sangfor, "sleep", backoff.append)
 
     def unavailable(_prompt, _image, _payload):
-        return 502, None
+        if status is None:
+            raise pytest.importorskip("httpx").ReadTimeout("test timeout")
+        return status, None
 
-    adapter = PdfAdapter(mock_runner(unavailable))
+    assets = tmp_path / "assets"
+    adapter = PdfAdapter(mock_runner(unavailable), asset_dir=assets)
     native_ir, scan_ir = [adapter.parse(path) for path in (native, scan)]
     assert backoff == [2, 5, 2, 5]
     assert native_ir.elements[0].text == "Native reading"
     assert native_ir.elements[0].metadata["source"] == "text_layer"
     assert native_ir.metadata.pages[0]["route"] == "native_fallback"
     assert {warning["code"] for warning in native_ir.metadata.warnings} >= {
-        "vlm_timeout",
+        cause,
         "vlm_fallback_used",
     }
     assert scan_ir.elements[0].text == "" and scan_ir.elements[0].confidence == 0
+    assert not list(assets.glob("*.png"))
+    assert scan_ir.metadata.pages[0]["route_reasons"][-1] == cause
     assert {warning["code"] for warning in scan_ir.metadata.warnings} >= {
         "unreadable_page",
-        "vlm_timeout",
+        cause,
     }
 
 

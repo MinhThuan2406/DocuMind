@@ -54,6 +54,7 @@ from src.adapters.vlm import (
     DEFAULT_VLM_PROFILE,
     BaseVlmRunner,
     DetectorVlmRunner,
+    LayoutEmptyError,
     VerticalOcr,
     VlmBlock,
     VlmError,
@@ -104,6 +105,7 @@ _LABELS = {
     "paragraph_title": "section_header",
     "phonetic": "footnote",
     "picture": "figure",
+    "page_image": "figure",
     "ref_text": "text",
     "seal": "figure",
     "table_caption": "caption",
@@ -425,7 +427,10 @@ def _save_assets(
         key = "tbl" if element.table_id else "fig"
         count[key] += 1
         name = f"{path.stem.strip()}_p{element.page:03d}_{key}{count[key]:02d}.png"
-        if dpi < 200:
+        if element.metadata["layout_label"] == "page_image":
+            crop = nullcontext(image)
+            density = dpi
+        elif dpi < 200:
             original_box = normalize_point_or_box(element.bbox, page, inverse=True)
             crop, _ = crop_page_rgb_with_bbox(page, original_box, 200, pad_pt=4)
             density = 200.0
@@ -441,8 +446,8 @@ def _save_assets(
             )
             density = dpi
         density = math.ceil(density / 0.0254) * 0.0254
-        with crop:
-            crop.save(directory / name, dpi=(density, density))
+        with crop as png:
+            png.save(directory / name, dpi=(density, density))
         target = tables[element.table_id] if element.table_id else element
         target.metadata["asset_path"] = f"assets/{name}"
 
@@ -482,6 +487,21 @@ class _PreparedPage:
     size: tuple[float, float]
     dpi: float
     stack: ExitStack
+
+
+def _recover_page(
+    item: _PreparedPage, error: VlmError, save_assets: bool
+) -> tuple[str, list[VlmBlock]]:
+    blocks = _native_blocks(item.page, item.unit)
+    if not isinstance(error, LayoutEmptyError) or any(b.text.strip() for b in blocks):
+        return error.code, blocks
+    if item.image.getextrema() == ((255, 255),) * 3:
+        return "blank_page", []
+    if not save_assets:
+        return error.code, blocks
+    return error.code, [
+        VlmBlock("page_image", (0.0, 0.0, *item.size), source="ocr_fallback")
+    ]
 
 
 _pdfium_lock = Lock()
@@ -658,8 +678,13 @@ class PdfAdapter(BaseDocumentAdapter):
                             "message": "Page contains vertical Japanese text; expect a higher error rate.",
                         }
                     )
+                page_image = len(blocks) == 1 and blocks[0].label == "page_image"
                 if stage is not None:
-                    with _pdfium_lock if item.dpi < 200 else nullcontext():
+                    with (
+                        _pdfium_lock
+                        if item.dpi < 200 and not page_image
+                        else nullcontext()
+                    ):
                         _save_assets(
                             source,
                             page,
@@ -670,7 +695,7 @@ class PdfAdapter(BaseDocumentAdapter):
                             page_tables,
                             stage,
                         )
-                if self.extract_diagrams:
+                if self.extract_diagrams and not page_image:
                     figures = [
                         element
                         for element in page_elements
@@ -816,9 +841,26 @@ class PdfAdapter(BaseDocumentAdapter):
                             else:
                                 try:
                                     blocks = future.result()
+                                    if not blocks:
+                                        raise LayoutEmptyError(
+                                            "VLM returned no page blocks"
+                                        )
                                 except VlmError as error:
-                                    failures[item.unit.number] = str(error)
-                                    blocks = _native_blocks(item.page, item.unit)
+                                    cause, blocks = _recover_page(
+                                        item, error, stage is not None
+                                    )
+                                    recovered = any(
+                                        b.text.strip() or b.label == "page_image"
+                                        for b in blocks
+                                    )
+                                    failures[item.unit.number] = (
+                                        cause,
+                                        str(error),
+                                        recovered,
+                                    )
+                                    if cause == "blank_page":
+                                        completed[item.unit.number] = ([], {}, [], [])
+                                        continue
                             finalize_page(item, blocks)
                     self.timings["finalize_s"] += perf_counter() - started_at
                     fill_window()
@@ -828,7 +870,8 @@ class PdfAdapter(BaseDocumentAdapter):
             for unit in active:
                 number = unit.number
                 if number in failures:
-                    plan = plan.fallback(number, "vlm_timeout", failures[number])
+                    cause, message, recovered = failures[number]
+                    plan = plan.fallback(number, cause, message, recovered=recovered)
                 page_elements, page_tables, page_diagrams, page_flags = completed.pop(
                     number
                 )

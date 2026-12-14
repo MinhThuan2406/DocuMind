@@ -52,6 +52,8 @@ _WARNING_KEYS = {"code", "severity", "unit", "element_id", "message"}
 _WARNING_CODES = (
     "unreadable_page",
     "vlm_timeout",
+    "vlm_error",
+    "layout_empty",
     "vlm_repetition_truncated",
     "vlm_fallback_used",
     "vlm_text_layer_mismatch",

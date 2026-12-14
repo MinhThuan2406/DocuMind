@@ -13,7 +13,7 @@ from PIL import Image
 from pdf._test_pdf import TestPdfBuilder as PdfBuilder
 from src import cli
 from src.adapters.pdf import PdfAdapter
-from src.adapters.vlm import LayoutBlock, VlmConfig, VlmError, create_vlm_runner
+from src.adapters.vlm import LayoutBlock, VlmConfig, VlmTimeoutError, create_vlm_runner
 from src.gpu_pipeline import GpuEndpoint, GpuPipeline, gpu_devices, monitor_gpus
 from src.markdown import ir_to_markdown
 from src.models import validate_ir_contract
@@ -152,10 +152,10 @@ def test_slow_first_page_does_not_block_refill(tmp_path, monkeypatch):
         def recognize(image, blocks, size, *args):
             if size[0] == 200:
                 assert third.wait(5)
-                raise VlmError("first")
+                raise VlmTimeoutError("first")
             if size[0] == 220:
                 third.set()
-                raise VlmError("third")
+                raise VlmTimeoutError("third")
             seen.append(size[0])
             return original(image, blocks, size, *args)
 

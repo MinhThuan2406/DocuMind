@@ -359,7 +359,8 @@ def filter_figure_noise(
             element.type != "figure"
             or element.text.strip()
             or element.metadata.get("diagram_id")
-            or element.metadata.get("layout_label") in FORMULA_LAYOUTS | {"table"}
+            or element.metadata.get("layout_label")
+            in FORMULA_LAYOUTS | {"table", "page_image"}
         ):
             continue
         info = pages.get(element.page) or {}

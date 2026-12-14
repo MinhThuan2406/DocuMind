@@ -30,7 +30,15 @@ IMAGE_LABELS = {"image", "picture", "figure", "unknown"}
 
 
 class VlmError(RuntimeError):
-    pass
+    code = "vlm_error"
+
+
+class LayoutEmptyError(VlmError):
+    code = "layout_empty"
+
+
+class VlmTimeoutError(VlmError):
+    code = "vlm_timeout"
 
 
 @dataclass(frozen=True)
@@ -609,7 +617,7 @@ class OpenAIVlmClient:
         wait = self._sleep or _default_sleep
         for delay in (0, 2, 5):
             if deadline - monotonic() <= delay:
-                raise VlmError("VLM page timeout")
+                raise VlmTimeoutError("VLM page timeout")
             if delay:
                 wait(delay)
             try:
@@ -628,7 +636,7 @@ class OpenAIVlmClient:
                     ) from error
             except httpx.TimeoutException as error:
                 if delay == 5:
-                    raise VlmError("VLM request timed out") from error
+                    raise VlmTimeoutError("VLM request timed out") from error
             except httpx.RequestError as error:
                 if delay == 5:
                     raise VlmError("Could not connect to VLM") from error
@@ -691,5 +699,5 @@ class OpenAIVlmClient:
                 "VLM request failed or returned an invalid response"
             ) from error
         if monotonic() > deadline:
-            raise VlmError("VLM page timeout")
+            raise VlmTimeoutError("VLM page timeout")
         return Completion(text, choice.get("finish_reason"))
