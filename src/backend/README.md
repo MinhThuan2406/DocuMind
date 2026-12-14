@@ -10,7 +10,7 @@ Backend FastAPI xử lý tài liệu đa định dạng theo 3 giai đoạn **`p
 Frontend Upload (POST /api/documents) → lưu vào data/inputs/<doc_id>.<ext>
   ├── [1. pre]  normalize (đổi định dạng cũ/ảnh/csv/txt) → inspect (quét red flags / tách sheet .xlsx)
   ├── [2. core] parse (Docling CPU / PaddleOCR-VL trên Kaggle GPU) → gộp dữ liệu → <doc_id>.json
-  └── [3. post] enrich (Gemini 3 đọc bảng, biểu đồ, sơ đồ) → render (xuất index.md & preview.md)
+  └── [3. post] enrich (OpenRouter VLM đọc bảng, biểu đồ, sơ đồ) → render (xuất index.md & preview.md)
                                         ↓
                               data/outputs/<doc_id>/
 ```
@@ -50,7 +50,7 @@ Frontend Upload (POST /api/documents) → lưu vào data/inputs/<doc_id>.<ext>
 ## 3. Hướng dẫn chạy & Cấu hình
 
 ### 3.1. Bật Kaggle PaddleOCR-VL Server *(cần khi parse `.pdf` hoặc file Office có hình/biểu đồ)*
-1. Upload `src/backend/parsing/parser/kaggle_server.ipynb` lên **Kaggle**.
+1. Upload `src/backend/parsing/parser/server/kaggle.ipynb` lên **Kaggle** (hoặc dùng `src/backend/parsing/parser/server/colab.ipynb` trên Google Colab).
 2. Ở thanh bên phải, chọn **Accelerator: `GPU T4 x2`** và bật **Internet: `On`**.
 3. Bấm **Save Version** (góc trên phải) → chọn **`Save & Run All (Commit)`** → trong *Advanced Settings* chọn **`Run with GPU for all sessions`** → bấm **Save** *(server tự chạy nền tối đa 12 tiếng, đóng tab trình duyệt vẫn chạy)*.
 4. Đợi ~4 phút rồi mở **Active Events** (góc dưới trái) → xem **Logs** → copy link `PADDLE_URL = https://<random>.trycloudflare.com` (test thử bằng `GET <url>/health`). Dùng xong nhớ bấm **Cancel Run** để giữ quota GPU tuần.
@@ -61,8 +61,8 @@ Frontend Upload (POST /api/documents) → lưu vào data/inputs/<doc_id>.<ext>
 Copy `src/backend/.env.example` thành `src/backend/.env`:
 ```env
 PADDLE_URL=https://your-tunnel-url.trycloudflare.com
-GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL=gemini-3-flash-preview
+OPENROUTER_API_KEY=your_openrouter_api_key
+OPENROUTER_MODEL=anthropic/claude-haiku-5.5
 ```
 
 ### 3.3. Chạy server
@@ -96,7 +96,7 @@ Server chạy tại `http://localhost:8000` (Swagger UI để test nhanh: `http:
 | `GET` | `/files/{doc_id}/{path}` | File sinh ra trong quá trình xử lý (ảnh cắt ra từ tài liệu, PDF đã convert...). |
 
 - **Định dạng upload hỗ trợ**: `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.doc`, `.ppt`, `.xls`, `.odt`, `.odp`, `.ods`, `.rtf`, `.csv`, `.tsv`, `.txt`, `.md`, `.html`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tif`, `.tiff`.
-- **Mẹo test nhanh cho FE**: truyền `do_enrich=false` khi upload để bỏ qua bước gọi Gemini (xong trong vài giây, không tốn API quota).
+- **Mẹo test nhanh cho FE**: truyền `do_enrich=false` khi upload để bỏ qua bước gọi VLM (xong trong vài giây, không tốn API quota).
 - **Mã lỗi cần bắt trên UI**: `404` (sai `doc_id`), `409` (gọi `/json` hay `/preview` lúc file vẫn đang `processing`), `500` (xử lý lỗi — hiển thị trường `error`).
 
 ### Ví dụ dữ liệu trả về từ `GET /api/documents/{doc_id}`
@@ -125,7 +125,7 @@ Server chạy tại `http://localhost:8000` (Swagger UI để test nhanh: `http:
     },
     "tokens": { "input": 12450, "output": 3180, "thinking": 1420, "total": 17050 },
     "cost_usd": 0.0158,
-    "model": "gemini-3-flash-preview"
+    "model": "anthropic/claude-haiku-5.5"
   },
   "error": null,
   "source_url": "/inputs/report.docx",

@@ -2,7 +2,7 @@ pillow
 openpyxl
 pydantic
 pypdfium2
-google-genai
+httpx
 docling
 requests
 fastapi
