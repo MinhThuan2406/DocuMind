@@ -1,4 +1,4 @@
-"""PyMuPDF text-layer recovery for vector PDF lines missed by layout detection (`pdf_pymupdf`)."""
+"""PyMuPDF text-layer recovery for vector PDF lines missed by layout detection."""
 
 from __future__ import annotations
 

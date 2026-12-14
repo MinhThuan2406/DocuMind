@@ -11,10 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from backend.parsing.parser.pdf_paddle import parse_with_paddle
-from backend.parsing.parser.unify import SCHEMA_VERSION, from_docling, from_paddle
+from backend.parsing.parser.unify.docling import from_docling
+from backend.parsing.parser.unify.paddle import from_paddle
+from backend.parsing.parser.unify.utils import SCHEMA_VERSION
 from backend.parsing.parser.xml_docling import parse_with_docling
 from backend.parsing.post_processing.render.run import render
-from backend.parsing.pre_processing.inspect import InspectionResult, inspect
+from backend.parsing.pre_processing.inspect.run import InspectionResult, inspect
 from backend.parsing.pre_processing.normalize import normalize
 
 ProgressCallback = Callable[[str, str, str], None]
@@ -371,7 +373,7 @@ def parse(
 
                 shutil.copyfile(dirty_pdf_path, preview_pdf_path)
             else:
-                from backend.parsing.pre_processing.inspect import convert_xlsx_to_smart_pdf
+                from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf
 
                 convert_xlsx_to_smart_pdf(insp_res.source_path, preview_pdf_path)
         elif ext in (".docx", ".pptx"):
