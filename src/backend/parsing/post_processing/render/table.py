@@ -196,6 +196,28 @@ def _grid_to_md(header: list[str], body: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
+_DITTO_MARKERS: frozenset[str] = frozenset({"〃", "同上", '"', "''", "”", "“"})
+
+
+def _resolve_ditto(grid: list[list[str]], start_row: int = 1) -> list[list[str]]:
+    """Replace exact-cell ditto markers (〃, 同上, ", ...) with the cell directly above.
+
+    Used only in indexing mode so RAG search matches full row values while
+    preview mode preserves the original table notation.
+    """
+    if len(grid) <= start_row:
+        return grid
+    for r in range(max(1, start_row), len(grid)):
+        prev_row = grid[r - 1]
+        cur_row = grid[r]
+        for c in range(min(len(cur_row), len(prev_row))):
+            if cur_row[c].strip() in _DITTO_MARKERS:
+                above = prev_row[c].strip()
+                if above and above not in _DITTO_MARKERS:
+                    cur_row[c] = prev_row[c]
+    return grid
+
+
 def _render_table_indexing(payload: dict[str, Any], enrichment: dict[str, Any] | None) -> str:
     parts: list[str] = []
     caption = (payload.get("caption") or "").strip()
@@ -219,6 +241,7 @@ def _render_table_indexing(payload: dict[str, Any], enrichment: dict[str, Any] |
         return "\n\n".join(parts)
 
     kind, header_count = _detect_table_layout(grid, row_is_header)
+    _resolve_ditto(grid, start_row=header_count if kind == "with_header" else 1)
 
     if kind == "key_value":
         kv_lines: list[str] = []
@@ -252,7 +275,7 @@ def _render_table_indexing(payload: dict[str, Any], enrichment: dict[str, Any] |
 
 def _render_table_preview(payload: dict[str, Any]) -> str:
     parts: list[str] = []
-    caption = (payload.get("caption") or "").strip()
+    caption = "" if payload.get("caption_block_id") else (payload.get("caption") or "").strip()
     if caption:
         parts.append(f"**{caption}**")
     if payload.get("has_merged_cells") and payload.get("html"):

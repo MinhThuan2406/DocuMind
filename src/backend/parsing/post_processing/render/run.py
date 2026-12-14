@@ -72,7 +72,10 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
                 else:
                     rendered = f"> {text}"
     elif btype == "caption":
-        rendered = f"*{text}*" if text else ""
+        if mode == "index" and payload.get("target_block_id"):
+            rendered = ""
+        else:
+            rendered = f"*{text}*" if text else ""
 
     return rendered.strip()
 

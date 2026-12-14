@@ -283,13 +283,14 @@ def _get_image_type(enrichment: dict[str, Any]) -> str:
 def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mode: RenderMode) -> str:
     """Render a Unified JSON `figure` block for `index` or `preview` mode."""
     caption = (payload.get("caption") or "").strip()
+    preview_caption = "" if payload.get("caption_block_id") else caption
     img_path = (payload.get("image_path") or "").strip()
     parts: list[str] = []
 
     if not enrichment:
         if mode == "preview" and img_path:
             img_md = f"![{caption}]({img_path})"
-            return f"{img_md}\n\n*{caption}*" if caption else img_md
+            return f"{img_md}\n\n*{preview_caption}*" if preview_caption else img_md
         return f"**{caption}**" if caption else ""
 
     itype = _get_image_type(enrichment)
@@ -384,7 +385,7 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                         tbl_html = _strike_html_table_cells(tbl_html)
                     has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
                     tbl_md = render_table(
-                        {"caption": caption if idx == 0 else "", "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
+                        {"caption": preview_caption if idx == 0 else "", "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
                         None,
                         "preview",
                     )
@@ -409,8 +410,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                 parts.extend(rendered_mmds)
             elif img_path:
                 parts.append(f"![{caption}]({img_path})")
-            if caption and parts:
-                parts.append(f"*{caption}*")
+            if preview_caption and parts:
+                parts.append(f"*{preview_caption}*")
             return "\n\n".join(parts)
 
         if itype == "diagram_json":
@@ -427,8 +428,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                 if diag.get("notes"):
                     note_str = "; ".join(str(x) for x in diag["notes"])
                     parts.append("**Notes:** " + (_strike_md_line(note_str) if diag_struck else note_str))
-            if caption and parts:
-                parts.append(f"*{caption}*")
+            if preview_caption and parts:
+                parts.append(f"*{preview_caption}*")
             return "\n\n".join(parts)
 
         if itype == "diagram_xml":
@@ -437,15 +438,15 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                 parts.extend(f"```mxgraph\n{x}\n```" for x in xmls)
             elif img_path:
                 parts.append(f"![{caption}]({img_path})")
-            if caption and parts:
-                parts.append(f"*{caption}*")
+            if preview_caption and parts:
+                parts.append(f"*{preview_caption}*")
             return "\n\n".join(parts)
 
         # picture & composite
         if img_path:
             parts.append(f"![{caption}]({img_path})")
-        if caption and parts:
-            parts.append(f"*{caption}*")
+        if preview_caption and parts:
+            parts.append(f"*{preview_caption}*")
         return "\n\n".join(parts)
 
     return ""

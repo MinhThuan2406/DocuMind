@@ -80,6 +80,25 @@ def _vertical_gap_between(a: dict[str, Any], b: dict[str, Any]) -> float | None:
     return 0.0
 
 
+def _marker_to_ref_key(marker: str) -> str | None:
+    """Normalize a footnote marker (`(*1)`, `※1`, `¹`, `*`, `(a)`) to a `section_inline_refs` lookup key."""
+    if not marker:
+        return None
+    m_sup = re.search(r"([¹²³⁴⁵⁶⁷⁸⁹⁰]+)", marker)
+    if m_sup:
+        return f"num:{m_sup.group(1).translate(_SUPERSCRIPT_DIGIT_TABLE)}"
+    m_num = re.search(r"(\d+)", marker)
+    if m_num:
+        return f"num:{m_num.group(1)}"
+    m_star = re.search(r"([*＊]{1,3})", marker)
+    if m_star:
+        return f"star:{'*' * len(m_star.group(1))}"
+    m_let = re.fullmatch(r"[（(\[]?\s*([a-zA-Z])\s*[）)\]]?", marker.strip())
+    if m_let:
+        return f"let:{m_let.group(1).lower()}"
+    return None
+
+
 def _match_tier3_marker(text: str) -> tuple[str, str, str] | None:
     """Match an ambiguous Tier 3 marker. Returns `(family, key, display_marker)` or None."""
     m = _TIER3_EN_NOTE_RE.match(text)
@@ -117,7 +136,25 @@ def promote_footnotes(
         if pno is not None and ph:
             page_heights[int(pno)] = float(ph)
 
+    blocks_by_id: dict[str, dict[str, Any]] = {
+        str(b["id"]): b for b in blocks if b.get("id")
+    }
     section_inline_refs: dict[str, str] = {}
+
+    def _link_footnote_to_ref(fn_blk: dict[str, Any], marker: str, *, key_override: str | None = None) -> None:
+        key = key_override or _marker_to_ref_key(marker)
+        if not key or key not in section_inline_refs:
+            return
+        ref_id = section_inline_refs[key]
+        fn_id = fn_blk.get("id") or ""
+        if not ref_id or ref_id == fn_id:
+            return
+        fn_blk.setdefault("payload", {})["ref_block_id"] = ref_id
+        ref_blk = blocks_by_id.get(ref_id)
+        if ref_blk is not None and fn_id:
+            fn_ids: list[str] = ref_blk.setdefault("payload", {}).setdefault("footnote_ids", [])
+            if fn_id not in fn_ids:
+                fn_ids.append(fn_id)
 
     def _collect_inline_refs(txt: str, block_id: str, *, skip_leading: bool = False) -> None:
         if not txt:
@@ -219,6 +256,7 @@ def promote_footnotes(
                     payload = blk.setdefault("payload", {})
                     payload["marker"] = marker
                     payload["detection_source"] = "explicit"
+                    _link_footnote_to_ref(blk, marker)
                     continue
 
                 t3 = _match_tier3_marker(txt)
@@ -228,8 +266,8 @@ def promote_footnotes(
                         blk["type"] = "footnote"
                         payload = blk.setdefault("payload", {})
                         payload["marker"] = marker
-                        payload["ref_block_id"] = section_inline_refs[key]
                         payload["detection_source"] = "contextual"
+                        _link_footnote_to_ref(blk, marker, key_override=key)
                         continue
 
                     layout_ok = (
@@ -242,15 +280,16 @@ def promote_footnotes(
                         payload = blk.setdefault("payload", {})
                         payload["marker"] = marker
                         payload["detection_source"] = "layout"
+                        _link_footnote_to_ref(blk, marker, key_override=key if family != "en_note" else None)
                         continue
 
             _collect_inline_refs(txt, bid, skip_leading=True)
         elif btype == "footnote":
             payload = blk.setdefault("payload", {})
-            if not payload.get("marker"):
-                marker = extract_footnote_marker((blk.get("text") or "").strip())
-                if marker:
-                    payload["marker"] = marker
+            marker = payload.get("marker") or extract_footnote_marker((blk.get("text") or "").strip())
+            if marker:
+                payload["marker"] = marker
+                _link_footnote_to_ref(blk, marker)
         elif btype == "list":
             for item in (blk.get("payload") or {}).get("items") or []:
                 itxt = item.get("text", "") if isinstance(item, dict) else str(item)

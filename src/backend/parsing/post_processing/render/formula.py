@@ -68,6 +68,14 @@ def _balance_delimiters(latex: str) -> str:
 
 
 _STRIKE_MATH_RE = re.compile(r"~~(.+?)~~", re.DOTALL)
+_EQUATION_ENV_RE = re.compile(r"\\(?:begin|end)\{equation\*?\}")
+_ALIGN_ENV_RE = re.compile(r"\\(begin|end)\{align\*?\}")
+_GATHER_ENV_RE = re.compile(r"\\(begin|end)\{gather\*?\}")
+_ARG_OP_RE = re.compile(
+    r"(?:\\(?:mathrm|operatorname\*?)\s*\{\s*arg\s*\\?,?\s*(max|min)\s*\}"
+    r"|\\arg\s*\\?(max|min)(?![A-Za-z])"
+    r"|(?<![A-Za-z\\])arg\s*(max|min)(?![A-Za-z]))"
+)
 
 
 def sanitize_latex(raw: str) -> str:
@@ -77,8 +85,13 @@ def sanitize_latex(raw: str) -> str:
         return ""
     s = re.sub(r"\\label\{[^}]*\}", "", s)
     s = s.translate(_FULLWIDTH_MATH_TABLE)
+    s = _EQUATION_ENV_RE.sub("", s)
+    s = _ALIGN_ENV_RE.sub(r"\\\1{aligned}", s)
+    s = _GATHER_ENV_RE.sub(r"\\\1{gathered}", s)
+    s = re.sub(r"\\mathscr(?![A-Za-z])", r"\\mathcal", s)
     s = re.sub(r"\{\\cal\s+([A-Za-z]+)\}", r"\\mathcal{\1}", s)
     s = re.sub(r"\\cal\s+([A-Za-z])", r"\\mathcal{\1}", s)
+    s = _ARG_OP_RE.sub(lambda m: r"\operatorname*{arg\," + (m.group(1) or m.group(2) or m.group(3)) + "}", s)
     s = re.sub(r"\s*([_^])\s+\{", r"\1{", s)
     s = re.sub(r"\\_\{", "_{", s)
     s = _balance_delimiters(s)

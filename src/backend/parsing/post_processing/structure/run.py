@@ -1,11 +1,14 @@
-"""Post-processing structure pass: overlap dedup, unique-header promotion, multi-page tables, footnotes."""
+"""Post-processing structure pass: overlap, figure noise, headings, tables, formulas, captions, footnotes."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from backend.parsing.post_processing.structure.caption import link_captions
+from backend.parsing.post_processing.structure.figure import filter_figure_noise
 from backend.parsing.post_processing.structure.footnote import promote_footnotes
-from backend.parsing.post_processing.structure.header import promote_unique_headers
+from backend.parsing.post_processing.structure.formula import merge_formula_numbers
+from backend.parsing.post_processing.structure.heading import assign_heading_levels, promote_unique_headers
 from backend.parsing.post_processing.structure.overlap import dedup_figure_overlaps
 from backend.parsing.post_processing.structure.table import merge_multipage_tables
 
@@ -18,11 +21,15 @@ def normalize_structure(
 ) -> list[dict[str, Any]]:
     """Run structural normalization passes on Unified Schema blocks and renumber sequentially."""
     blocks = dedup_figure_overlaps(blocks)
+    blocks = filter_figure_noise(blocks, pages_meta=pages_meta)
     blocks = promote_unique_headers(blocks)
     if merge_tables:
         blocks = merge_multipage_tables(blocks, pages_meta=pages_meta)
+    blocks = merge_formula_numbers(blocks)
+    blocks = assign_heading_levels(blocks)
     for idx, blk in enumerate(blocks, start=1):
         blk["order"] = idx
         blk["id"] = f"b_{idx:04d}"
+    blocks = link_captions(blocks, pages_meta=pages_meta)
     blocks = promote_footnotes(blocks, pages_meta=pages_meta)
     return blocks
