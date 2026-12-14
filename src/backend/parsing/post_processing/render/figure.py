@@ -222,6 +222,64 @@ def _render_formula_md(raw_latex: str, struck: bool) -> str:
     return f"$$\n{latex}\n$$"
 
 
+def _get_tables_html(enrichment: dict[str, Any]) -> list[str]:
+    """Return list of HTML table strings (supports `tables` list and legacy `table_html` str)."""
+    items = [str(t).strip() for t in (enrichment.get("tables") or []) if str(t).strip()]
+    legacy = str(enrichment.get("table_html") or "").strip()
+    if legacy and legacy not in items:
+        items.insert(0, legacy)
+    return items
+
+
+def _get_formulas_latex(enrichment: dict[str, Any]) -> list[str]:
+    """Return list of LaTeX formula strings (supports `formulas` list and legacy `formula_latex` str)."""
+    items = [str(f).strip() for f in (enrichment.get("formulas") or []) if str(f).strip()]
+    legacy = str(enrichment.get("formula_latex") or "").strip()
+    if legacy and legacy not in items:
+        items.insert(0, legacy)
+    return items
+
+
+def _get_diagrams_json(enrichment: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return list of `DiagramData` dicts (supports new `diagrams_json` list and legacy `diagram_json` dict)."""
+    items = enrichment.get("diagrams_json")
+    if isinstance(items, list) and items:
+        return [d for d in items if isinstance(d, dict)]
+    legacy = enrichment.get("diagram_json")
+    return [legacy] if isinstance(legacy, dict) else []
+
+
+def _get_diagrams_xml(enrichment: dict[str, Any]) -> list[str]:
+    """Return list of Draw.io XML strings (supports new `diagrams_xml` list and legacy `diagram_xml` str)."""
+    items = enrichment.get("diagrams_xml")
+    if isinstance(items, list) and items:
+        return [x.strip() for x in items if isinstance(x, str) and x.strip()]
+    legacy = enrichment.get("diagram_xml")
+    return [legacy.strip()] if isinstance(legacy, str) and legacy.strip() else []
+
+
+def _get_diagram_mermaids(enrichment: dict[str, Any]) -> list[str]:
+    """Return list of Mermaid strings (supports new `list[str]` and legacy `str`)."""
+    raw = enrichment.get("diagram_mermaid")
+    if isinstance(raw, list):
+        return [m for m in raw if isinstance(m, str) and m.strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw]
+    return []
+
+
+def _get_image_type(enrichment: dict[str, Any]) -> str:
+    """Resolve effective figure type from `components` (1 item -> single type; 2+ -> 'composite') or legacy `image_type`."""
+    comps = enrichment.get("components")
+    if isinstance(comps, list) and comps:
+        uniq = list(dict.fromkeys(str(c) for c in comps if c))
+        if len(uniq) == 1:
+            return uniq[0]
+        if len(uniq) > 1:
+            return "composite"
+    return str(enrichment.get("image_type") or "picture")
+
+
 def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mode: RenderMode) -> str:
     """Render a Unified JSON `figure` block for `index` or `preview` mode."""
     caption = (payload.get("caption") or "").strip()
@@ -234,7 +292,7 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
             return f"{img_md}\n\n*{caption}*" if caption else img_md
         return f"**{caption}**" if caption else ""
 
-    itype = enrichment.get("image_type", "picture")
+    itype = _get_image_type(enrichment)
     desc = _normalize_inline_strike((enrichment.get("description") or "").strip())
     root_struck = bool(enrichment.get("struck_through"))
 
@@ -245,8 +303,7 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
             parts.append(desc)
 
         if itype == "table":
-            tbl_html = (enrichment.get("table_html") or "").strip()
-            if tbl_html:
+            for tbl_html in _get_tables_html(enrichment):
                 if root_struck:
                     tbl_html = _strike_html_table_cells(tbl_html)
                 has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
@@ -259,17 +316,17 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                     parts.append(tbl_md)
 
         if itype == "formula":
-            f_md = _render_formula_md(enrichment.get("formula_latex") or "", root_struck)
-            if f_md:
-                parts.append(f_md)
+            for raw_f in _get_formulas_latex(enrichment):
+                f_md = _render_formula_md(raw_f, root_struck)
+                if f_md:
+                    parts.append(f_md)
 
         if itype == "chart":
             for ch in enrichment.get("charts") or []:
                 parts.append(_chart_to_md_table(ch, parent_struck=root_struck))
 
         if itype in ("diagram_json", "diagram_xml"):
-            diag = enrichment.get("diagram_json")
-            if isinstance(diag, dict):
+            for diag in _get_diagrams_json(enrichment):
                 diag_md = _diagram_to_indexing_md(diag, parent_struck=root_struck)
                 if diag_md:
                     parts.append(diag_md)
@@ -285,11 +342,8 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
 
         if itype == "composite":
             seen_tbls: set[str] = set()
-            all_tables = list(enrichment.get("tables") or [])
-            if (enrichment.get("table_html") or "").strip():
-                all_tables.insert(0, enrichment["table_html"])
-            for tbl_html in all_tables:
-                th = (tbl_html or "").strip()
+            for tbl_html in _get_tables_html(enrichment):
+                th = tbl_html.strip()
                 norm_th = re.sub(r"\s+", " ", th)
                 if th and norm_th not in seen_tbls:
                     seen_tbls.add(norm_th)
@@ -300,19 +354,15 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
                     if tbl_md:
                         parts.append(tbl_md)
             seen_forms: set[str] = set()
-            all_formulas = list(enrichment.get("formulas") or [])
-            if (enrichment.get("formula_latex") or "").strip():
-                all_formulas.insert(0, enrichment["formula_latex"])
-            for raw_f in all_formulas:
-                latex = sanitize_latex(raw_f or "")
+            for raw_f in _get_formulas_latex(enrichment):
+                latex = sanitize_latex(raw_f)
                 norm_f = re.sub(r"\s+", "", latex)
                 if latex and norm_f not in seen_forms:
                     seen_forms.add(norm_f)
                     parts.append(_render_formula_md(latex, root_struck))
             for ch in enrichment.get("charts") or []:
                 parts.append(_chart_to_md_table(ch, parent_struck=root_struck))
-            diag = enrichment.get("diagram_json")
-            if isinstance(diag, dict):
+            for diag in _get_diagrams_json(enrichment):
                 diag_md = _diagram_to_indexing_md(diag, parent_struck=root_struck)
                 if diag_md:
                     parts.append(diag_md)
@@ -326,22 +376,28 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
 
     if mode == "preview":
         if itype == "table":
-            tbl_html = (enrichment.get("table_html") or "").strip()
-            if tbl_html:
-                if root_struck:
-                    tbl_html = _strike_html_table_cells(tbl_html)
-                has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
-                return render_table(
-                    {"caption": caption, "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
-                    None,
-                    "preview",
-                )
+            tbls = _get_tables_html(enrichment)
+            if tbls:
+                rendered_tbls: list[str] = []
+                for idx, tbl_html in enumerate(tbls):
+                    if root_struck:
+                        tbl_html = _strike_html_table_cells(tbl_html)
+                    has_merged = "rowspan" in tbl_html.lower() or "colspan" in tbl_html.lower()
+                    tbl_md = render_table(
+                        {"caption": caption if idx == 0 else "", "html": tbl_html, "markdown": "", "has_merged_cells": has_merged},
+                        None,
+                        "preview",
+                    )
+                    if tbl_md:
+                        rendered_tbls.append(tbl_md)
+                if rendered_tbls:
+                    return "\n\n".join(rendered_tbls)
             return f"![{caption}]({img_path})" if img_path else ""
 
         if itype == "formula":
-            f_md = _render_formula_md(enrichment.get("formula_latex") or "", root_struck)
-            if f_md:
-                return f_md
+            f_mds = [m for raw_f in _get_formulas_latex(enrichment) if (m := _render_formula_md(raw_f, root_struck))]
+            if f_mds:
+                return "\n\n".join(f_mds)
             return f"![{caption}]({img_path})" if img_path else ""
 
         if itype == "chart":
@@ -358,27 +414,27 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
             return "\n\n".join(parts)
 
         if itype == "diagram_json":
-            mmd = enrichment.get("diagram_mermaid")
-            if mmd:
-                parts.append(f"```mermaid\n{mmd}\n```")
+            mmds = _get_diagram_mermaids(enrichment)
+            if mmds:
+                parts.extend(f"```mermaid\n{m}\n```" for m in mmds)
             elif img_path:
                 parts.append(f"![{caption}]({img_path})")
-            diag = enrichment.get("diagram_json") or {}
-            diag_struck = root_struck or bool(diag.get("struck_through"))
-            if diag.get("legend"):
-                leg_str = "; ".join(str(x) for x in diag["legend"])
-                parts.append("**Legend:** " + (_strike_md_line(leg_str) if diag_struck else leg_str))
-            if diag.get("notes"):
-                note_str = "; ".join(str(x) for x in diag["notes"])
-                parts.append("**Notes:** " + (_strike_md_line(note_str) if diag_struck else note_str))
+            for diag in _get_diagrams_json(enrichment):
+                diag_struck = root_struck or bool(diag.get("struck_through"))
+                if diag.get("legend"):
+                    leg_str = "; ".join(str(x) for x in diag["legend"])
+                    parts.append("**Legend:** " + (_strike_md_line(leg_str) if diag_struck else leg_str))
+                if diag.get("notes"):
+                    note_str = "; ".join(str(x) for x in diag["notes"])
+                    parts.append("**Notes:** " + (_strike_md_line(note_str) if diag_struck else note_str))
             if caption and parts:
                 parts.append(f"*{caption}*")
             return "\n\n".join(parts)
 
         if itype == "diagram_xml":
-            raw_xml = (enrichment.get("diagram_xml") or "").strip()
-            if raw_xml:
-                parts.append(f"```mxgraph\n{raw_xml}\n```")
+            xmls = _get_diagrams_xml(enrichment)
+            if xmls:
+                parts.extend(f"```mxgraph\n{x}\n```" for x in xmls)
             elif img_path:
                 parts.append(f"![{caption}]({img_path})")
             if caption and parts:

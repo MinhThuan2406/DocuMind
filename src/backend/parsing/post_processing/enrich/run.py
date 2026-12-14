@@ -1,4 +1,4 @@
-"""Async Gemini 3 VLM enrichment runner for Unified Document JSON (`post/enrich`)."""
+"""Async VLM enrichment runner for Unified Document JSON (`post/enrich`)."""
 
 from __future__ import annotations
 
@@ -14,25 +14,19 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
-from google import genai
-from google.genai import types
 from PIL import Image
 from pydantic import BaseModel, ValidationError
 
-from backend.parsing.post_processing.enrich.prompts import (
-    IMAGE_STEP1_ANALYSIS_PROMPT,
-    IMAGE_STEP2_JSON_PROMPT,
-    IMAGE_STEP2_XML_PROMPT,
-    IMAGE_STEP3_JSON_REPAIR_PROMPT,
-    IMAGE_STEP3_XML_REPAIR_PROMPT,
-    TEXT_FORMULA_PROMPT,
-    TEXT_TABLE_PROMPT,
-)
+from backend.parsing.post_processing.enrich import prompts
 from backend.parsing.post_processing.enrich.schema import (
-    Analysis,
-    FormulaEnrichment,
-    ImageEnrichment,
-    TableEnrichment,
+    FIGURE_ANALYSIS_SCHEMAS,
+    FIGURE_SYNTHESIS_SCHEMAS,
+    ComponentType,
+    DiagramData,
+    EnrichmentFigure,
+    EnrichmentFormula,
+    EnrichmentTable,
+    FigureRoute,
 )
 from backend.parsing.post_processing.enrich.utils import (
     _compact_table_for_enrich,
@@ -42,22 +36,23 @@ from backend.parsing.post_processing.enrich.utils import (
 )
 from backend.parsing.post_processing.enrich.validate import extract_xml, validate_json, validate_xml
 from backend.parsing.post_processing.utils import (
+    LLMConfig,
+    OpenRouterClient,
     _UsageTracker,
-    _resolve_api_key,
+    _create_llm_client,
     _resolve_model,
     _run_coro,
-    _thinking_cfg,
 )
 
 
 _JSON_MAX_OUTPUT_TOKENS = 16384
-_XML_MAX_OUTPUT_TOKENS = 20480
+_XML_MAX_OUTPUT_TOKENS = 32768
 _T = TypeVar("_T", bound=BaseModel)
 
 
-def _create_client(api_key: str | None = None) -> genai.Client:
-    """Create a Gemini client pinned to `v1beta` so preview models resolve."""
-    return genai.Client(api_key=_resolve_api_key(api_key), http_options={"api_version": "v1beta"})
+def _create_client(api_key: str | None = None) -> OpenRouterClient:
+    """Create the OpenRouter async LLM client."""
+    return _create_llm_client(api_key)
 
 
 def _format_exc(exc: Exception, max_len: int = 180) -> str:
@@ -122,7 +117,7 @@ def _extract_retry_delay(exc: Exception) -> float | None:
 
 
 class _GlobalRateLimiter:
-    """Process-wide thread-safe Gemini RPM limiter & shared 429 cooldown across event loops."""
+    """Process-wide thread-safe LLM RPM limiter & shared 429 cooldown across event loops."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -138,7 +133,7 @@ class _GlobalRateLimiter:
                 self._cooldown_until = target
 
     async def acquire(self) -> None:
-        rpm = _env_int("GEMINI_RPM_LIMIT", 5, minimum=0)
+        rpm = _env_int("LLM_RPM_LIMIT", 20, minimum=0)
         while True:
             wait = 0.0
             with self._lock:
@@ -163,11 +158,11 @@ _GLOBAL_RATE_LIMITER = _GlobalRateLimiter()
 
 
 async def _generate_with_retry_async(
-    cli: genai.Client,
+    cli: OpenRouterClient,
     *,
     model: str,
     contents: list[Any],
-    config: types.GenerateContentConfig,
+    config: LLMConfig,
     max_retries: int | None = None,
     tracker: _UsageTracker | None = None,
 ):
@@ -199,7 +194,7 @@ async def _generate_with_retry_async(
 
 
 async def _generate_json_validated_async(
-    cli: genai.Client,
+    cli: OpenRouterClient,
     *,
     model: str,
     contents: list[Any],
@@ -209,17 +204,17 @@ async def _generate_json_validated_async(
     tracker: _UsageTracker | None = None,
     max_output_tokens: int = _JSON_MAX_OUTPUT_TOKENS,
 ) -> _T:
-    """Call Gemini with structured JSON output, capping output tokens to stop loops.
+    """Call the LLM with structured JSON output, capping output tokens to stop loops.
 
     If Pydantic raises ValidationError (e.g. truncated JSON from a greedy temperature=0.0 loop),
-    automatically retry once with temperature=0.2 and thinking='low' to break the loop.
+    automatically retry once with temperature=0.2 and reasoning_effort='low' to break the loop.
     """
-    cfg = types.GenerateContentConfig(
+    cfg = LLMConfig(
         response_mime_type="application/json",
         response_schema=schema_cls,
         temperature=0.0,
         max_output_tokens=max_output_tokens,
-        thinking_config=_thinking_cfg(thinking),
+        reasoning_effort=thinking,
     )
     resp = await _generate_with_retry_async(
         cli, model=model, contents=contents, config=cfg, max_retries=max_retries, tracker=tracker
@@ -227,12 +222,12 @@ async def _generate_json_validated_async(
     try:
         return schema_cls.model_validate_json(resp.text or "")
     except ValidationError:
-        retry_cfg = types.GenerateContentConfig(
+        retry_cfg = LLMConfig(
             response_mime_type="application/json",
             response_schema=schema_cls,
             temperature=0.2,
             max_output_tokens=max_output_tokens,
-            thinking_config=_thinking_cfg("low"),
+            reasoning_effort="low",
         )
         resp2 = await _generate_with_retry_async(
             cli, model=model, contents=contents, config=retry_cfg, max_retries=max_retries, tracker=tracker
@@ -243,13 +238,13 @@ async def _generate_json_validated_async(
 async def _enrich_text_block_async(
     prompt: str,
     body_text: str,
-    schema_cls: type[TableEnrichment] | type[FormulaEnrichment],
+    schema_cls: type[EnrichmentTable] | type[EnrichmentFormula],
     *,
     context: str = "",
     model: str | None = None,
     thinking: str | None = "low",
     max_retries: int = 2,
-    client: genai.Client | None = None,
+    client: OpenRouterClient | None = None,
     api_key: str | None = None,
     tracker: _UsageTracker | None = None,
 ) -> dict[str, Any]:
@@ -284,15 +279,15 @@ async def enrich_table_async(
     model: str | None = None,
     thinking: str | None = "low",
     max_retries: int = 2,
-    client: genai.Client | None = None,
+    client: OpenRouterClient | None = None,
     api_key: str | None = None,
     tracker: _UsageTracker | None = None,
 ) -> dict[str, Any]:
     """Generate a concise factual description for a table (HTML or Markdown) asynchronously."""
     return await _enrich_text_block_async(
-        TEXT_TABLE_PROMPT,
+        prompts.TABLE,
         _compact_table_for_enrich(table_content),
-        TableEnrichment,
+        EnrichmentTable,
         context=context,
         model=model,
         thinking=thinking,
@@ -310,15 +305,15 @@ async def enrich_formula_async(
     model: str | None = None,
     thinking: str | None = "low",
     max_retries: int = 2,
-    client: genai.Client | None = None,
+    client: OpenRouterClient | None = None,
     api_key: str | None = None,
     tracker: _UsageTracker | None = None,
 ) -> dict[str, Any]:
     """Generate a concise factual description for a substantive LaTeX formula asynchronously."""
     return await _enrich_text_block_async(
-        TEXT_FORMULA_PROMPT,
+        prompts.FORMULA,
         f"Formula (LaTeX):\n{formula_latex.strip()}",
-        FormulaEnrichment,
+        EnrichmentFormula,
         context=context,
         model=model,
         thinking=thinking,
@@ -329,53 +324,240 @@ async def enrich_formula_async(
     )
 
 
-async def _run_step2_json_async(
-    cli: genai.Client,
+def _to_enrichment_figure(
+    comp_type: ComponentType,
+    raw: BaseModel,
+    *,
+    description: str,
+    struck_through: bool = False,
+) -> EnrichmentFigure:
+    payload = raw.model_dump()
+    payload["components"] = [comp_type]
+    payload["description"] = description
+    payload["struck_through"] = struck_through
+    return EnrichmentFigure.model_validate(payload)
+
+
+async def _run_step3_json_async(
+    cli: OpenRouterClient,
     model: str,
     thinking: str | None,
-    step1_json: str,
+    comp_type: ComponentType,
+    step2_json: str,
     ctx_part: str,
     pil_img: Image.Image,
     max_repairs: int,
     max_retries: int,
+    *,
+    description: str,
+    struck_through: bool = False,
     tracker: _UsageTracker | None = None,
-) -> ImageEnrichment:
-    s2_contents = [IMAGE_STEP2_JSON_PROMPT]
+) -> EnrichmentFigure:
+    schema_cls = FIGURE_SYNTHESIS_SCHEMAS[comp_type]
+    s3_contents = [prompts.FIGURE_SYNTHESIS[comp_type]]
     if ctx_part:
-        s2_contents.append(ctx_part)
-    s2_contents.extend([f"Step 1 JSON description:\n{step1_json}", pil_img])
-    out = await _generate_json_validated_async(
+        s3_contents.append(ctx_part)
+    s3_contents.extend([f"Analysis JSON:\n{step2_json}", pil_img])
+    raw_out = await _generate_json_validated_async(
         cli,
         model=model,
-        contents=s2_contents,
-        schema_cls=ImageEnrichment,
+        contents=s3_contents,
+        schema_cls=schema_cls,
         thinking=thinking,
         max_retries=max_retries,
         tracker=tracker,
     )
+    out = _to_enrichment_figure(comp_type, raw_out, description=description, struck_through=struck_through)
 
     for _ in range(max(0, max_repairs)):
         issues = validate_json(out)
         if not issues:
             break
-        out = await _generate_json_validated_async(
+        raw_out = await _generate_json_validated_async(
             cli,
             model=model,
             contents=[
-                IMAGE_STEP3_JSON_REPAIR_PROMPT,
+                prompts.FIGURE_REPAIR["json"],
                 "Validation errors:\n- " + "\n- ".join(issues),
-                f"Previous JSON:\n{out.model_dump_json(indent=2)}",
+                f"Previous JSON:\n{raw_out.model_dump_json(indent=2)}",
                 pil_img,
             ],
-            schema_cls=ImageEnrichment,
+            schema_cls=schema_cls,
             thinking=thinking,
             max_retries=max_retries,
             tracker=tracker,
         )
+        out = _to_enrichment_figure(comp_type, raw_out, description=description, struck_through=struck_through)
     return out
 
 
-async def enrich_image_async(
+async def _run_step3_xml_async(
+    cli: OpenRouterClient,
+    model: str,
+    step2_thinking: str | None,
+    step2_json: str,
+    ctx_part: str,
+    pil_img: Image.Image,
+    max_repairs: int,
+    max_retries: int,
+    *,
+    tracker: _UsageTracker | None = None,
+) -> tuple[str, DiagramData | None]:
+    """Generate Draw.io `<mxGraphModel>` XML, validate/repair, and deterministically parse to `DiagramData`."""
+    s3_contents = [prompts.FIGURE_SYNTHESIS["diagram_xml"]]
+    if ctx_part:
+        s3_contents.append(ctx_part)
+    s3_contents.extend([f"Analysis JSON:\n{step2_json}", pil_img])
+    xml_thinking = os.getenv("ENRICH_XML_THINKING", "medium").strip() or step2_thinking
+    s3_cfg = LLMConfig(
+        temperature=0.0,
+        max_output_tokens=_XML_MAX_OUTPUT_TOKENS,
+        reasoning_effort=xml_thinking,
+    )
+    r2 = await _generate_with_retry_async(cli, model=model, contents=s3_contents, config=s3_cfg, max_retries=max_retries, tracker=tracker)
+    xml_str = extract_xml(r2.text)
+
+    xml_errors = validate_xml(xml_str)
+    for _ in range(max(0, max_repairs)):
+        if not xml_errors:
+            break
+        r3 = await _generate_with_retry_async(
+            cli,
+            model=model,
+            contents=[
+                prompts.FIGURE_REPAIR["xml"],
+                "Validation errors:\n- " + "\n- ".join(xml_errors),
+                f"Previous XML:\n{xml_str}",
+                pil_img,
+            ],
+            config=s3_cfg,
+            max_retries=max_retries,
+            tracker=tracker,
+        )
+        xml_str = extract_xml(r3.text)
+        xml_errors = validate_xml(xml_str)
+
+    parsed_diagram = xml_to_json(xml_str) if not xml_errors else None
+    return xml_str, parsed_diagram
+
+
+def _make_thumbnail(pil_img: Image.Image, max_side: int = 768) -> Image.Image:
+    """Return a resized copy (`<= max_side` px on longest side) for cheap Step 1 classification."""
+    w, h = pil_img.size
+    if max(w, h) <= max_side:
+        return pil_img
+    thumb = pil_img.copy()
+    thumb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return thumb
+
+
+async def _enrich_component_async(
+    cli: OpenRouterClient,
+    comp_type: ComponentType,
+    pil_img: Image.Image,
+    *,
+    ctx_part: str,
+    m1: str,
+    m2: str,
+    step1_thinking: str | None,
+    step2_thinking: str | None,
+    max_repairs: int,
+    max_retries: int,
+    other_components: tuple[ComponentType, ...] = (),
+    tracker: _UsageTracker | None = None,
+) -> tuple[EnrichmentFigure, list[str], list[str]]:
+    """Run specialized Step 2 (+ Step 3 if needed) for a single component type."""
+    focus_note = (
+        f"This is a multi-component figure. Focus ONLY on the '{comp_type}' component(s) "
+        f"and ignore the other component types being extracted separately: {', '.join(other_components)}."
+        if other_components
+        else ""
+    )
+    eff_ctx = "\n".join(p for p in (ctx_part, focus_note) if p)
+
+    # Step 2: Specialized full-res analysis (lightweight thinking for picture/formula; medium for structured types)
+    s2_prompt = prompts.FIGURE_ANALYZE[comp_type]
+    s2_schema = FIGURE_ANALYSIS_SCHEMAS[comp_type]
+    s2_thinking = "low" if comp_type in ("picture", "formula") else step1_thinking
+    s2_contents = [s2_prompt, eff_ctx, pil_img] if eff_ctx else [s2_prompt, pil_img]
+    analysis = await _generate_json_validated_async(
+        cli,
+        model=m1,
+        contents=s2_contents,
+        schema_cls=s2_schema,
+        thinking=s2_thinking,
+        max_retries=max_retries,
+        tracker=tracker,
+    )
+    struck = bool(getattr(analysis, "struck_through", False))
+    description = str(getattr(analysis, "description", "") or "")
+    analysis_json = analysis.model_dump_json(indent=2)
+
+    if comp_type == "picture":
+        out = EnrichmentFigure(
+            components=["picture"],
+            description=description,
+            extracted_text=str(getattr(analysis, "extracted_text", "") or "").strip(),
+            struck_through=struck,
+        )
+        return out, [], []
+
+    if comp_type == "table":
+        tbls = [str(t).strip() for t in (getattr(analysis, "tables", None) or []) if str(t).strip()]
+        out = EnrichmentFigure(
+            components=["table"],
+            description=description,
+            tables=tbls,
+            struck_through=struck,
+        )
+        return out, [], []
+
+    if comp_type == "formula":
+        forms = [
+            str(f).strip().strip("$").strip()
+            for f in (getattr(analysis, "formulas", None) or [])
+            if str(f).strip().strip("$").strip()
+        ]
+        out = EnrichmentFigure(
+            components=["formula"],
+            description=description,
+            formulas=forms,
+            struck_through=struck,
+        )
+        return out, [], []
+
+    if comp_type == "chart":
+        out = await _run_step3_json_async(
+            cli, m2, step2_thinking, "chart", analysis_json, eff_ctx, pil_img, max_repairs, max_retries,
+            description=description, struck_through=struck, tracker=tracker,
+        )
+        return out, [], [json_to_mermaid(ch) for ch in out.charts]
+
+    if comp_type == "diagram_json":
+        out = await _run_step3_json_async(
+            cli, m2, step2_thinking, "diagram_json", analysis_json, eff_ctx, pil_img, max_repairs, max_retries,
+            description=description, struck_through=struck, tracker=tracker,
+        )
+        return out, [m for d in out.diagrams_json if (m := json_to_mermaid(d))], []
+
+    if comp_type == "diagram_xml":
+        xml_str, parsed_diagram = await _run_step3_xml_async(
+            cli, m2, step2_thinking, analysis_json, eff_ctx, pil_img, max_repairs, max_retries,
+            tracker=tracker,
+        )
+        out = EnrichmentFigure(
+            components=["diagram_xml"],
+            description=description,
+            diagrams_json=[parsed_diagram] if parsed_diagram is not None else [],
+            diagrams_xml=[xml_str] if xml_str else [],
+            struck_through=struck,
+        )
+        return out, [], []
+
+    raise ValueError(f"Unsupported component type: {comp_type!r}")
+
+
+async def enrich_figure_async(
     image: str | Path | Image.Image,
     *,
     context: str = "",
@@ -386,11 +568,11 @@ async def enrich_image_async(
     step2_thinking: str | None = "low",
     max_repairs: int = 1,
     max_retries: int = 2,
-    client: genai.Client | None = None,
+    client: OpenRouterClient | None = None,
     api_key: str | None = None,
     tracker: _UsageTracker | None = None,
 ) -> dict[str, Any]:
-    """Run Step 1 Analysis & Routing, then dispatch to the matching branch asynchronously."""
+    """Classify a figure, analyze it on full-res, and synthesize structured enrichment asynchronously."""
     owns_client = client is None
     cli = client or _create_client(api_key)
     try:
@@ -399,133 +581,104 @@ async def enrich_image_async(
         m1 = _resolve_model(step1_model or model)
         m2 = _resolve_model(step2_model or model)
 
-        # Step 1: Detailed structural analysis & routing
-        s1_contents = [IMAGE_STEP1_ANALYSIS_PROMPT, ctx_part, pil_img] if ctx_part else [IMAGE_STEP1_ANALYSIS_PROMPT, pil_img]
-        step1 = await _generate_json_validated_async(
+        # Step 1: Fast lightweight classification on <= 768px thumbnail (low reasoning)
+        thumb_img = _make_thumbnail(pil_img, max_side=768)
+        s1_contents = [prompts.FIGURE_CLASSIFY, ctx_part, thumb_img] if ctx_part else [prompts.FIGURE_CLASSIFY, thumb_img]
+        route = await _generate_json_validated_async(
             cli,
             model=m1,
             contents=s1_contents,
-            schema_cls=Analysis,
-            thinking=step1_thinking,
+            schema_cls=FigureRoute,
+            thinking="low",
             max_retries=max_retries,
             tracker=tracker,
+            max_output_tokens=1024,
         )
-        step1_json = step1.model_dump_json(indent=2)
 
-        # Branch 1 (picture): Step 1 only -> description + extracted_text (skip Step 2)
-        if step1.image_type == "picture":
-            out = ImageEnrichment(
-                image_type="picture",
-                description=step1.overview,
-                extracted_text=step1.extracted_text,
-                struck_through=step1.struck_through,
+        comps: list[ComponentType] = list(dict.fromkeys(route.components)) or ["picture"]
+
+        # Single-component figure -> run its dedicated pipeline directly
+        if len(comps) == 1:
+            out, diag_mmds, chart_mmds = await _enrich_component_async(
+                cli,
+                comps[0],
+                pil_img,
+                ctx_part=ctx_part,
+                m1=m1,
+                m2=m2,
+                step1_thinking=step1_thinking,
+                step2_thinking=step2_thinking,
+                max_repairs=max_repairs,
+                max_retries=max_retries,
+                tracker=tracker,
             )
             data = out.model_dump()
-            data["diagram_mermaid"] = None
-            data["chart_mermaid"] = []
+            data["diagram_mermaid"] = diag_mmds
+            data["chart_mermaid"] = chart_mmds
             return data
 
-        # Branch 1b (table): Step 1 only -> description + semantic HTML table
-        if step1.image_type == "table":
-            out = ImageEnrichment(
-                image_type="table",
-                description=step1.overview,
-                table_html=step1.table_html.strip(),
-                struck_through=step1.struck_through,
+        # Multi-component composite figure -> run each component's dedicated pipeline in parallel and merge
+        coros = [
+            _enrich_component_async(
+                cli,
+                c,
+                pil_img,
+                ctx_part=ctx_part,
+                m1=m1,
+                m2=m2,
+                step1_thinking=step1_thinking,
+                step2_thinking=step2_thinking,
+                max_repairs=max_repairs,
+                max_retries=max_retries,
+                other_components=tuple(o for o in comps if o != c),
+                tracker=tracker,
             )
-            data = out.model_dump()
-            data["diagram_mermaid"] = None
-            data["chart_mermaid"] = []
-            return data
+            for c in comps
+        ]
+        raw_results = await asyncio.gather(*coros, return_exceptions=True)
+        ok_items: list[tuple[EnrichmentFigure, list[str], list[str]]] = []
+        errors: list[BaseException] = []
+        for res in raw_results:
+            if isinstance(res, BaseException):
+                errors.append(res)
+            else:
+                ok_items.append(res)
+        if not ok_items and errors:
+            raise errors[0]
 
-        # Branch 1c (formula): Step 1 only -> description + pure LaTeX
-        if step1.image_type == "formula":
-            latex = step1.formula_latex.strip().strip("$").strip()
-            out = ImageEnrichment(
-                image_type="formula",
-                description=step1.overview,
-                formula_latex=latex,
-                struck_through=step1.struck_through,
-            )
-            data = out.model_dump()
-            data["diagram_mermaid"] = None
-            data["chart_mermaid"] = []
-            return data
-
-        # Branch 2 (chart): Step 2 Pydantic JSON -> validate_json -> repair -> chart_mermaid
-        if step1.image_type == "chart":
-            out = await _run_step2_json_async(cli, m2, step2_thinking, step1_json, ctx_part, pil_img, max_repairs, max_retries, tracker=tracker)
-            data = out.model_dump()
-            data["diagram_mermaid"] = None
-            data["chart_mermaid"] = [json_to_mermaid(ch) for ch in out.charts]
-            return data
-
-        # Branch 3 (diagram_json): Step 2 Pydantic JSON -> validate_json -> repair -> diagram_mermaid
-        if step1.image_type == "diagram_json":
-            out = await _run_step2_json_async(cli, m2, step2_thinking, step1_json, ctx_part, pil_img, max_repairs, max_retries, tracker=tracker)
-            data = out.model_dump()
-            data["diagram_mermaid"] = json_to_mermaid(out.diagram_json) if out.diagram_json else None
-            data["chart_mermaid"] = []
-            return data
-
-        # Branch 3b (composite): Step 2 multi-component Pydantic JSON -> validate_json -> repair
-        if step1.image_type == "composite":
-            out = await _run_step2_json_async(cli, m2, step2_thinking, step1_json, ctx_part, pil_img, max_repairs, max_retries, tracker=tracker)
-            data = out.model_dump()
-            data["image_type"] = "composite"
-            data["diagram_mermaid"] = json_to_mermaid(out.diagram_json) if out.diagram_json else None
-            data["chart_mermaid"] = [json_to_mermaid(ch) for ch in out.charts]
-            return data
-
-        # Branch 4 (diagram_xml): Step 2 mxGraph XML -> validate_xml -> repair -> xml_to_json
-        if step1.image_type == "diagram_xml":
-            s2_contents = [IMAGE_STEP2_XML_PROMPT]
-            if ctx_part:
-                s2_contents.append(ctx_part)
-            s2_contents.extend([f"Step 1 JSON description:\n{step1_json}", pil_img])
-            xml_thinking = os.getenv("ENRICH_XML_THINKING", "medium").strip() or step2_thinking
-            s2_cfg = types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=_XML_MAX_OUTPUT_TOKENS,
-                thinking_config=_thinking_cfg(xml_thinking),
-            )
-            r2 = await _generate_with_retry_async(cli, model=m2, contents=s2_contents, config=s2_cfg, max_retries=max_retries, tracker=tracker)
-            xml_str = extract_xml(r2.text)
-
-            xml_errors = validate_xml(xml_str)
-            for _ in range(max(0, max_repairs)):
-                if not xml_errors:
-                    break
-                r3 = await _generate_with_retry_async(
-                    cli,
-                    model=m2,
-                    contents=[
-                        IMAGE_STEP3_XML_REPAIR_PROMPT,
-                        "Validation errors:\n- " + "\n- ".join(xml_errors),
-                        f"Previous XML:\n{xml_str}",
-                        pil_img,
-                    ],
-                    config=s2_cfg,
-                    max_retries=max_retries,
-                    tracker=tracker,
-                )
-                xml_str = extract_xml(r3.text)
-                xml_errors = validate_xml(xml_str)
-
-            parsed_diagram = xml_to_json(xml_str) if not xml_errors else None
-            out = ImageEnrichment(
-                image_type="diagram_xml",
-                description=step1.overview,
-                diagram_json=parsed_diagram,
-                diagram_xml=xml_str,
-                struck_through=step1.struck_through,
-            )
-            data = out.model_dump()
-            data["diagram_mermaid"] = None
-            data["chart_mermaid"] = []
-            return data
-
-        raise ValueError(f"Unsupported image_type from Step 1: {step1.image_type!r}")
+        descs = list(dict.fromkeys(o.description.strip() for o, _, _ in ok_items if o.description.strip()))
+        ext_texts = [o.extracted_text.strip() for o, _, _ in ok_items if o.extracted_text.strip()]
+        merged_comps: list[ComponentType] = list(dict.fromkeys(c for o, _, _ in ok_items for c in o.components))
+        merged_formulas = [
+            f"\\xcancel{{{f}}}" if (o.struck_through and r"\xcancel{" not in f and r"\cancel{" not in f) else f
+            for o, _, _ in ok_items
+            for f in o.formulas
+        ]
+        merged_charts = [
+            ch.model_copy(update={"struck_through": True}) if (o.struck_through and not ch.struck_through) else ch
+            for o, _, _ in ok_items
+            for ch in o.charts
+        ]
+        merged_diagrams = [
+            d.model_copy(update={"struck_through": True}) if (o.struck_through and not d.struck_through) else d
+            for o, _, _ in ok_items
+            for d in o.diagrams_json
+        ]
+        out = EnrichmentFigure(
+            components=merged_comps or comps,
+            description="\n".join(descs),
+            extracted_text="\n\n".join(ext_texts),
+            tables=[t for o, _, _ in ok_items for t in o.tables],
+            formulas=merged_formulas,
+            charts=merged_charts,
+            diagrams_json=merged_diagrams,
+            diagrams_xml=[x for o, _, _ in ok_items for x in o.diagrams_xml],
+            struck_through=all(o.struck_through for o, _, _ in ok_items),
+        )
+        data = out.model_dump()
+        data["diagram_mermaid"] = [m for _, d_mmds, _ in ok_items for m in d_mmds]
+        data["chart_mermaid"] = [m for _, _, c_mmds in ok_items for m in c_mmds]
+        return data
     finally:
         if owns_client:
             await cli.aio.aclose()
@@ -552,7 +705,8 @@ async def enrich_async(
     doc = json.loads(src.read_text(encoding="utf-8"))
     doc_dir = src.parent
     blocks = doc.get("blocks") or []
-    tracker = _UsageTracker(default_model=(model or os.getenv("GEMINI_MODEL", "")).strip())
+    default_model = _resolve_model(model)
+    tracker = _UsageTracker(default_model=default_model)
 
     def _emit(msg: str) -> None:
         if on_progress is not None:
@@ -596,7 +750,7 @@ async def enrich_async(
         if max_retries is None
         else max(0, max_retries)
     )
-    eff_rpm = _env_int("GEMINI_RPM_LIMIT", 5, minimum=0)
+    eff_rpm = _env_int("LLM_RPM_LIMIT", 20, minimum=0)
     rpm_note = f", rpm={eff_rpm}" if eff_rpm > 0 else ""
 
     _emit(
@@ -652,7 +806,7 @@ async def enrich_async(
         )
         async with sem:
             try:
-                enr = await enrich_image_async(
+                enr = await enrich_figure_async(
                     img_path,
                     context=ctx,
                     model=model,
@@ -667,7 +821,8 @@ async def enrich_async(
                 )
                 blk["enrichment"] = enr
                 done_count += 1
-                _emit(f"Enriched {done_count}/{total}: figure {idx}/{len(figure_blocks)} → {enr.get('image_type', 'picture')}")
+                comp_label = "+".join(enr.get("components") or []) or enr.get("image_type", "picture")
+                _emit(f"Enriched {done_count}/{total}: figure {idx}/{len(figure_blocks)} → {comp_label}")
             except Exception as exc:
                 done_count += 1
                 failed_count += 1
@@ -706,9 +861,9 @@ def enrich_formula(formula_latex: str, **kwargs: Any) -> dict[str, Any]:
     return _run_coro(enrich_formula_async(formula_latex, **kwargs))
 
 
-def enrich_image(image: str | Path | Image.Image, **kwargs: Any) -> dict[str, Any]:
-    """Sync wrapper for `enrich_image_async`."""
-    return _run_coro(enrich_image_async(image, **kwargs))
+def enrich_figure(image: str | Path | Image.Image, **kwargs: Any) -> dict[str, Any]:
+    """Sync wrapper for `enrich_figure_async`."""
+    return _run_coro(enrich_figure_async(image, **kwargs))
 
 
 def enrich(unified_json_path: str | Path, **kwargs: Any) -> Path:

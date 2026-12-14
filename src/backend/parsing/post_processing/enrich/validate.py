@@ -1,22 +1,45 @@
-"""Structural validators for `post/enrich` (`ImageEnrichment` and Draw.io mxGraph XML)."""
+"""Structural validators for `post/enrich` (`EnrichmentFigure` and Draw.io mxGraph XML)."""
 
 from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
 
-from backend.parsing.post_processing.enrich.schema import ImageEnrichment
+from backend.parsing.post_processing.enrich.schema import EnrichmentFigure
+
+
+_HTML_TAG_RE = re.compile(r"<(?:b|i|u|s|br|sub|sup|font|span|div)\b", re.IGNORECASE)
+
+
+def _sanitize_xml(xml_str: str) -> str:
+    """Deterministically fix common mxGraph XML slip-ups (root parent='1', missing html=1 on HTML labels)."""
+    try:
+        root = ET.fromstring(xml_str)
+    except ET.ParseError:
+        return xml_str
+    changed = False
+    for c in root.findall(".//mxCell"):
+        if c.attrib.get("id") == "1" and c.attrib.get("parent") != "0":
+            c.attrib["parent"] = "0"
+            changed = True
+        val = c.attrib.get("value") or ""
+        if val and _HTML_TAG_RE.search(val):
+            st = c.attrib.get("style") or ""
+            if "html=1" not in st:
+                c.attrib["style"] = (st.rstrip(";") + ";html=1;").lstrip(";")
+                changed = True
+    return ET.tostring(root, encoding="unicode") if changed else xml_str
 
 
 def extract_xml(raw_text: str) -> str:
-    """Extract `<mxGraphModel>...</mxGraphModel>` from raw VLM output."""
+    """Extract and lightly sanitize `<mxGraphModel>...</mxGraphModel>` from raw VLM output."""
     text = (raw_text or "").strip()
     m = re.search(r"<mxGraphModel[\s\S]*?</mxGraphModel>", text)
     if m:
-        return m.group(0).strip()
+        return _sanitize_xml(m.group(0).strip())
     text = re.sub(r"^```(?:xml)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
-    return text.strip()
+    return _sanitize_xml(text.strip())
 
 
 def validate_xml(xml_str: str) -> list[str]:
@@ -52,6 +75,17 @@ def validate_xml(xml_str: str) -> list[str]:
     if "0" not in seen_ids or "1" not in seen_ids:
         errors.append("Missing required root mxCell id='0' or id='1'.")
 
+    for c in cells:
+        cid = c.attrib.get("id", "")
+        parent = c.attrib.get("parent")
+        if cid == "1" and parent != "0":
+            errors.append(f"Root mxCell id='1' must have parent='0', got parent={parent!r}.")
+        elif cid and parent:
+            if parent == cid:
+                errors.append(f"mxCell {cid!r} cannot be its own parent (parent={parent!r}).")
+            elif parent not in seen_ids:
+                errors.append(f"mxCell {cid!r} references missing parent={parent!r}.")
+
     vertices = [c for c in cells if c.attrib.get("vertex") == "1"]
     edges = [c for c in cells if c.attrib.get("edge") == "1"]
     if not vertices:
@@ -84,55 +118,59 @@ def validate_xml(xml_str: str) -> list[str]:
     return errors
 
 
-def validate_json(res: ImageEnrichment) -> list[str]:
-    """Validate `ImageEnrichment` JSON branches (`chart`, `diagram_json`) for structural integrity."""
+def validate_json(res: EnrichmentFigure) -> list[str]:
+    """Validate `EnrichmentFigure` JSON branches (`chart`, `diagram_json`, multi-component) for structural integrity."""
     errors: list[str] = []
     if not (res.description or "").strip():
         errors.append("`description` must not be empty.")
 
-    if res.image_type == "diagram_json" or (res.image_type == "composite" and res.diagram_json is not None):
-        if not res.diagram_json:
-            errors.append("image_type is 'diagram_json' but `diagram_json` is null.")
+    comps = set(res.components)
+    if "diagram_json" in comps or res.diagrams_json:
+        if not res.diagrams_json:
+            errors.append("components includes 'diagram_json' but `diagrams_json` is empty.")
             return errors
 
-        g_ids: set[str] = set()
-        for g in res.diagram_json.groups:
-            if g.id in g_ids:
-                errors.append(f"Duplicate group id {g.id!r}.")
-            g_ids.add(g.id)
+        multi = len(res.diagrams_json) > 1
+        for di, diag in enumerate(res.diagrams_json, start=1):
+            pfx = f"Diagram #{di}: " if multi else ""
+            g_ids: set[str] = set()
+            for g in diag.groups:
+                if g.id in g_ids:
+                    errors.append(f"{pfx}Duplicate group id {g.id!r}.")
+                g_ids.add(g.id)
 
-        n_ids: set[str] = set()
-        for n in res.diagram_json.nodes:
-            if n.id in n_ids or n.id in g_ids:
-                errors.append(f"Duplicate/colliding node id {n.id!r}.")
-            n_ids.add(n.id)
+            n_ids: set[str] = set()
+            for n in diag.nodes:
+                if n.id in n_ids or n.id in g_ids:
+                    errors.append(f"{pfx}Duplicate/colliding node id {n.id!r}.")
+                n_ids.add(n.id)
 
-        if not n_ids:
-            errors.append("`diagram_json.nodes` is empty.")
+            if not n_ids:
+                errors.append(f"{pfx}`diagrams_json` entry has empty `nodes`.")
 
-        valid_ids = g_ids | n_ids
-        for g in res.diagram_json.groups:
-            if g.parent_group_id:
-                if g.parent_group_id == g.id:
-                    errors.append(f"Group {g.id!r} cannot be its own parent_group_id.")
-                elif g.parent_group_id not in g_ids:
-                    errors.append(f"Group {g.id!r} references missing parent_group_id {g.parent_group_id!r}.")
+            valid_ids = g_ids | n_ids
+            for g in diag.groups:
+                if g.parent_group_id:
+                    if g.parent_group_id == g.id:
+                        errors.append(f"{pfx}Group {g.id!r} cannot be its own parent_group_id.")
+                    elif g.parent_group_id not in g_ids:
+                        errors.append(f"{pfx}Group {g.id!r} references missing parent_group_id {g.parent_group_id!r}.")
 
-        for n in res.diagram_json.nodes:
-            if n.group_id and n.group_id not in g_ids:
-                errors.append(f"Node {n.id!r} references missing group_id {n.group_id!r}.")
-            if not n.label.strip() and not n.visual_note.strip():
-                errors.append(f"Node {n.id!r} has both empty `label` and empty `visual_note`.")
+            for n in diag.nodes:
+                if n.group_id and n.group_id not in g_ids:
+                    errors.append(f"{pfx}Node {n.id!r} references missing group_id {n.group_id!r}.")
+                if not n.label.strip() and not n.visual_note.strip():
+                    errors.append(f"{pfx}Node {n.id!r} has both empty `label` and empty `visual_note`.")
 
-        for e in res.diagram_json.edges:
-            if e.source not in valid_ids:
-                errors.append(f"Edge source {e.source!r} not found in nodes/groups.")
-            if e.target not in valid_ids:
-                errors.append(f"Edge target {e.target!r} not found in nodes/groups.")
+            for e in diag.edges:
+                if e.source not in valid_ids:
+                    errors.append(f"{pfx}Edge source {e.source!r} not found in nodes/groups.")
+                if e.target not in valid_ids:
+                    errors.append(f"{pfx}Edge target {e.target!r} not found in nodes/groups.")
 
-    if res.image_type == "chart" or (res.image_type == "composite" and res.charts):
+    if "chart" in comps or res.charts:
         if not res.charts:
-            errors.append("image_type is 'chart' but `charts` list is empty.")
+            errors.append("components includes 'chart' but `charts` list is empty.")
         else:
             for ci, ch in enumerate(res.charts, start=1):
                 if not ch.series:
@@ -144,12 +182,5 @@ def validate_json(res: ImageEnrichment) -> list[str]:
                         errors.append(
                             f"Chart #{ci} series {s.name!r} has {len(s.values)} values, expected {n_lbl}."
                         )
-
-    if res.image_type == "composite":
-        has_any = bool(
-            res.tables or res.formulas or res.charts or res.diagram_json or (res.extracted_text or "").strip()
-        )
-        if not has_any:
-            errors.append("image_type is 'composite' but all component fields (`tables`, `formulas`, `charts`, `diagram_json`, `extracted_text`) are empty.")
 
     return errors

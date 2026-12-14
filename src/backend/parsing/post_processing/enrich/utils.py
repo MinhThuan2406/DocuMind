@@ -184,7 +184,7 @@ def _chart_to_mermaid(chart: ChartData) -> str | None:
     if any(k in ctype for k in ("bar", "line", "area")) and not chart.y2_label:
         if len(chart.labels) > 12 or len(chart.series) > 3:
             return None
-        if any(s.series_type not in (None, "bar", "line") for s in chart.series):
+        if any(s.series_type not in ("", None, "bar", "line") for s in chart.series):
             return None
 
         parsed_series = []
