@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,9 +16,15 @@ from backend.parsing.parser.unify.docling import from_docling
 from backend.parsing.parser.unify.paddle import from_paddle
 from backend.parsing.parser.unify.utils import SCHEMA_VERSION
 from backend.parsing.parser.xml_docling import parse_with_docling
+from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
+from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.render.run import render
+from backend.parsing.post_processing.structure.run import normalize_structure
+from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf
 from backend.parsing.pre_processing.inspect.run import InspectionResult, inspect
 from backend.parsing.pre_processing.normalize import normalize
+from backend.parsing.pre_processing.office_com import convert_with_office_com
+from backend.parsing.pre_processing.validate import validate
 
 ProgressCallback = Callable[[str, str, str], None]
 
@@ -138,49 +145,6 @@ def _merge_xlsx_sheets(
                     },
                 )
         unify_ms += _ms(t_u)
-    else:
-        total_dirty = len(insp.sheet_pdfs)
-        for idx, (sname, pdf_path) in enumerate(insp.sheet_pdfs, start=1):
-            _emit(on_progress, "core", "parse", f"Parsing dirty sheet {idx}/{total_dirty} ({sname}) via PaddleOCR-VL...")
-            t_p = time.perf_counter()
-            pad_res = parse_with_paddle(pdf_path, use_doc_orientation_classify=False)
-            parse_ms += _ms(t_p)
-            t_u = time.perf_counter()
-            u_dirty = from_paddle(
-                pad_res.data,
-                source_file=pdf_path.name,
-                source_format="pdf",
-                sheet_name=sname,
-                red_flags=insp.red_flags,
-                pdf_path=pdf_path,
-                output_dir=doc_dir,
-            )
-            sheet_blocks = u_dirty.get("blocks") or []
-            has_sheet_heading = bool(sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname)
-            if not has_sheet_heading:
-                sheet_blocks.insert(
-                    0,
-                    {
-                        "id": "b_0000",
-                        "order": 0,
-                        "type": "heading",
-                        "heading_path": [sname],
-                        "text": sname,
-                        "payload": {"level": 1},
-                        "enrichment": None,
-                        "provenance": {
-                            "page_no": 1,
-                            "page_end": None,
-                            "bbox": None,
-                            "source_backend": "pdf_paddle",
-                            "source_label": "sheet",
-                            "source_id": sname,
-                        },
-                        "include_in_markdown": True,
-                    },
-                )
-            blocks_by_sheet[sname] = sheet_blocks
-            unify_ms += _ms(t_u)
 
     t_m = time.perf_counter()
     merged_blocks: list[dict[str, Any]] = []
@@ -221,11 +185,16 @@ def parse(
     show_page_markers: bool = True,
     on_progress: ProgressCallback | None = None,
 ) -> ParsePipelineResult:
-    """Run the full DocuMind parsing pipeline: `normalize -> inspect -> core -> unify -> enrich -> render`."""
+    """Run the full DocuMind parsing pipeline: `validate -> normalize -> inspect -> core -> unify -> post`."""
     t_total = time.perf_counter()
     src_name = Path(input_path).name
 
-    # 1. Pre-parser: normalize format in inputs/ -> inspect red flags into outputs/<stem>/
+    # 1. Pre-parser: validate input -> normalize format -> inspect red flags into outputs/<stem>/
+    _emit(on_progress, "pre", "validate", f"Validating {src_name}...")
+    t0 = time.perf_counter()
+    validate(input_path)
+    val_ms = _ms(t0)
+
     _emit(on_progress, "pre", "normalize", f"Normalizing {src_name}...")
     t0 = time.perf_counter()
     norm_res = normalize(input_path)
@@ -243,7 +212,7 @@ def parse(
     stem = insp_res.source_path.stem
 
     if insp_res.sheet_order:
-        n_dirty = len(insp_res.sheet_page_ranges) or len(insp_res.sheet_pdfs)
+        n_dirty = len(insp_res.sheet_page_ranges)
         n_clean = len(insp_res.sheet_order) - n_dirty
         _emit(on_progress, "pre", "inspect", f"XLSX split: {n_clean} clean sheet(s), {n_dirty} dirty sheet(s)")
     elif insp_res.red_flags:
@@ -293,8 +262,6 @@ def parse(
         _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
 
     # 3. Post-parser: Structure -> Annotate (strikethrough) -> VLM enrichment -> Render both Markdown modes
-    from backend.parsing.post_processing.structure.run import normalize_structure
-
     _emit(on_progress, "post", "structure", "Normalizing structure (overlaps, headers, tables, footnotes)...")
     t0 = time.perf_counter()
     before_blocks = unified.get("blocks") or []
@@ -326,8 +293,6 @@ def parse(
     }
     t0 = time.perf_counter()
     if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
-        from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
-
         st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
         found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
         if found_cnt:
@@ -351,8 +316,6 @@ def parse(
     }
     t0 = time.perf_counter()
     if do_enrich:
-        from backend.parsing.post_processing.enrich.run import enrich
-
         enrich(unified_json_path, on_progress=on_progress, usage_out=enrich_usage)
     else:
         _emit(on_progress, "post", "enrich", "Skipped enrichment (do_enrich=False)")
@@ -369,16 +332,10 @@ def parse(
         ext = insp_res.source_path.suffix.lower()
         if ext == ".xlsx":
             if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
-                import shutil
-
                 shutil.copyfile(dirty_pdf_path, preview_pdf_path)
             else:
-                from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf
-
                 convert_xlsx_to_smart_pdf(insp_res.source_path, preview_pdf_path)
         elif ext in (".docx", ".pptx"):
-            from backend.parsing.pre_processing.office_com import convert_with_office_com
-
             convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
     render_ms = _ms(t0)
     assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
@@ -393,11 +350,12 @@ def parse(
     metrics: dict[str, Any] = {
         "total_latency_ms": _ms(t_total),
         "stages": {
-            "pre": {"latency_ms": norm_ms + insp_ms},
+            "pre": {"latency_ms": val_ms + norm_ms + insp_ms},
             "core": {"latency_ms": parse_ms + unify_ms},
             "post": {"latency_ms": structure_ms + annotate_ms + enrich_ms + render_ms},
         },
         "steps": {
+            "validate": {"latency_ms": val_ms},
             "normalize": {"latency_ms": norm_ms},
             "inspect": {"latency_ms": insp_ms},
             "parse": {"latency_ms": parse_ms},

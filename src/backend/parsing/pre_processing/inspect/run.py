@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import shutil
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +45,6 @@ class InspectionResult:
     red_flags: tuple[str, ...] = ()
     extra_outputs: tuple[Path, ...] = ()
     sheet_order: tuple[str, ...] = ()
-    sheet_pdfs: tuple[tuple[str, Path], ...] = ()
     sheet_page_ranges: tuple[tuple[str, int, int], ...] = ()
 
 
@@ -55,6 +55,56 @@ def prepare_doc_output_dir(input_path: str | Path, outputs_root: str | Path = "o
     doc_dir = Path(outputs_root).resolve() / safe_stem
     doc_dir.mkdir(parents=True, exist_ok=True)
     return doc_dir
+
+
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _w_int_attr(parent: ET.Element | None, child_tag: str, default: int) -> int:
+    if parent is None:
+        return default
+    node = parent.find(f"{_W_NS}{child_tag}")
+    if node is None:
+        return default
+    try:
+        return int(node.attrib.get(f"{_W_NS}val", str(default)))
+    except ValueError:
+        return default
+
+
+def _has_broken_docx_table(xml_bytes: bytes) -> bool:
+    """Return True if any `<w:tbl>` has mismatched column grids or orphaned `<w:vMerge>` continuations."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return False
+
+    for tbl in root.iter(f"{_W_NS}tbl"):
+        grid = tbl.find(f"{_W_NS}tblGrid")
+        columns = len(grid.findall(f"{_W_NS}gridCol")) if grid is not None else 0
+        prev_merges: set[tuple[int, int]] = set()
+        for tr in tbl.findall(f"{_W_NS}tr"):
+            tr_pr = tr.find(f"{_W_NS}trPr")
+            col = _w_int_attr(tr_pr, "gridBefore", 0)
+            merged: set[tuple[int, int]] = set()
+            for tc in tr.findall(f"{_W_NS}tc"):
+                tc_pr = tc.find(f"{_W_NS}tcPr")
+                span = _w_int_attr(tc_pr, "gridSpan", 1)
+                if span < 1:
+                    return True
+                vmerge = tc_pr.find(f"{_W_NS}vMerge") if tc_pr is not None else None
+                if vmerge is not None:
+                    seg = (col, span)
+                    if vmerge.attrib.get(f"{_W_NS}val") != "restart" and seg not in prev_merges:
+                        return True
+                    merged.add(seg)
+                col += span
+            col += _w_int_attr(tr_pr, "gridAfter", 0)
+            if columns and col != columns:
+                return True
+            columns = col
+            prev_merges = merged
+    return False
 
 
 def inspect_office_red_flags(path: str | Path) -> tuple[str, ...]:
@@ -80,7 +130,7 @@ def inspect_office_red_flags(path: str | Path) -> tuple[str, ...]:
             else:
                 xml_targets = [n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
 
-            has_omath = has_ole = has_shapes = has_connectors = has_ink = False
+            has_omath = has_ole = has_shapes = has_connectors = has_ink = has_broken_table = False
             for name in xml_targets:
                 data = zf.read(name)
                 if b"m:oMath" in data or b"a14:m" in data:
@@ -89,6 +139,8 @@ def inspect_office_red_flags(path: str | Path) -> tuple[str, ...]:
                     has_ole = True
                 if ext == ".docx" and (b"wps:wsp" in data or b"v:shape" in data):
                     has_shapes = True
+                if ext == ".docx" and name == "word/document.xml" and b"<w:tbl" in data and _has_broken_docx_table(data):
+                    has_broken_table = True
                 if ext == ".pptx" and b"p:cxnSp" in data:
                     has_connectors = True
                 if b"inkml" in data or b"w:ink" in data:
@@ -100,6 +152,8 @@ def inspect_office_red_flags(path: str | Path) -> tuple[str, ...]:
                 flags.append("ole_object")
             if has_shapes:
                 flags.append("shapes")
+            if has_broken_table:
+                flags.append("broken_table")
             if has_connectors:
                 flags.append("connectors_diagram")
             if has_ink and "ink" not in flags:
@@ -247,7 +301,6 @@ def _split_and_convert_xlsx(
             red_flags=all_flags,
             extra_outputs=(merged_pdf,),
             sheet_order=tuple(all_sheets),
-            sheet_pdfs=(),
             sheet_page_ranges=tuple(sheet_page_ranges),
         )
 
@@ -260,7 +313,6 @@ def _split_and_convert_xlsx(
         red_flags=all_flags,
         extra_outputs=(),
         sheet_order=tuple(all_sheets),
-        sheet_pdfs=(),
         sheet_page_ranges=tuple(sheet_page_ranges),
     )
 

@@ -10,7 +10,6 @@ SCHEMA_VERSION = "1.0.0"
 _DOCLING_HEADING_LABELS = {"title", "section_header"}
 _DOCLING_CAPTION_LABELS = {"caption"}
 _PADDLE_HEADING_MAP = {"doc_title": 1, "paragraph_title": 2}
-_PADDLE_PARAGRAPH_LABELS = {"text", "abstract", "aside_text"}
 _PADDLE_LIST_LABELS = {"reference", "content"}
 _PADDLE_FIGURE_LABELS = {"image", "chart", "seal"}
 _PADDLE_FOOTNOTE_LABELS = {"footnote", "vision_footnote"}
