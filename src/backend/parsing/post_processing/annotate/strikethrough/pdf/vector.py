@@ -199,7 +199,7 @@ def inspect_block_vector(
                     x_ov = min(wx1, lx1) - max(wx0, lx0)
                     ratio = x_ov / ww
                     if ratio >= 0.40:
-                        # Long CJK / unspaced token partially struck -> let Gemini wrap exact characters
+                        # Long CJK / unspaced token partially struck -> let VLM wrap exact characters
                         if ratio < 0.70 and len(wtxt) >= 6:
                             has_complex = True
                         is_struck = True

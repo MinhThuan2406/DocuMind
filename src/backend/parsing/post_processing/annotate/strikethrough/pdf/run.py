@@ -1,4 +1,4 @@
-"""Orchestrator for PDF strikethrough detection & annotation (PyMuPDF -> OpenCV -> Gemini)."""
+"""Orchestrator for PDF strikethrough detection & annotation (PyMuPDF -> OpenCV -> VLM)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any
 
 import pymupdf
 import pypdfium2 as pdfium
-from google import genai
 from PIL import Image
 
 from backend.parsing.post_processing.annotate.strikethrough.pdf.vector import (
@@ -20,11 +19,11 @@ from backend.parsing.post_processing.annotate.strikethrough.pdf.vector import (
     wrap_struck_spans_in_text,
 )
 from backend.parsing.post_processing.annotate.strikethrough.pdf.vision import (
-    annotate_block_with_gemini_async,
+    annotate_block_with_vlm_async,
     crop_block_image,
     has_strike_cv,
 )
-from backend.parsing.post_processing.utils import _UsageTracker, _resolve_api_key, _run_coro
+from backend.parsing.post_processing.utils import _UsageTracker, _create_llm_client, _run_coro
 
 STRIKE_TARGET_TYPES = {"heading", "paragraph", "list", "table", "caption", "footnote", "code", "formula"}
 
@@ -116,7 +115,7 @@ async def annotate_pdf_strikethrough_async(
                     direct_wrapped += 1
                     continue
                 # Vector detector confirmed strike line(s) on PDF, but PyMuPDF text differed
-                # from OCR text (e.g. Unicode math italics / inline formula) -> escalate to Gemini vision.
+                # from OCR text (e.g. Unicode math italics / inline formula) -> escalate to VLM vision.
 
             crop = crop_block_image(pdfium_doc, img_cache, page_no, bbox, page_w, page_h)
             if crop is None:
@@ -131,14 +130,14 @@ async def annotate_pdf_strikethrough_async(
     vision_annotated = 0
     if vision_queue:
         if on_progress is not None:
-            on_progress("post", "annotate", f"Annotating {len(vision_queue)} struck block(s) via Gemini...")
+            on_progress("post", "annotate", f"Annotating {len(vision_queue)} struck block(s) via VLM...")
         tracker = _UsageTracker(default_model=model or "")
         sem = asyncio.Semaphore(max(1, max_concurrency))
-        cli = genai.Client(api_key=_resolve_api_key(api_key), http_options={"api_version": "v1beta"})
+        cli = _create_llm_client(api_key)
 
         async def _run_one(blk: dict[str, Any], crop_img: Image.Image) -> bool:
             async with sem:
-                return await annotate_block_with_gemini_async(
+                return await annotate_block_with_vlm_async(
                     cli,
                     pil_img=crop_img,
                     block=blk,

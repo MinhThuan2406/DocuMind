@@ -1,4 +1,4 @@
-"""OpenCV ($0) strikethrough pre-filter and Gemini VLM annotator for Scanned PDFs & complex blocks."""
+"""OpenCV ($0) strikethrough pre-filter and VLM annotator for Scanned PDFs & complex blocks."""
 
 from __future__ import annotations
 
@@ -8,16 +8,15 @@ from typing import Any
 
 import cv2
 import numpy as np
-from google import genai
-from google.genai import types
 from PIL import Image
 from pydantic import BaseModel, Field
 
 from backend.parsing.post_processing.utils import (
+    LLMConfig,
+    OpenRouterClient,
     _UsageTracker,
     _generate_with_retry_async,
     _resolve_model,
-    _thinking_cfg,
 )
 
 
@@ -35,7 +34,11 @@ class StrikeBlockResult(BaseModel):
 
 _VISION_STRIKE_PROMPT = (
     "You are a precision document auditor. Inspect the cropped document region and compare it with the extracted content.\n"
-    "- Detect ANY visual strikethrough (single line, double line, diagonal cross-out, colored/black ink strike) over text, numbers, or table cells.\n"
+    "- Detect ANY visual strikethrough or deletion mark over text, numbers, or table cells — including single/double horizontal lines, "
+    "diagonal slashes, large X cross-outs, and handwritten pen scribbles/zigzags/multi-stroke cancellation marks in any ink color (black, red, blue, purple, etc.).\n"
+    "- Distinguish inline vs block-level deletion:\n"
+    "  * Local/horizontal strike over specific words, numbers, or a single line -> wrap ONLY those struck spans in `~~...~~`.\n"
+    "  * Large cross-out mark (X, diagonal slash, or handwritten scribble) spanning multiple lines of a paragraph/block -> it cancels the whole block, so wrap the entire paragraph (or each line if multiline) in `~~...~~`.\n"
     "- IMPORTANT for tables with a diagonal split header (a corner header cell divided by a diagonal line separating row and column titles): "
     "do NOT wrap it in `<del>`; instead normalize that cell's text to `RowLabel / ColLabel` (if not already separated by `/`) and set `has_strikethrough=true`.\n"
     "- If NO text/cell is struck through and no split header needs normalizing, set `has_strikethrough=false`.\n"
@@ -183,8 +186,8 @@ def _sanitize_annotated_table_html(html_s: str) -> str:
     return out
 
 
-async def annotate_block_with_gemini_async(
-    cli: genai.Client,
+async def annotate_block_with_vlm_async(
+    cli: OpenRouterClient,
     *,
     pil_img: Image.Image,
     block: dict[str, Any],
@@ -192,7 +195,7 @@ async def annotate_block_with_gemini_async(
     max_retries: int = 2,
     tracker: _UsageTracker | None = None,
 ) -> bool:
-    """Ask Gemini to wrap struck-through text/cells in `block`. Returns True if block was updated."""
+    """Ask the VLM to wrap struck-through text/cells in `block`. Returns True if block was updated."""
     btype = block.get("type", "paragraph")
     payload = block.get("payload") or {}
 
@@ -211,11 +214,11 @@ async def annotate_block_with_gemini_async(
         cli,
         model=target_model,
         contents=[_VISION_STRIKE_PROMPT, src_desc, pil_img],
-        config=types.GenerateContentConfig(
+        config=LLMConfig(
             response_mime_type="application/json",
             response_schema=StrikeBlockResult,
             temperature=0.0,
-            thinking_config=_thinking_cfg(os.getenv("ENRICH_STRIKE_THINKING", "low")),
+            reasoning_effort=os.getenv("ENRICH_STRIKE_THINKING", "low"),
         ),
         max_retries=max_retries,
         tracker=tracker,
