@@ -641,6 +641,45 @@ class PdfAdapter(BaseDocumentAdapter):
                 page_flags = []
                 body: list[tuple[str, float, float]] = []
                 for block in blocks:
+                    failure = next(
+                        (
+                            w
+                            for w in block.warnings
+                            if w in {"vlm_timeout", "vlm_error"}
+                        ),
+                        None,
+                    )
+                    if failure:
+                        detail = (
+                            "Retained original table after secondary OCR failed."
+                            if block.confidence
+                            else "Crop recognition failed."
+                        )
+                        page_warnings.append(
+                            {
+                                "code": failure,
+                                "severity": "warning",
+                                "unit": f"page:{unit.number}",
+                                "element_id": None,
+                                "message": f"{detail} {block.label} {block.bbox}",
+                            }
+                        )
+                        block = replace(
+                            block,
+                            warnings=tuple(w for w in block.warnings if w != failure),
+                        )
+                        if not block.confidence:
+                            native = _clean_native(_words_in(block.bbox, item.words))
+                            if not native:
+                                continue
+                            block = replace(
+                                block,
+                                label="text",
+                                text=native,
+                                source="text_layer",
+                                confidence=0.5,
+                                warnings=("vlm_fallback_used",),
+                            )
                     if block.label in CONTAINER_LABELS and not block.text.strip():
                         continue
                     box = _bounded(block.bbox, size)

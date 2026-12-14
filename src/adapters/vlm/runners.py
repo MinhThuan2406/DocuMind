@@ -415,15 +415,27 @@ class BaseVlmRunner(ABC):
             )
             for block in blocks
         ]
+        results = []
+        failure = None
         try:
-            results = [
-                replace(future.result(), angle=block.angle)
-                for future, block in zip(futures, blocks, strict=True)
-            ]
+            for future, block in zip(futures, blocks, strict=True):
+                try:
+                    result = future.result()
+                except VlmError as error:
+                    failure = failure or error
+                    result = VlmBlock(
+                        _map_label(block.label, self.profile),
+                        to_points(block.bbox, page_size),
+                        confidence=0.0,
+                        warnings=(error.code,),
+                    )
+                results.append(replace(result, angle=block.angle))
         finally:
             for future in futures:
                 future.cancel()
             wait(futures)
+        if failure and not any(b.text.strip() for b in results):
+            raise failure
         if not self.profile.media.recover_table_text:
             return results
         return self._recover_table_text(
@@ -449,7 +461,7 @@ class BaseVlmRunner(ABC):
         executor: ThreadPoolExecutor,
         correction: PageCorrection | None = None,
     ) -> list[VlmBlock]:
-        body = [b for b in blocks if b.label not in _NON_TEXT]
+        body = [b for b in blocks if b.label not in _NON_TEXT and b.confidence > 0]
         body_area = sum(_area(b.bbox) for b in body)
         if not body_area:
             return blocks
@@ -479,12 +491,20 @@ class BaseVlmRunner(ABC):
             index: executor.submit(read, layouts[index])
             for index, block in enumerate(blocks)
             if block.label == "table"
+            and block.confidence > 0
             and _visible_chars(block.text) < limit * _area(block.bbox)
         }
         recovered = {}
         wait(pending.values())
         for index, future in pending.items():
-            table, text = blocks[index], future.result()
+            table = blocks[index]
+            try:
+                text = future.result()
+            except VlmError as error:
+                recovered[index] = replace(
+                    table, warnings=(*table.warnings, error.code)
+                )
+                continue
             chars = _visible_chars(text)
             if chars >= limit * _area(table.bbox) and chars >= 2 * _visible_chars(
                 table.text
@@ -492,11 +512,12 @@ class BaseVlmRunner(ABC):
                 recovered[index] = VlmBlock(
                     "text", table.bbox, text, 0.80, angle=table.angle
                 )
-        regions = [blocks[index].bbox for index in recovered]
+        regions = [b.bbox for b in recovered.values() if b.label == "text"]
         return [
             recovered.get(index, block)
             for index, block in enumerate(blocks)
             if index in recovered
+            or block.confidence == 0
             or block.label in _NON_TEXT
             or not any(_covered(block.bbox, region) >= 0.9 for region in regions)
         ]
