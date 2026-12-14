@@ -94,6 +94,7 @@ def join_text(left: str, right: str) -> str:
 
 
 def repair_latex(text: str) -> str:
+    text = text.replace(r"\\(", r"\\ (")
     text = text.strip().replace(r"\[\[", r"\[").replace(r"\]\]", r"\]")
     for start, end in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
         if (
@@ -376,3 +377,81 @@ def resolve_ditto(table: Table) -> None:
 
 def is_continued_caption(text: str) -> bool:
     return bool(_CONTINUED.search(text))
+
+
+_CHART_SEP_ROW = re.compile(r"^[\s|:-]+$")
+
+
+def _chart_pipe_block(rows: list[str]) -> str:
+    parsed_rows: list[list[str]] = []
+    for line in rows:
+        raw_cells = (
+            line[1:-1].split("|")
+            if line.startswith("|") and line.endswith("|")
+            else line.split("|")
+        )
+        parsed_rows.append(
+            [re.sub(r"(?<!\\)\|", r"\|", normalize_text(cell)) for cell in raw_cells]
+        )
+    num_cols = max(len(row) for row in parsed_rows)
+    if (
+        len(parsed_rows) >= 2
+        and len(parsed_rows[0]) == num_cols - 1
+        and all(len(row) == num_cols for row in parsed_rows[1:])
+    ):
+        parsed_rows[0] = ["", *parsed_rows[0]]
+    padded = [row + [""] * (num_cols - len(row)) for row in parsed_rows]
+    separator = "| " + " | ".join(["---"] * num_cols) + " |"
+    lines = [
+        "| " + " | ".join(padded[0]) + " |",
+        separator,
+        *("| " + " | ".join(row) + " |" for row in padded[1:]),
+    ]
+    return "\n".join(lines)
+
+
+def format_chart_table(text: str) -> str:
+    cleaned = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    if not cleaned:
+        return ""
+    if "<table" in cleaned.casefold() or _OTSL_CELL.search(cleaned):
+        parsed = parse_table(cleaned)
+        if parsed is not None and parsed.markdown:
+            return parsed.markdown
+
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    pipe_rows = [
+        line for line in lines if "|" in line and not _CHART_SEP_ROW.fullmatch(line)
+    ]
+    if len(pipe_rows) < 2:
+        return "\n".join(filter(None, (normalize_text(line) for line in lines)))
+
+    blocks: list[str] = []
+    current_pipe: list[str] = []
+    current_text: list[str] = []
+    for line in lines:
+        if _CHART_SEP_ROW.fullmatch(line):
+            continue
+        if "|" in line:
+            if current_text:
+                blocks.append("\n".join(current_text))
+                current_text = []
+            current_pipe.append(line)
+        else:
+            if len(current_pipe) >= 2:
+                blocks.append(_chart_pipe_block(current_pipe))
+            elif current_pipe:
+                current_text.extend(
+                    filter(None, (normalize_text(r) for r in current_pipe))
+                )
+            current_pipe = []
+            normalized = normalize_text(line)
+            if normalized:
+                current_text.append(normalized)
+    if len(current_pipe) >= 2:
+        blocks.append(_chart_pipe_block(current_pipe))
+    elif current_pipe:
+        current_text.extend(filter(None, (normalize_text(r) for r in current_pipe)))
+    if current_text:
+        blocks.append("\n".join(current_text))
+    return "\n\n".join(blocks)

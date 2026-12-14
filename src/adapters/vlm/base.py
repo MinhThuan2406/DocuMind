@@ -45,8 +45,14 @@ class VlmConfig:
     page_timeout_sec: float = 120
     image_format: Literal["png", "jpeg"] | None = None
     jpeg_quality: int = 95
+    max_pending_crops: int = 128
+    max_connections: int | None = None
 
     def __post_init__(self) -> None:
+        if self.max_pending_crops < 1 or (
+            self.max_connections is not None and self.max_connections < 1
+        ):
+            raise ValueError("VLM concurrency limits must be positive")
         if min(self.layout_batch_size, self.crop_batch_size) < 1:
             raise ValueError("VLM batch sizes must be positive")
         if self.image_format not in (None, "png", "jpeg"):
@@ -122,6 +128,21 @@ class VlmPageRunner(Protocol):
     def __enter__(self) -> Self: ...
 
     def __exit__(self, *_exc: object) -> None: ...
+
+
+def formula_repeat_start(text: str) -> int | None:
+    positions = [i for i, char in enumerate(text) if not char.isspace()]
+    compact = "".join(text[i] for i in positions)
+    for match in _REPEATED_TEXT.finditer(compact):
+        unit = match[1]
+        if re.fullmatch(r"(?:\\q{1,2}uad)+", unit):
+            continue
+        if "&" in unit or r"\\" in unit:
+            continue
+        if re.fullmatch(r"[()[\]{}|.]*\\(?:left|right)[()[\]{}|.]*", unit):
+            continue
+        return positions[match.start() + len(unit)]
+    return None
 
 
 def repeat_start(text: str, *, table: bool = False) -> int | None:
@@ -549,7 +570,8 @@ class OpenAIVlmClient:
         self.config = config
         self._client = client or httpx.Client(
             limits=httpx.Limits(
-                max_connections=config.layout_batch_size + config.crop_batch_size
+                max_connections=config.max_connections
+                or config.layout_batch_size + config.crop_batch_size
             )
         )
         self._owns_client = client is None

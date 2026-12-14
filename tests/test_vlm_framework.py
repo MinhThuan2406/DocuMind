@@ -744,6 +744,42 @@ def test_page_rectification_plan_and_crop():
     assert warped.width > 0 and warped.height > 0
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        r"\begin{bmatrix}" + "{{{0}}}&" * 4 + r"1\end{bmatrix}",
+        r"\begin{array}{ccccc}" + r"\vdots&" * 4 + r"x\end{array}",
+        "a" + r"\quad" * 12 + "b",
+        "a" + r"\qquad" * 5 + "b",
+        r"\left(" * 5 + "x" + r"\right)" * 5,
+    ],
+)
+def test_formula_keeps_repeated_latex_structure(body):
+    calls = []
+
+    def handler(payload):
+        calls.append(payload)
+        return r"\[" + body + r"\]", "stop"
+
+    runner = create_vlm_runner(
+        VlmConfig("http://mock.local/v1"),
+        detector=lambda _: [LayoutBlock("display_formula", (0.1, 0.1, 0.9, 0.9))],
+        client=_mock_client(handler),
+    )
+    with runner, Image.new("RGB", (200, 100), "white") as image:
+        blocks = runner.parse_page_image(image, (200, 100))
+    assert len(calls) == 1
+    assert parse_latex(blocks[0].text) == body
+    assert not blocks[0].warnings
+
+
+def test_formula_row_break_before_parenthesis():
+    raw = r"\begin{array}{l}a\\(x-b)=y\end{array}"
+    expected = r"\begin{array}{l}a\\ (x-b)=y\end{array}"
+    assert parse_latex(raw) == parse_latex(expected) == expected
+    assert parse_latex(r"\(x+y\)") == "x+y"
+
+
 def test_formula_repetition_retry_and_formula_number_tagging(tmp_path: Path):
     formula_calls = 0
 

@@ -4,11 +4,12 @@ import math
 import re
 import threading
 from abc import ABC, abstractmethod
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Any, Self
 
 from PIL import Image
@@ -33,6 +34,7 @@ from src.adapters.vlm.base import (
     clip_layout,
     crop_margin,
     ensure_rgb,
+    formula_repeat_start,
     is_uniform_image,
     pixel_crop,
     plan_page_correction,
@@ -279,6 +281,7 @@ class BaseVlmRunner(ABC):
 
         penalties: tuple[float | None, ...] = (initial, *decoding.retry_penalties)
         completed = Completion("")
+        formula_loop = None
         index = 0
         while index < len(penalties):
             completed = self._complete(
@@ -290,16 +293,13 @@ class BaseVlmRunner(ABC):
                 penalty=penalties[index],
                 max_tokens=max_tokens,
             )
-            if (
-                prompt_key == "formula"
-                and completed.finish_reason != "length"
-                and repeat_start(completed.text) is None
-            ):
+            if prompt_key == "formula":
+                formula_loop = formula_repeat_start(completed.text)
+                if completed.finish_reason == "length" or formula_loop is not None:
+                    index += 1
+                    continue
                 return VlmBlock(
-                    label,
-                    points,
-                    completed.text,
-                    0.95 if index == 0 else 0.80,
+                    label, points, completed.text, 0.95 if index == 0 else 0.80
                 )
             if not repetition_detected(
                 completed.text, completed.finish_reason, table=label == "table"
@@ -356,7 +356,18 @@ class BaseVlmRunner(ABC):
                     merge_prev=layout.merge_prev,
                 )
 
-        start = repeat_start(completed.text, table=label == "table")
+        if prompt_key == "formula":
+            start = formula_loop
+            if start is not None:
+                prefix = completed.text[:start]
+                if (
+                    prefix.count(r"\begin{") != prefix.count(r"\end{")
+                    or prefix.count(r"\[") != prefix.count(r"\]")
+                    or prefix.count("{") != prefix.count("}")
+                ):
+                    start = None
+        else:
+            start = repeat_start(completed.text, table=label == "table")
         text = (
             completed.text[:start].strip()
             if start is not None
@@ -411,6 +422,7 @@ class BaseVlmRunner(ABC):
         finally:
             for future in futures:
                 future.cancel()
+            wait(futures)
         if not self.profile.media.recover_table_text:
             return results
         return self._recover_table_text(
@@ -469,6 +481,7 @@ class BaseVlmRunner(ABC):
             and _visible_chars(block.text) < limit * _area(block.bbox)
         }
         recovered = {}
+        wait(pending.values())
         for index, future in pending.items():
             table, text = blocks[index], future.result()
             chars = _visible_chars(text)
@@ -917,15 +930,69 @@ def _order_paddle_boxes(
     )
 
 
-class _DetectorStream:
-    def __init__(self, runner: DetectorVlmRunner) -> None:
+class _CropPool(ThreadPoolExecutor):
+    def __init__(self, config: VlmConfig) -> None:
+        super().__init__(max_workers=config.crop_batch_size, thread_name_prefix="crop")
+        self._slots = threading.BoundedSemaphore(config.max_pending_crops)
+        self._stats_lock = threading.Lock()
+        self.pending = self.peak_pending = self.submitted = 0
+        self.backpressure_seconds = 0.0
+
+    def _release(self, _future=None):
+        with self._stats_lock:
+            self.pending -= 1
+        self._slots.release()
+
+    def submit(self, fn, /, *args, **kwargs):
+        start = perf_counter()
+        self._slots.acquire()
+        with self._stats_lock:
+            self.backpressure_seconds += perf_counter() - start
+            self.pending += 1
+            self.submitted += 1
+            self.peak_pending = max(self.peak_pending, self.pending)
+        try:
+            future = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            self._release()
+            raise
+        future.add_done_callback(self._release)
+        return future
+
+
+@dataclass
+class _LayoutJob:
+    image: Image.Image
+    size: tuple[float, float]
+    preflight: PdfPreflightProfile | None
+    layer: VerticalOcr | None
+    future: Future[list[VlmBlock]]
+    queued_at: float
+    owner: int
+
+
+class DetectorStream:
+    def __init__(
+        self, runner: DetectorVlmRunner, *, batch_wait_ms: int | None = None
+    ) -> None:
         self._runner = runner
         self._system_prompt, self._prompts = _resolve_prompts(runner.profile)
-        self._detector_pool = ThreadPoolExecutor(max_workers=1)
-        self._recognizers = ThreadPoolExecutor(
-            max_workers=max(1, runner.config.layout_batch_size * 2)
+        self._detector_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="layout"
         )
-        self._crops = ThreadPoolExecutor(max_workers=runner.config.crop_batch_size)
+        self._recognizers = ThreadPoolExecutor(
+            max_workers=runner.config.layout_batch_size * 2
+        )
+        self._crops = _CropPool(runner.config)
+        self._condition = threading.Condition()
+        self._queues: OrderedDict[int, deque[_LayoutJob]] = OrderedDict()
+        self._closed = False
+        self._dispatching = False
+        self._batch_wait = None if batch_wait_ms is None else batch_wait_ms / 1000
+        self.batches = 0
+        self.pages = 0
+        self.detect_seconds = 0.0
+        self.queue_seconds = 0.0
 
     def __enter__(self) -> Self:
         return self
@@ -934,8 +1001,11 @@ class _DetectorStream:
         self.close()
 
     def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
         for pool in (self._detector_pool, self._recognizers, self._crops):
-            pool.shutdown(wait=True, cancel_futures=True)
+            pool.shutdown(wait=True)
 
     def submit_batch(
         self,
@@ -946,84 +1016,136 @@ class _DetectorStream:
     ) -> list[Future[list[VlmBlock]]]:
         if not pages:
             return []
-        preflight_list = list(preflights or [None] * len(pages))
-        layer_list = list(text_layers or [None] * len(pages))
-        rgb_images: list[Image.Image] = []
-        sizes: list[tuple[float, float]] = []
-        for image, size in pages:
+        jobs = []
+        for (image, size), profile, layer in zip(
+            pages,
+            preflights or [None] * len(pages),
+            text_layers or [None] * len(pages),
+            strict=True,
+        ):
             _check_page_size(size)
-            rgb_images.append(ensure_rgb(image))
-            sizes.append(size)
-
-        page_futures: list[Future[list[VlmBlock]]] = [Future() for _ in pages]
-
-        def finish_page(
-            target: Future[list[VlmBlock]],
-            rgb: Image.Image,
-            blocks: list[LayoutBlock],
-            size: tuple[float, float],
-            preflight: PdfPreflightProfile | None,
-            text_layer: VerticalOcr | None,
-            correction: PageCorrection | None,
-        ) -> None:
-            if not target.set_running_or_notify_cancel():
-                return
-            try:
-                deadline = monotonic() + self._runner.config.page_timeout_sec
-                result = self._runner._recognize_all(
-                    rgb,
-                    blocks,
+            jobs.append(
+                _LayoutJob(
+                    ensure_rgb(image),
                     size,
-                    preflight,
-                    text_layer,
-                    self._system_prompt,
-                    self._prompts,
-                    deadline,
-                    self._crops,
-                    correction,
-                )
-            except BaseException as error:  # noqa: BLE001
-                target.set_exception(error)
-            else:
-                target.set_result(result)
-
-        def run_detect() -> None:
-            try:
-                detected = self._runner._detect(rgb_images)
-            except BaseException as error:  # noqa: BLE001
-                for target in page_futures:
-                    if target.set_running_or_notify_cancel():
-                        target.set_exception(error)
-                return
-            for target, rgb, size, preflight, layer, (blocks, warp_params) in zip(
-                page_futures,
-                rgb_images,
-                sizes,
-                preflight_list,
-                layer_list,
-                detected,
-                strict=True,
-            ):
-                if not blocks and preflight is not None:
-                    if target.set_running_or_notify_cancel():
-                        target.set_exception(
-                            VlmError("Layout detector returned no valid blocks")
-                        )
-                    continue
-                correction = self._runner._page_correction(rgb, warp_params, preflight)
-                self._recognizers.submit(
-                    finish_page,
-                    target,
-                    rgb,
-                    blocks,
-                    size,
-                    preflight,
+                    profile,
                     layer,
-                    correction,
+                    Future(),
+                    perf_counter(),
+                    threading.get_ident(),
                 )
+            )
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("Stream is closed")
+            if self._batch_wait is None:
+                self._detector_pool.submit(self._detect, jobs)
+            else:
+                if not self._dispatching:
+                    self._detector_pool.submit(self._dispatch)
+                    self._dispatching = True
+                self._queues.setdefault(jobs[0].owner, deque()).extend(jobs)
+                self._condition.notify()
+        return [job.future for job in jobs]
 
-        self._detector_pool.submit(run_detect)
-        return page_futures
+    def _dispatch(self) -> None:
+        limit = min(self._runner.config.layout_batch_size, 8)
+        while True:
+            with self._condition:
+                if not self._queues:
+                    self._dispatching = False
+                    return
+                oldest = min(q[0].queued_at for q in self._queues.values())
+                self._condition.wait_for(
+                    lambda: (
+                        self._closed or sum(map(len, self._queues.values())) >= limit
+                    ),
+                    timeout=max(0, oldest + self._batch_wait - perf_counter()),
+                )
+                batch = []
+                while self._queues and len(batch) < limit:
+                    owner, queue = self._queues.popitem(last=False)
+                    batch.append(queue.popleft())
+                    if queue:
+                        self._queues[owner] = queue
+            self._detect(batch)
+
+    def metrics(self) -> dict[str, int | float]:
+        return {
+            "layout_batches": self.batches,
+            "layout_pages": self.pages,
+            "layout_seconds": self.detect_seconds,
+            "mean_layout_wait_s": self.queue_seconds / max(self.pages, 1),
+            "crop_jobs": self._crops.submitted,
+            "peak_pending_crops": self._crops.peak_pending,
+            "crop_backpressure_s": self._crops.backpressure_seconds,
+        }
+
+    def _detect(self, jobs: list[_LayoutJob]) -> None:
+        start = perf_counter()
+        self.pages += len(jobs)
+        self.queue_seconds += sum(start - job.queued_at for job in jobs)
+        self._run_batch(jobs)
+
+    def _run_batch(self, jobs: list[_LayoutJob]) -> None:
+        self.batches += 1
+        try:
+            start = perf_counter()
+            try:
+                detected = self._runner._detect([job.image for job in jobs])
+            finally:
+                self.detect_seconds += perf_counter() - start
+            if len(detected) != len(jobs):
+                raise VlmError("Layout detector returned the wrong number of pages")
+        except BaseException as error:  # noqa: BLE001
+            groups = {}
+            for job in jobs:
+                groups.setdefault(job.owner, []).append(job)
+            if len(groups) > 1 and isinstance(error, Exception):
+                for group in groups.values():
+                    self._run_batch(group)
+            else:
+                for job in jobs:
+                    if job.future.set_running_or_notify_cancel():
+                        job.future.set_exception(error)
+            return
+        for job, result in zip(jobs, detected, strict=True):
+            if not job.future.set_running_or_notify_cancel():
+                continue
+            try:
+                blocks, warp_params = result
+                if not blocks and job.preflight is not None:
+                    raise VlmError("Layout detector returned no valid blocks")
+                correction = self._runner._page_correction(
+                    job.image, warp_params, job.preflight
+                )
+                self._recognizers.submit(self._finish, job, blocks, correction)
+            except BaseException as error:  # noqa: BLE001
+                job.future.set_exception(error)
+
+    def _finish(
+        self,
+        job: _LayoutJob,
+        blocks: list[LayoutBlock],
+        correction: PageCorrection | None,
+    ) -> None:
+        try:
+            result = self._runner._recognize_all(
+                job.image,
+                blocks,
+                job.size,
+                job.preflight,
+                job.layer,
+                self._system_prompt,
+                self._prompts,
+                monotonic() + self._runner.config.page_timeout_sec,
+                self._crops,
+                correction,
+            )
+        except BaseException as error:  # noqa: BLE001
+            job.future.set_exception(error)
+        else:
+            job.future.set_result(result)
 
 
 class DetectorVlmRunner(BaseVlmRunner):
@@ -1111,8 +1233,8 @@ class DetectorVlmRunner(BaseVlmRunner):
             correction,
         )
 
-    def open_stream(self) -> _DetectorStream:
-        return _DetectorStream(self)
+    def open_stream(self, *, batch_wait_ms: int | None = None) -> DetectorStream:
+        return DetectorStream(self, batch_wait_ms=batch_wait_ms)
 
     # Stream batched layout detection into concurrent VLM crop recognition without batch barriers.
     def parse_page_images(

@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import math
 import re
-from collections import deque
 from collections.abc import Sequence
-from concurrent.futures import Future
-from contextlib import ExitStack
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, replace
 from itertools import islice
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from threading import Lock
+from time import perf_counter
 from typing import Any
 
 from PIL import Image
@@ -59,7 +60,10 @@ from src.adapters.vlm import (
     VlmPageRunner,
     load_profile,
 )
+from src.adapters.vlm.runners import DetectorStream
 from src.adapters.vlm_content import (
+    _MATH,
+    format_chart_table,
     has_unmapped_glyph,
     normalize_text,
     parse_latex,
@@ -220,6 +224,8 @@ def _enrich(element: Element, words: Sequence[Word], raw: str) -> bool:
         ) * 2 >= sum(len(word.text) for word in sized)
     if element.metadata["source"] != "vlm":
         return False
+    if _MATH.search(raw):
+        return False
     native = _clean_native(words)
     if not native:
         return False
@@ -273,6 +279,8 @@ def _make_element(
         else:
             metadata["latex"] = formula
             text = "$$" + formula + "$$"
+    elif kind == "chart":
+        text = format_chart_table(block.text)
     else:
         text = normalize_text(block.text, code=kind == "code")
         if kind in {"page_header", "page_footer"}:
@@ -476,6 +484,25 @@ class _PreparedPage:
     stack: ExitStack
 
 
+_pdfium_lock = Lock()
+
+
+def _render_pdf_page(source: Path, unit: RoutingUnit):
+    with PdfContext(source) as context:
+        page = context.pdfium[unit.number - 1]
+        try:
+            return render_page_image(page, unit.profile)
+        finally:
+            page.close()
+
+
+@dataclass
+class PdfWorkers:
+    stream: DetectorStream | None
+    render_pool: ProcessPoolExecutor | None
+    window: int
+
+
 def _text_layer(words: Sequence[Word]) -> VerticalOcr:
     return lambda _image, box: _clean_native(_words_in(box, words), vertical=True)
 
@@ -499,7 +526,10 @@ class PdfAdapter(BaseDocumentAdapter):
         asset_dir: str | Path | None = None,
         extract_diagrams: bool = True,
         device: str = "cpu",
+        workers: PdfWorkers | None = None,
     ) -> None:
+        self.workers = workers
+        self.timings: dict[str, float] = {}
         self.runner = runner
         self.asset_dir = Path(asset_dir) if asset_dir is not None else None
         self.extract_diagrams = extract_diagrams
@@ -507,7 +537,18 @@ class PdfAdapter(BaseDocumentAdapter):
 
     def parse(self, file_path: str | Path) -> UnifiedDocumentIR:
         source = Path(file_path)
+        started = perf_counter()
         plan = plan_routes(source, vlm_enabled=self.runner is not None)
+        self.timings = {
+            "routing_s": perf_counter() - started,
+            "prepare_s": 0.0,
+            "wait_s": 0.0,
+            "finalize_s": 0.0,
+        }
+        shared = self.workers
+        render_pool = shared.render_pool if shared else None
+        completed = {}
+        failures = {}
         if plan.doc_type != "pdf":
             raise ValueError(f"Expected a PDF document: {source.name}")
         page_info: dict[int, dict] = {}
@@ -518,7 +559,13 @@ class PdfAdapter(BaseDocumentAdapter):
         warnings: list[tuple[Element, set[str]]] = []
 
         with ExitStack() as stack:
-            context = stack.enter_context(PdfContext(source))
+            context = PdfContext(source)
+
+            @stack.callback
+            def close_context():
+                with _pdfium_lock:
+                    context.close()
+
             stage = None
             if self.asset_dir is not None:
                 self.asset_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -531,7 +578,9 @@ class PdfAdapter(BaseDocumentAdapter):
                     )
                 )
 
-            def prepare_page(unit: RoutingUnit) -> _PreparedPage:
+            def prepare_page(
+                unit: RoutingUnit, rendered: Future | None
+            ) -> _PreparedPage:
                 page_stack = ExitStack()
                 try:
                     page = context.plumber.pages[unit.number - 1]
@@ -545,11 +594,17 @@ class PdfAdapter(BaseDocumentAdapter):
                     ]
                     image, size, dpi = None, (unit.width_pt, unit.height_pt), 0.0
                     if unit.route == "vlm" or stage is not None:
-                        pdf_page = context.pdfium[unit.number - 1]
-                        try:
-                            image, size, dpi = render_page_image(pdf_page, unit.profile)
-                        finally:
-                            pdf_page.close()
+                        if rendered is not None:
+                            image, size, dpi = rendered.result()
+                        else:
+                            with _pdfium_lock:
+                                pdf_page = context.pdfium[unit.number - 1]
+                                try:
+                                    image, size, dpi = render_page_image(
+                                        pdf_page, unit.profile
+                                    )
+                                finally:
+                                    pdf_page.close()
                         page_stack.enter_context(image)
                     return _PreparedPage(
                         unit, page, raw_words, words, image, size, dpi, page_stack
@@ -561,6 +616,9 @@ class PdfAdapter(BaseDocumentAdapter):
             def finalize_page(item: _PreparedPage, blocks: list[VlmBlock]) -> None:
                 unit, page, size = item.unit, item.page, item.size
                 page_elements = []
+                page_tables = {}
+                page_diagrams = []
+                page_flags = []
                 body: list[tuple[str, float, float]] = []
                 for block in blocks:
                     if block.label in CONTAINER_LABELS and not block.text.strip():
@@ -568,17 +626,16 @@ class PdfAdapter(BaseDocumentAdapter):
                     box = _bounded(block.bbox, size)
                     ref = SourceRef(file=source.name, page=unit.number, bbox=list(box))
                     element, flags = _make_element(
-                        block, ref, _words_in(box, item.words), tables
+                        block, ref, _words_in(box, item.words), page_tables
                     )
                     page_elements.append(element)
                     if flags:
-                        warnings.append((element, flags))
+                        page_flags.append((element, flags))
                     if element.type in _CROSSCHECK_TYPES:
                         width, height = box[2] - box[0], box[3] - box[1]
                         if block.angle % 180:
                             width, height = height, width
                         body.append((element.text, width, height))
-                elements.extend(page_elements)
                 profile = unit.profile
                 vertical = profile.vertical_text_ratio
                 risk = profile.vertical_text_risk
@@ -602,16 +659,17 @@ class PdfAdapter(BaseDocumentAdapter):
                         }
                     )
                 if stage is not None:
-                    _save_assets(
-                        source,
-                        page,
-                        item.image,
-                        size,
-                        item.dpi,
-                        page_elements,
-                        tables,
-                        stage,
-                    )
+                    with _pdfium_lock if item.dpi < 200 else nullcontext():
+                        _save_assets(
+                            source,
+                            page,
+                            item.image,
+                            size,
+                            item.dpi,
+                            page_elements,
+                            page_tables,
+                            stage,
+                        )
                 if self.extract_diagrams:
                     figures = [
                         element
@@ -620,21 +678,38 @@ class PdfAdapter(BaseDocumentAdapter):
                         and element.metadata["layout_label"]
                         not in FORMULA_LAYOUTS | {"table"}
                     ]
-                    results = extract_diagrams_on_page(
-                        page,
-                        [
-                            normalize_point_or_box(element.bbox, page, inverse=True)
-                            for element in figures
-                        ],
-                        words=item.raw_words,
-                        is_raster=profile.kind == "raster",
-                        device=self.device,
-                    )
+                    with _pdfium_lock:
+                        results = extract_diagrams_on_page(
+                            page,
+                            [
+                                normalize_point_or_box(element.bbox, page, inverse=True)
+                                for element in figures
+                            ],
+                            words=item.raw_words,
+                            is_raster=profile.kind == "raster",
+                            device=self.device,
+                        )
                     for anchor, graph in zip(figures, results, strict=True):
                         if graph.nodes or graph.edges:
-                            diagrams.append(
-                                _diagram(len(diagrams) + 1, graph, anchor, page, size)
+                            page_diagrams.append(
+                                (
+                                    anchor,
+                                    _diagram(
+                                        len(page_diagrams) + 1,
+                                        graph,
+                                        anchor,
+                                        page,
+                                        size,
+                                    ),
+                                )
                             )
+
+                completed[unit.number] = (
+                    page_elements,
+                    page_tables,
+                    page_diagrams,
+                    page_flags,
+                )
 
             active = [unit for unit in plan.units if unit.route != "skipped"]
             batch_size = (
@@ -647,14 +722,20 @@ class PdfAdapter(BaseDocumentAdapter):
                 and sum(unit.route == "vlm" for unit in active) > 1
             )
             window = max(batch_size * 2, 16) if streaming else batch_size
+            if shared:
+                if shared.stream:
+                    window = shared.window
+                elif self.runner is None and render_pool:
+                    window = batch_size = shared.window
+                window = min(window, shared.window)
+                batch_size = min(batch_size, window)
             remaining = iter(active)
-            in_flight: deque[tuple[_PreparedPage, Future[list[VlmBlock]] | None]] = (
-                deque()
-            )
+            in_flight: dict[Future, _PreparedPage] = {}
 
             def close_pending() -> None:
-                while in_flight:
-                    in_flight.popleft()[0].stack.close()
+                wait(in_flight)
+                for item in in_flight.values():
+                    item.stack.close()
 
             def submit(pages: list[_PreparedPage]) -> list[Future[list[VlmBlock]]]:
                 images = [(page.image, page.size) for page in pages]
@@ -685,46 +766,85 @@ class PdfAdapter(BaseDocumentAdapter):
 
             # Keep up to `window` pages prepared so detection and crop recognition overlap.
             def fill_window() -> None:
-                while len(in_flight) <= window - batch_size:
-                    chunk = list(islice(remaining, batch_size))
+                while len(in_flight) < window:
+                    capacity = window - len(in_flight)
+                    if not shared and capacity < batch_size:
+                        return
+                    chunk = list(islice(remaining, min(batch_size, capacity)))
                     if not chunk:
                         return
+                    started_at = perf_counter()
+                    renders = {
+                        unit.number: render_pool.submit(_render_pdf_page, source, unit)
+                        for unit in chunk
+                        if render_pool and (unit.route == "vlm" or stage is not None)
+                    }
                     with ExitStack() as guard:
                         prepared = []
                         for unit in chunk:
-                            prepared.append(prepare_page(unit))
-                            guard.push(prepared[-1].stack)
+                            page = prepare_page(unit, renders.get(unit.number))
+                            guard.push(page.stack)
+                            prepared.append(page)
                         vlm = [item for item in prepared if item.unit.route == "vlm"]
-                        futures = dict(
-                            zip(map(id, vlm), submit(vlm) if vlm else [], strict=True)
-                        )
+                        futures = iter(submit(vlm) if vlm else [])
+                        for item in prepared:
+                            future = (
+                                next(futures)
+                                if item.unit.route == "vlm"
+                                else _settled([])
+                            )
+                            in_flight[future] = item
                         guard.pop_all()
-                    in_flight.extend((item, futures.get(id(item))) for item in prepared)
+                    self.timings["prepare_s"] += perf_counter() - started_at
 
             with ExitStack() as pipeline:
                 pipeline.callback(close_pending)
-                stream = (
-                    pipeline.enter_context(self.runner.open_stream())
-                    if streaming
-                    else None
-                )
+                stream = shared.stream if shared else None
+                if stream is None and streaming:
+                    stream = pipeline.enter_context(self.runner.open_stream())
                 fill_window()
                 while in_flight:
-                    item, future = in_flight.popleft()
-                    with item.stack:
-                        if future is None:
-                            blocks = _native_blocks(item.page, item.unit)
-                        else:
-                            try:
-                                blocks = future.result()
-                            except VlmError as error:
-                                plan = plan.fallback(
-                                    item.unit.number, "vlm_timeout", str(error)
-                                )
+                    started_at = perf_counter()
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    self.timings["wait_s"] += perf_counter() - started_at
+                    started_at = perf_counter()
+                    for future in done:
+                        item = in_flight.pop(future)
+                        with item.stack:
+                            if item.unit.route != "vlm":
                                 blocks = _native_blocks(item.page, item.unit)
-                        finalize_page(item, blocks)
+                            else:
+                                try:
+                                    blocks = future.result()
+                                except VlmError as error:
+                                    failures[item.unit.number] = str(error)
+                                    blocks = _native_blocks(item.page, item.unit)
+                            finalize_page(item, blocks)
+                    self.timings["finalize_s"] += perf_counter() - started_at
                     fill_window()
 
+            postprocess_start = perf_counter()
+            # Assign document-wide IDs only after restoring source order.
+            for unit in active:
+                number = unit.number
+                if number in failures:
+                    plan = plan.fallback(number, "vlm_timeout", failures[number])
+                page_elements, page_tables, page_diagrams, page_flags = completed.pop(
+                    number
+                )
+                for element in page_elements:
+                    if element.table_id:
+                        table = page_tables[element.table_id]
+                        table.id = f"tbl_{len(tables) + 1:04d}"
+                        element.table_id = table.id
+                        tables[table.id] = table
+                for anchor, diagram in page_diagrams:
+                    diagram.id = f"diag_{len(diagrams) + 1:04d}"
+                    anchor.metadata["diagram_id"] = diagram.id
+                    diagrams.append(diagram)
+                elements.extend(page_elements)
+                warnings.extend(page_flags)
+            page_warnings.sort(key=lambda warning: int(warning["unit"].split(":")[1]))
             metadata = plan.metadata()
             for page_data in metadata["pages"]:
                 page_data.update(page_info.get(page_data["number"], {}))
@@ -847,6 +967,7 @@ class PdfAdapter(BaseDocumentAdapter):
                     self.asset_dir.mkdir(parents=True, exist_ok=True)
                     for asset in kept:
                         asset.replace(self.asset_dir / asset.name)
+            self.timings["postprocess_s"] = perf_counter() - postprocess_start
             return ir
 
     @staticmethod

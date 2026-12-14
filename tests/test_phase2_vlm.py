@@ -32,6 +32,7 @@ from src.adapters.sangfor import (
     repetition_detected,
 )
 from src.adapters.vlm_content import (
+    format_chart_table,
     has_unmapped_glyph,
     normalize_list,
     normalize_text,
@@ -809,9 +810,7 @@ def test_cropped_pdf_normalizes_native_crosscheck_and_diagrams(tmp_path, monkeyp
     ir = PdfAdapter(Runner()).parse(source)
     assert ir.elements[0].text == "CroppedText"
     assert ir.elements[0].metadata["font_size"] == 14
-    assert any(
-        w["code"] == "vlm_text_layer_mismatch" for w in ir.metadata.warnings
-    )
+    assert any(w["code"] == "vlm_text_layer_mismatch" for w in ir.metadata.warnings)
     assert seen_boxes == [(60.0, 220.0, 200.0, 320.0)]
     assert ir.diagrams[0].bbox == [10.0, 120.0, 150.0, 220.0]
     assert ir.diagrams[0].nodes[0].bbox == [20.0, 130.0, 60.0, 160.0]
@@ -1002,3 +1001,46 @@ def test_inline_label_survives_cross_page_paragraph_merge(tmp_path):
     assert figure.metadata["inline_labels"] == ["Pin A"]
     markdown = ir_to_markdown(ir, asset_root=tmp_path)
     assert "![図: Pin A](assets/sample_p002_fig01.png)" in markdown
+
+
+def test_headerless_otsl_table_and_chart_gfm_and_math_enrich_protection(tmp_path):
+    parsed = parse_table("<otsl><fcel>Col A<fcel>Col B<nl><fcel>1<fcel>2<nl></otsl>")
+    assert parsed is not None
+    assert parsed.markdown == "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |"
+    assert "|  |" not in parsed.markdown
+
+    assert (
+        format_chart_table("| Series A | Series B\nQ1 | 10 | 20\nQ2 | 15 | 25")
+        == "|  | Series A | Series B |\n| --- | --- | --- |\n| Q1 | 10 | 20 |\n| Q2 | 15 | 25 |"
+    )
+
+    source = _pdf(tmp_path, "alpha = 1 - 1 / n")
+
+    class Runner:
+        def parse_page_image(self, *_args, **_kwargs):
+            return [
+                VlmBlock(
+                    "text",
+                    (10.0, 10.0, 180.0, 35.0),
+                    r"Value \(\alpha = 1 - \frac{1}{n}\) holds",
+                ),
+                VlmBlock(
+                    "chart",
+                    (10.0, 45.0, 180.0, 120.0),
+                    "Figure 1 Sales\nCategory | Value\nA | 10\nB | 20",
+                ),
+            ]
+
+    ir = PdfAdapter(
+        Runner(), extract_diagrams=False, asset_dir=tmp_path / "assets"
+    ).parse(source)
+    math_para = next(e for e in ir.elements if e.type == "text")
+    chart_elem = next(e for e in ir.elements if e.type == "chart")
+    assert math_para.metadata["source"] == "vlm"
+    assert r"\(\alpha" in math_para.text
+    assert (
+        "| Category | Value |\n| --- | --- |\n| A | 10 |\n| B | 20 |" in chart_elem.text
+    )
+    md = ir_to_markdown(ir, asset_root=tmp_path)
+    assert "| Category | Value |" in md
+    assert "assets/" in md

@@ -1,21 +1,22 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, closing
 from pathlib import Path
-from time import perf_counter
 
-from src.adapters.pdf import PdfAdapter
 from src.adapters.vlm import (
     DEFAULT_VLM_PROFILE,
     VlmConfig,
     create_vlm_runner,
     list_profiles,
 )
+from src.gpu_pipeline import GpuEndpoint, GpuPipeline, gpu_devices, monitor_gpus
 from src.markdown import ir_to_markdown
+from src.pipeline import DocumentPipeline
 
 
 def _collect_inputs(target: Path) -> list[Path]:
@@ -54,8 +55,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--endpoint",
-        default=os.getenv("VLM_BASE_URL"),
-        help="OpenAI-compatible VLM base URL (defaults to $VLM_BASE_URL; omit for native text-layer mode).",
+        action="append",
+        help="Repeat once per GPU. Defaults to $VLM_BASE_URL or native text-layer mode.",
+    )
+    parser.add_argument(
+        "--p2",
+        action="store_true",
+        help="Use the GPU benchmark preset (automatic for multiple endpoints).",
+    )
+    parser.add_argument(
+        "--gpu-log",
+        type=Path,
+        help="Record nvidia-smi samples every second to a new CSV file.",
     )
     parser.add_argument(
         "--api-key",
@@ -80,9 +91,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--crop-batch",
+        "--crop-batch-size",
         type=int,
-        default=16,
-        help="Concurrent VLM crop requests (default: 16).",
+        help="Concurrent crop requests per GPU (16, P2: 32).",
     )
     parser.add_argument(
         "--image-format",
@@ -121,6 +132,37 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include running headers and footers in Markdown output.",
     )
+    parser.add_argument(
+        "--workers", type=int, help="Documents per pipeline (1, P2: 8)."
+    )
+    parser.add_argument(
+        "--render-workers",
+        type=int,
+        help="Render processes per pipeline (0, P2: 2).",
+    )
+    parser.add_argument(
+        "--max-inflight-pages",
+        type=int,
+        default=16,
+        help="Total page budget shared by document workers.",
+    )
+    parser.add_argument(
+        "--batch-wait-ms",
+        type=int,
+        help="Layout batch wait in milliseconds (15, P2: 20).",
+    )
+    parser.add_argument(
+        "--max-pending-crops",
+        type=int,
+        default=128,
+        help="Limit on queued and running crops.",
+    )
+    parser.add_argument(
+        "--max-connections", type=int, help="VLM HTTP connection pool size."
+    )
+    parser.add_argument(
+        "--stats", action="store_true", help="Print pipeline timings as JSON to stderr."
+    )
     return parser
 
 
@@ -132,40 +174,111 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ValueError as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
+    fallback = os.getenv("VLM_BASE_URL")
+    endpoints = args.endpoint or ([fallback] if fallback else [])
+    p2 = args.p2 or len(endpoints) > 1
+    if (p2 or args.gpu_log) and not endpoints:
+        parser.error("--p2 and --gpu-log require a VLM endpoint")
+    if any(not url.strip() for url in endpoints):
+        parser.error("Empty VLM endpoint")
+    if args.workers is None:
+        args.workers = 8 if p2 else 1
+    if args.crop_batch is None:
+        args.crop_batch = 32 if p2 else 16
+    if args.render_workers is None:
+        args.render_workers = 2 if p2 else 0
+    if args.batch_wait_ms is None:
+        args.batch_wait_ms = 20 if p2 else 15
+    if (
+        min(
+            args.workers,
+            args.max_inflight_pages,
+            args.layout_batch,
+            args.crop_batch,
+            args.max_pending_crops,
+        )
+        < 1
+        or min(args.render_workers, args.batch_wait_ms) < 0
+        or (args.max_connections is not None and args.max_connections < 1)
+    ):
+        parser.error("Invalid concurrency or batch limits")
+    if len({p.stem.strip().casefold() for p in sources}) != len(sources):
+        parser.error("PDF file names would share an output directory")
     is_batch = args.input.is_dir()
     args.output.mkdir(parents=True, exist_ok=True)
 
-    runner_cm = (
-        create_vlm_runner(
-            args.profile,
-            VlmConfig(
-                args.endpoint,
-                model=args.model,
-                api_key=args.api_key,
-                layout_batch_size=args.layout_batch,
-                crop_batch_size=args.crop_batch,
-                image_format=args.image_format,
-            ),
+    def config(url: str) -> VlmConfig:
+        return VlmConfig(
+            url.strip(),
+            model=args.model,
+            api_key=args.api_key,
+            layout_batch_size=args.layout_batch,
+            crop_batch_size=args.crop_batch,
+            image_format=args.image_format,
+            max_pending_crops=args.max_pending_crops,
+            max_connections=args.max_connections,
+            **({"step2_crop_timeout_sec": 120, "page_timeout_sec": 300} if p2 else {}),
         )
-        if args.endpoint
-        else nullcontext(None)
-    )
+
+    def output_dir(source: Path) -> Path:
+        return args.output / source.stem.strip() if is_batch else args.output
+
+    def assets(source: Path) -> Path | None:
+        return None if args.no_assets else output_dir(source) / "assets"
 
     failures = 0
-    with runner_cm as runner:
-        for source in sources:
-            doc_out = args.output / source.stem.strip() if is_batch else args.output
-            doc_out.mkdir(parents=True, exist_ok=True)
-            asset_dir = None if args.no_assets else doc_out / "assets"
-            adapter = PdfAdapter(
-                runner,
-                asset_dir=asset_dir,
-                extract_diagrams=not args.no_diagrams,
-                device=args.device,
-            )
-            started = perf_counter()
+    with ExitStack() as stack:
+        options = {
+            "workers": min(args.workers, len(sources)),
+            "render_workers": args.render_workers,
+            "max_inflight_pages": args.max_inflight_pages,
+            "batch_wait_ms": args.batch_wait_ms,
+            "extract_diagrams": not args.no_diagrams,
+            "device": args.device,
+        }
+        try:
+            if p2 or args.gpu_log:
+                devices = gpu_devices(len(endpoints))
+            if p2:
+                pipeline = GpuPipeline(
+                    [
+                        GpuEndpoint(device, config(url))
+                        for device, url in zip(devices, endpoints)
+                    ],
+                    args.profile,
+                    **options,
+                )
+            else:
+                runner = (
+                    stack.enter_context(
+                        create_vlm_runner(args.profile, config(endpoints[0]))
+                    )
+                    if endpoints
+                    else None
+                )
+                pipeline = DocumentPipeline(runner, **options)
+            if args.gpu_log:
+                stack.enter_context(monitor_gpus(args.gpu_log, devices))
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        results = stack.enter_context(
+            closing(pipeline.parse_many(sources, assets=assets))
+        )
+        for result in results:
+            source = result.source
+            doc_out = output_dir(source)
+            asset_dir = assets(source)
+            if args.stats:
+                print(
+                    json.dumps({"file": source.name, **result.timings}), file=sys.stderr
+                )
+            if result.error is not None:
+                failures += 1
+                print(f"FAIL {source.name}: {result.error}", file=sys.stderr)
+                continue
+            ir = result.ir
             try:
-                ir = adapter.parse(source)
+                doc_out.mkdir(parents=True, exist_ok=True)
                 ir_path = doc_out / f"{ir.doc_id}.ir.json"
                 ir_path.write_text(
                     ir.model_dump_json(indent=2) + "\n",
@@ -186,13 +299,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                 failures += 1
                 print(f"FAIL {source.name}: {error}", file=sys.stderr)
                 continue
-            elapsed = perf_counter() - started
+            elapsed = result.timings["total_s"]
             pages = ir.metadata.pages_or_slides or 0
             print(
                 f"OK {source.name}: {pages} pages, {len(ir.elements)} elements, "
                 f"{len(ir.tables)} tables, {elapsed:.2f}s -> {doc_out}"
             )
 
+    if args.stats:
+        print(json.dumps(pipeline.metrics), file=sys.stderr)
     if failures:
         raise SystemExit(1)
 

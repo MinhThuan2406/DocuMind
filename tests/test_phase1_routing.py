@@ -150,7 +150,13 @@ def test_pdf_vertical_detection_uses_runs_and_writing_mode():
     assert (
         vertical_text_ratio(
             [
-                {"text": glyph, "x0": 21, "top": 10 + i * 11, "size": 10, "upright": True}
+                {
+                    "text": glyph,
+                    "x0": 21,
+                    "top": 10 + i * 11,
+                    "size": 10,
+                    "upright": True,
+                }
                 for i, glyph in enumerate(("「", "日", "本", "、", "語", "」"))
             ]
         )
@@ -208,10 +214,7 @@ def test_docx_full_render_routing_and_track_changes_preservation(tmp_path):
     connector = '<a:stCxn id="1"/><a:endCxn id="2"/><a:stCxn id="3"/>'
     native = "<w:r><w:t>XML_ONLY_TOKEN</w:t></w:r>"
     content = f"<w:p>{native}<w:drawing>{connector}</w:drawing></w:p>"
-    assert (
-        plan_routes(_docx(tmp_path / "plain.docx", content)).units[0].route
-        == "vlm"
-    )
+    assert plan_routes(_docx(tmp_path / "plain.docx", content)).units[0].route == "vlm"
     revised = f"<w:ins>{content}</w:ins>"
     tracked = plan_routes(_docx(tmp_path / "tracked.docx", revised)).units[0]
     assert tracked.route == "xml_docling"
@@ -428,7 +431,7 @@ def test_xlsx_formula_with_image_chartsheet_and_custom_thresholds(tmp_path):
         package.writestr(
             "xl/charts/chart1.xml",
             f'<chartSpace xmlns="{NS["c"]}"><chart><plotArea><barChart>'
-            "<ser><val><numRef><numCache><pt idx=\"0\"><v>42</v></pt></numCache></numRef></val></ser>"
+            '<ser><val><numRef><numCache><pt idx="0"><v>42</v></pt></numCache></numRef></val></ser>'
             "</barChart></plotArea></chart></chartSpace>",
         )
         package.writestr(
@@ -574,3 +577,22 @@ def test_xlsx_cells_without_references_follow_ooxml_positions(tmp_path):
         "B2",
         "B3",
     ]
+
+
+def test_route_pdf_falls_back_when_pdfminer_raises_on_page(monkeypatch, tmp_path):
+    from pdfminer.pdfexceptions import PDFException
+
+    builder = PdfBuilder()
+    builder.new_page(200, 200).insert_text((20, 40), "Sample")
+    source = builder.save(tmp_path / "malformed.pdf")
+
+    def broken_extract_words(*_args, **_kwargs):
+        raise PDFException("missing stream attribute")
+
+    monkeypatch.setattr("pdf._pdf_io.extract_words_raw", broken_extract_words)
+    plan = plan_routes(source)
+    assert len(plan.units) == 1
+    unit = plan.units[0]
+    assert unit.route == "vlm"
+    assert "pdfminer_fallback" in unit.route_reasons
+    assert unit.profile is not None and not unit.profile.can_use_text_layer

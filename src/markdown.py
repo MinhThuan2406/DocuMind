@@ -116,18 +116,15 @@ def _table_markdown(table: Table) -> str:
     first_row = next(iter(cells_by_row), None)
     if first_row is None:
         return ""
-    header_row = (
-        first_row if any(cell.is_header for cell in cells_by_row[first_row]) else None
-    )
     separator = "| " + " | ".join(["---"] * table.num_cols) + " |"
     return "\n".join(
         [
-            row_markdown(cells_by_row.get(header_row, [])),
+            row_markdown(cells_by_row[first_row]),
             separator,
             *(
                 row_markdown(cells)
                 for row, cells in cells_by_row.items()
-                if row != header_row
+                if row != first_row
             ),
         ]
     )
@@ -255,10 +252,20 @@ def _element_block(
         asset = metadata.get("asset_path") or (
             diagram.cropped_image if diagram else None
         )
-        label = _normalize_text(metadata.get("caption_text") or text)
-        labels = list(dict.fromkeys([label, *(metadata.get("inline_labels") or ())]))
+        caption = _normalize_text(metadata.get("caption_text") or "")
+        labels = list(
+            dict.fromkeys(
+                [
+                    caption if kind == "chart" else (caption or text),
+                    *(metadata.get("inline_labels") or ()),
+                ]
+            )
+        )
         alt = " / ".join(_normalize_text(item) for item in labels if item)
-        return _image(f"図: {alt}" if alt else "図", asset, references) or text
+        image = _image(f"図: {alt}" if alt else "図", asset, references)
+        if kind == "chart":
+            return "\n\n".join(block for block in (text, image) if block)
+        return image or text
     return text
 
 

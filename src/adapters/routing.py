@@ -363,63 +363,97 @@ def _route_pdf(path: Path, thresholds: RoutingThresholds) -> RoutingPlan:
             for page in document.pages:
                 try:
                     bounds = page_bbox(page)
-                    words = extract_words_raw(page, with_style=True)
-                    profile = classify_page(page, raw_words=words)
-                    sizes = [
-                        word["size"] for word in words if (word.get("size") or 0) > 0
-                    ]
-                    drawings = sum(
-                        len(getattr(page, key)) for key in ("lines", "rects", "curves")
-                    )
-                    visible_chars = (
-                        char
-                        for char in page.chars
-                        if clip_box(
-                            (char["x0"], char["top"], char["x1"], char["bottom"]),
-                            bounds,
+                    try:
+                        words = extract_words_raw(page, with_style=True)
+                        profile = classify_page(page, raw_words=words)
+                        sizes = [
+                            word["size"]
+                            for word in words
+                            if (word.get("size") or 0) > 0
+                        ]
+                        drawings = sum(
+                            len(getattr(page, key))
+                            for key in ("lines", "rects", "curves")
                         )
-                        is not None
-                    )
-                    vertical = (
-                        None
-                        if profile.kind == "raster" or profile.suspect_ocr_layer
-                        else vertical_text_ratio(visible_chars)
-                    )
-                    preflight = PdfPreflightProfile(
-                        profile.kind,
-                        profile.word_count,
-                        profile.image_area_ratio,
-                        profile.suspect_ocr_layer,
-                        profile.suspect_reasons,
-                        bool(page_rotation(page)),
-                        drawings,
-                        median(sizes) if sizes else None,
-                        vertical,
-                        vertical is not None
-                        and vertical >= thresholds.pdf_vertical_text_ratio,
-                    )
-                    blank = (
-                        profile.word_count == 0
-                        and profile.image_area_ratio == 0.0
-                        and drawings == 0
-                    )
-                    reasons = (
-                        ("blank_page",)
-                        if blank
-                        else ("pdf_vlm_default", *profile.suspect_reasons)
-                    )
-                    if preflight.vertical_text_risk:
-                        reasons += ("vertical_text_risk",)
-                    units.append(
-                        RoutingUnit(
-                            page.page_number,
-                            "skipped" if blank else "vlm",
-                            reasons,
-                            width_pt=bounds[2] - bounds[0],
-                            height_pt=bounds[3] - bounds[1],
-                            profile=preflight,
+                        visible_chars = (
+                            char
+                            for char in page.chars
+                            if clip_box(
+                                (char["x0"], char["top"], char["x1"], char["bottom"]),
+                                bounds,
+                            )
+                            is not None
                         )
-                    )
+                        vertical = (
+                            None
+                            if profile.kind == "raster" or profile.suspect_ocr_layer
+                            else vertical_text_ratio(visible_chars)
+                        )
+                        preflight = PdfPreflightProfile(
+                            profile.kind,
+                            profile.word_count,
+                            profile.image_area_ratio,
+                            profile.suspect_ocr_layer,
+                            profile.suspect_reasons,
+                            bool(page_rotation(page)),
+                            drawings,
+                            median(sizes) if sizes else None,
+                            vertical,
+                            vertical is not None
+                            and vertical >= thresholds.pdf_vertical_text_ratio,
+                        )
+                        blank = (
+                            profile.word_count == 0
+                            and profile.image_area_ratio == 0.0
+                            and drawings == 0
+                        )
+                        reasons = (
+                            ("blank_page",)
+                            if blank
+                            else ("pdf_vlm_default", *profile.suspect_reasons)
+                        )
+                        if preflight.vertical_text_risk:
+                            reasons += ("vertical_text_risk",)
+                        units.append(
+                            RoutingUnit(
+                                page.page_number,
+                                "skipped" if blank else "vlm",
+                                reasons,
+                                width_pt=bounds[2] - bounds[0],
+                                height_pt=bounds[3] - bounds[1],
+                                profile=preflight,
+                            )
+                        )
+                    except (PDFException, PdfminerException) as page_error:
+                        if isinstance(
+                            page_error, (PDFPasswordIncorrect, PDFEncryptionError)
+                        ) or isinstance(
+                            getattr(page_error, "__cause__", None),
+                            (PDFPasswordIncorrect, PDFEncryptionError),
+                        ):
+                            raise
+                        preflight = PdfPreflightProfile(
+                            "raster",
+                            0,
+                            1.0,
+                            False,
+                            (),
+                            bool(page_rotation(page)),
+                            0,
+                            None,
+                            None,
+                            False,
+                        )
+                        units.append(
+                            RoutingUnit(
+                                page.page_number,
+                                "vlm",
+                                ("pdf_vlm_default", "pdfminer_fallback"),
+                                width_pt=bounds[2] - bounds[0],
+                                height_pt=bounds[3] - bounds[1],
+                                profile=preflight,
+                            )
+                        )
                 finally:
                     page.close()
     except (PDFException, PdfminerException) as error:
