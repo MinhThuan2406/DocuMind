@@ -48,7 +48,7 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
     elif btype == "formula":
         latex = sanitize_latex(payload.get("latex") or text)
         if latex:
-            math_md = f"$$\n{latex}\n$$" if payload.get("display", True) else f"${latex}$"
+            math_md = f"$$\n{latex}\n$$" if payload.get("display", True) else text or f"${latex}$"
             desc = ((enrichment or {}).get("description") or "").strip() if mode == "index" else ""
             rendered = f"{desc}\n\n{math_md}" if desc else math_md
     elif btype == "code":
@@ -69,6 +69,46 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
                     rendered = f"> **{marker}** {rest}" if rest else f"> **{marker}**"
                 else:
                     rendered = f"> {text}"
+    elif btype == "comment":
+        author = (payload.get("author") or "").strip()
+        resolved = bool(payload.get("resolved", False))
+        anchor = (payload.get("anchor_text") or "").strip()
+        replies = payload.get("replies") or []
+        meta_parts: list[str] = []
+        if author:
+            meta_parts.append(author)
+        if resolved:
+            meta_parts.append("resolved")
+        if anchor:
+            short_anchor = anchor if len(anchor) <= 60 else anchor[:57] + "..."
+            meta_parts.append(f'on "{short_anchor}"')
+        meta_str = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+        label = "*Comment" if mode == "index" else "**Comment"
+        label_end = "*" if mode == "index" else "**"
+        lines: list[str] = []
+        if text:
+            t_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            lines.append(f"> {label}{meta_str}:{label_end} {t_lines[0]}")
+            for extra_ln in t_lines[1:]:
+                lines.append(f"> {extra_ln}")
+        elif replies:
+            lines.append(f"> {label}{meta_str}:{label_end}")
+        for rep in replies:
+            if not isinstance(rep, dict):
+                continue
+            r_txt = (rep.get("text") or "").strip()
+            if not r_txt:
+                continue
+            r_author = (rep.get("author") or "").strip()
+            r_prefix = f"Reply ({r_author}):" if r_author else "Reply:"
+            r_lines = [ln.strip() for ln in r_txt.splitlines() if ln.strip()]
+            if mode == "index":
+                lines.append(f">   - *{r_prefix}* {r_lines[0]}")
+            else:
+                lines.append(f">   - **{r_prefix}** {r_lines[0]}")
+            for extra_r in r_lines[1:]:
+                lines.append(f">     {extra_r}")
+        rendered = "\n".join(lines)
     elif btype == "caption":
         rendered = f"*{text}*" if text else ""
 

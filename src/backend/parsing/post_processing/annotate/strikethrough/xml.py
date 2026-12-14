@@ -8,7 +8,6 @@ Docling preserves exact strikethrough spans across paragraphs, headings, lists, 
 
 from __future__ import annotations
 
-import re
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
@@ -78,7 +77,7 @@ def _has_strike_in_zip(src: Path) -> bool:
                     if n == "word/document.xml"
                     or n.startswith("word/header")
                     or n.startswith("word/footer")
-                    or n == "word/footnotes.xml"
+                    or n in ("word/footnotes.xml", "word/endnotes.xml", "word/comments.xml")
                 ]
                 return any((b"strike" in data or b":del" in data) for data in (zf.read(t) for t in targets))
             if suffix == ".xlsx":
@@ -90,6 +89,9 @@ def _has_strike_in_zip(src: Path) -> bool:
     except zipfile.BadZipFile:
         return False
     return False
+
+
+ooxml_has_strikethrough = _has_strike_in_zip
 
 
 def _is_docx_run_struck(run_el: ET.Element) -> bool:
@@ -255,8 +257,7 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
                         cell_ref = cell.attrib.get("r", "")
                         is_always = style_id in strike_xfs
                         is_single_diag = style_id in single_diag_xfs
-                        is_split_header = is_single_diag and cell_ref == "A1"
-                        if not (is_always or is_single_diag):
+                        if not is_always and (not is_single_diag or cell_ref == "A1"):
                             continue
                         ctype = cell.attrib.get("t", "")
                         val_text = ""
@@ -277,17 +278,9 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
                         if not val_text.strip():
                             continue
 
-                        if is_split_header:
-                            if "/" in val_text:
-                                continue
-                            parts = [p.strip() for p in re.split(r"\r?\n|\s{2,}", val_text.strip()) if p.strip()]
-                            if len(parts) < 2:
-                                continue
-                            new_val = " / ".join(parts)
-                        else:
-                            if DEL_START in val_text and DEL_END in val_text:
-                                continue
-                            new_val = f"{DEL_START}{val_text}{DEL_END}"
+                        if DEL_START in val_text and DEL_END in val_text:
+                            continue
+                        new_val = f"{DEL_START}{val_text}{DEL_END}"
 
                         for tag in (f"{{{_SS_NS}}}v", f"{{{_SS_NS}}}f", f"{{{_SS_NS}}}is"):
                             for old in list(cell.findall(tag)):

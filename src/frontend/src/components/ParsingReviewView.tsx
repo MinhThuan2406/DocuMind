@@ -145,6 +145,16 @@ function getExt(filename?: string | null): string {
   return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "file";
 }
 
+function formatDocDate(doc: DocumentRecord): string | null {
+  const raw = doc.created_at ?? doc.finished_at ?? doc.logs?.[0]?.ts;
+  if (!raw) return null;
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return null;
+  const dd = String(dt.getDate()).padStart(2, "0");
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  return `${dd}/${mm}/${dt.getFullYear()}`;
+}
+
 export function ParsingReviewView({
   documents,
   selectedDocId,
@@ -158,7 +168,7 @@ export function ParsingReviewView({
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>("markdown");
   const [mdMode, setMdMode] = useState<MarkdownMode>("preview");
-  const [mdView, setMdView] = useState<MarkdownView>("full");
+  const [mdView, setMdView] = useState<MarkdownView>("blocks");
   const [fullMdCache, setFullMdCache] = useState<{
     docId: string;
     preview?: string;
@@ -176,7 +186,7 @@ export function ParsingReviewView({
       rightPanelRef.current?.resize("40%");
     }
   }, [rightPanelRef]);
-  const [showExcluded, setShowExcluded] = useState(false);
+  const [showExcluded, setShowExcluded] = useState(true);
   const [activePage, setActivePage] = useState(1);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
   const [jsonSearch, setJsonSearch] = useState("");
@@ -216,7 +226,7 @@ export function ParsingReviewView({
     setActivePage(1);
     setHighlightedBlockId(null);
     setMdMode("preview");
-    setMdView("full");
+    setMdView("blocks");
 
     const cached = payloadCacheRef.current[effectiveDocId];
     if (cached) {
@@ -289,19 +299,29 @@ export function ParsingReviewView({
     setHighlightedBlockId(block.id);
   }, []);
 
-  const scrollToInspectorBlock = useCallback((blockId: string) => {
-    setHighlightedBlockId(blockId);
-    setActiveTab("markdown");
-    requestAnimationFrame(() => {
+  const scrollToInspectorBlock = useCallback(
+    (blockId: string) => {
+      setHighlightedBlockId(blockId);
+      setActiveTab("markdown");
+      const prefix =
+        mdView === "blocks"
+          ? "md-block-"
+          : mdView === "raw"
+            ? "raw-block-"
+            : "rendered-block-";
       requestAnimationFrame(() => {
-        const el =
-          document.getElementById(`rendered-block-${blockId}`) ??
-          document.getElementById(`md-block-${blockId}`) ??
-          document.getElementById(`raw-block-${blockId}`);
-        el?.scrollIntoView({ behavior: "auto", block: "center" });
+        requestAnimationFrame(() => {
+          const el =
+            document.getElementById(`${prefix}${blockId}`) ??
+            document.getElementById(`rendered-block-${blockId}`) ??
+            document.getElementById(`md-block-${blockId}`) ??
+            document.getElementById(`raw-block-${blockId}`);
+          el?.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
       });
-    });
-  }, []);
+    },
+    [mdView],
+  );
 
   const handleSelectCanvasBlock = useCallback(
     (block: UnifiedBlock) => {
@@ -460,6 +480,7 @@ export function ParsingReviewView({
             <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
               {filteredDocs.map((doc) => {
                 const selected = doc.doc_id === effectiveDocId;
+                const dateLabel = formatDocDate(doc);
                 return (
                   <button
                     key={doc.doc_id}
@@ -476,9 +497,16 @@ export function ParsingReviewView({
                         status={doc.status === "processing" ? doc.stage : doc.status}
                         compact
                       />
-                      <span className="rounded bg-[#f7f7f8] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#777777]">
-                        {getExt(doc.filename)}
-                      </span>
+                      <div className="flex items-center gap-1">
+                        {dateLabel && (
+                          <span className="text-[10px] tabular-nums text-[#777777]">
+                            {dateLabel}
+                          </span>
+                        )}
+                        <span className="rounded bg-[#f7f7f8] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#777777]">
+                          {getExt(doc.filename)}
+                        </span>
+                      </div>
                     </div>
                     <p
                       title={doc.filename}
@@ -625,17 +653,20 @@ export function ParsingReviewView({
                       ))}
                     </div>
 
-                    {mdView !== "blocks" && (
-                      <button
-                        type="button"
-                        onClick={handleCopyMarkdown}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
-                        title="Copy full Markdown"
-                      >
-                        <Copy className="h-3 w-3" />
-                        <span>{copiedMd ? "Copied" : "Copy"}</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={handleCopyMarkdown}
+                      disabled={mdView === "blocks"}
+                      tabIndex={mdView === "blocks" ? -1 : 0}
+                      aria-hidden={mdView === "blocks"}
+                      className={`inline-flex min-w-[74px] shrink-0 items-center justify-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8] ${
+                        mdView === "blocks" ? "invisible pointer-events-none" : ""
+                      }`}
+                      title="Copy full Markdown"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>{copiedMd ? "Copied" : "Copy"}</span>
+                    </button>
                   </div>
                 )}
                 {activeTab === "json" && payload && (

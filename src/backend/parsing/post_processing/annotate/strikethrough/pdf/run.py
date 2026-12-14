@@ -24,7 +24,13 @@ from backend.parsing.post_processing.annotate.strikethrough.pdf.vision import (
     crop_block_image,
     has_strike_cv,
 )
-from backend.parsing.post_processing.utils import _UsageTracker, _resolve_api_key, _run_coro
+from backend.parsing.post_processing.utils import (
+    _UsageTracker,
+    _create_gemini_client,
+    _env_float,
+    _env_int,
+    _run_coro,
+)
 
 STRIKE_TARGET_TYPES = {"heading", "paragraph", "list", "table", "caption", "footnote", "code", "formula"}
 
@@ -57,8 +63,8 @@ async def annotate_pdf_strikethrough_async(
     pages_override: list[dict[str, Any]] | None = None,
     model: str | None = None,
     api_key: str | None = None,
-    max_concurrency: int = 8,
-    max_retries: int = 2,
+    max_concurrency: int | None = None,
+    max_retries: int | None = None,
     on_progress: Callable[[str, str, str], None] | None = None,
     usage_out: dict[str, Any] | None = None,
 ) -> dict[str, int]:
@@ -127,32 +133,83 @@ async def annotate_pdf_strikethrough_async(
         pdfium_doc.close()
 
     vision_annotated = 0
+    vision_failed = 0
     if vision_queue:
+        eff_timeout = _env_float("ENRICH_STRIKE_TIMEOUT_SEC", 45.0, minimum=5.0)
+        eff_retries = (
+            _env_int("ENRICH_STRIKE_MAX_RETRIES", 2, minimum=0)
+            if max_retries is None
+            else max(0, max_retries)
+        )
         if on_progress is not None:
-            on_progress("post", "annotate", f"Annotating {len(vision_queue)} struck block(s) via Gemini...")
+            on_progress(
+                "post",
+                "annotate",
+                f"Checking {len(vision_queue)} strikethrough candidate(s) via Gemini (timeout={eff_timeout:.0f}s, retries={eff_retries})...",
+            )
         tracker = _UsageTracker(default_model=model or "")
-        sem = asyncio.Semaphore(max(1, max_concurrency))
-        cli = genai.Client(api_key=_resolve_api_key(api_key))
+        cache_stats = {"hits": 0}
+        eff_concurrency = (
+            _env_int("ENRICH_MAX_CONCURRENCY", 2, minimum=1)
+            if max_concurrency is None
+            else max(1, max_concurrency)
+        )
+        sem = asyncio.Semaphore(eff_concurrency)
+        cli = _create_gemini_client(api_key)
 
-        async def _run_one(blk: dict[str, Any], crop_img: Image.Image) -> bool:
+        async def _run_one(blk: dict[str, Any], crop_img: Image.Image) -> tuple[bool, bool]:
+            bid = blk.get("id") or "block"
+
+            def _on_retry(attempt: int, total: int, exc: Exception, delay: float) -> None:
+                if on_progress is not None:
+                    on_progress(
+                        "post",
+                        "annotate",
+                        f"Retrying strikethrough {bid} ({attempt}/{total}: {type(exc).__name__}, wait {delay:.1f}s)...",
+                    )
+
             async with sem:
-                return await annotate_block_with_gemini_async(
-                    cli,
-                    pil_img=crop_img,
-                    block=blk,
-                    model=model,
-                    max_retries=max_retries,
-                    tracker=tracker,
-                )
+                try:
+                    ok = await annotate_block_with_gemini_async(
+                        cli,
+                        pil_img=crop_img,
+                        block=blk,
+                        model=model,
+                        max_retries=eff_retries,
+                        timeout_sec=eff_timeout,
+                        tracker=tracker,
+                        cache_stats=cache_stats,
+                        on_retry=_on_retry,
+                    )
+                    return (ok, False)
+                except Exception as exc:
+                    if on_progress is not None:
+                        on_progress(
+                            "post",
+                            "annotate",
+                            f"Warning: strikethrough check failed for {bid} ({type(exc).__name__}: {str(exc)[:120]})",
+                        )
+                    return (False, True)
 
         try:
             outcomes = await asyncio.gather(*(_run_one(b, im) for b, im in vision_queue))
-            vision_annotated = sum(1 for ok in outcomes if ok)
+            vision_annotated = sum(1 for ok, _ in outcomes if ok)
+            vision_failed = sum(1 for _, err in outcomes if err)
         finally:
             await cli.aio.aclose()
 
+        if on_progress is not None and vision_annotated == 0:
+            fail_note = f", {vision_failed} failed" if vision_failed else ""
+            cache_note = f", {cache_stats['hits']} cached" if cache_stats["hits"] else ""
+            on_progress(
+                "post",
+                "annotate",
+                f"Checked {len(vision_queue)} candidate block(s) via Gemini (0 struck{fail_note}{cache_note})",
+            )
+
         if usage_out is not None:
             usage_out.update(tracker.to_dict())
+            usage_out["cache_hits"] = cache_stats["hits"]
 
     return {
         "scanned": scanned,

@@ -237,12 +237,22 @@ def _run_parse_job(doc_id: str, input_path: Path, do_enrich: bool) -> None:
         elapsed = time.perf_counter() - t0
         tok_total = (res.metrics.get("tokens") or {}).get("total", 0)
         cost_usd = float(res.metrics.get("cost_usd") or 0.0)
-        if tok_total and cost_usd > 0:
-            summary = f"Completed in {elapsed:.1f}s ({tok_total:,} tokens · ${cost_usd:.4f})"
-        elif tok_total:
-            summary = f"Completed in {elapsed:.1f}s ({tok_total:,} tokens)"
-        else:
-            summary = f"Completed in {elapsed:.1f}s"
+        steps_m = res.metrics.get("steps") or {}
+        cache_hits = int((steps_m.get("annotate") or {}).get("cache_hits", 0)) + int(
+            (steps_m.get("enrich") or {}).get("cache_hits", 0)
+        )
+        detail_parts: list[str] = []
+        if tok_total:
+            detail_parts.append(f"{tok_total:,} tokens")
+        if cost_usd > 0:
+            detail_parts.append(f"${cost_usd:.4f}")
+        if cache_hits > 0:
+            detail_parts.append(f"{cache_hits} cached")
+        summary = (
+            f"Completed in {elapsed:.1f}s ({' · '.join(detail_parts)})"
+            if detail_parts
+            else f"Completed in {elapsed:.1f}s"
+        )
         _append_log(
             doc_id,
             "done",

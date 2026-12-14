@@ -124,11 +124,26 @@ def validate_json(res: ImageEnrichment) -> list[str]:
             if not n.label.strip() and not n.visual_note.strip():
                 errors.append(f"Node {n.id!r} has both empty `label` and empty `visual_note`.")
 
+        _LAYOUT_DIRS = {"TD", "LR", "BT", "RL"}
+        if (res.diagram_json.diagram_type or "").strip().upper() in _LAYOUT_DIRS:
+            errors.append(
+                f"`diagram_type` must be a diagram kind (e.g. flowchart, architecture), not layout direction {res.diagram_json.diagram_type!r}."
+            )
+
+        seen_edges: set[tuple[str, str, str, str, str]] = set()
         for e in res.diagram_json.edges:
             if e.source not in valid_ids:
                 errors.append(f"Edge source {e.source!r} not found in nodes/groups.")
             if e.target not in valid_ids:
                 errors.append(f"Edge target {e.target!r} not found in nodes/groups.")
+            if (e.label or "").strip().upper() in _LAYOUT_DIRS and len(res.diagram_json.nodes) >= 2:
+                errors.append(
+                    f"Edge {e.source!r}->{e.target!r} has layout direction token {e.label!r} as edge label."
+                )
+            ekey = (e.source, e.target, (e.label or "").strip(), e.style, e.direction)
+            if ekey in seen_edges:
+                errors.append(f"Duplicate edge {e.source!r} -> {e.target!r} (label={e.label!r}).")
+            seen_edges.add(ekey)
 
     if res.image_type == "chart" or (res.image_type == "composite" and res.charts):
         if not res.charts:

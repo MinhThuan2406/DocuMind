@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import re
 from pathlib import Path
@@ -261,7 +262,8 @@ def _promote_footnotes(
 
     def _is_bullet_list_cluster(idx: int) -> bool:
         txt = (blocks[idx].get("text") or "").strip()
-        if not _BULLET_STAR_START_RE.match(txt):
+        marker = _match_tier3_marker(txt)
+        if marker is None or marker[0] not in ("star", "num", "let"):
             return False
         cur_pno = (blocks[idx].get("provenance") or {}).get("page_no")
         for n_idx in (idx - 1, idx + 1):
@@ -272,7 +274,12 @@ def _promote_footnotes(
                 nb_pno = (nb.get("provenance") or {}).get("page_no")
                 if cur_pno is not None and nb_pno is not None and cur_pno != nb_pno:
                     continue
-                if _BULLET_STAR_START_RE.match((nb.get("text") or "").strip()):
+                neighbor = _match_tier3_marker((nb.get("text") or "").strip())
+                if neighbor and neighbor[0] == marker[0] and (
+                    marker[0] == "star"
+                    or marker[0] == "num" and int(neighbor[1][4:]) - int(marker[1][4:]) == n_idx - idx
+                    or marker[0] == "let" and ord(neighbor[1][-1]) - ord(marker[1][-1]) == n_idx - idx
+                ):
                     return True
         return False
 
@@ -318,7 +325,7 @@ def _promote_footnotes(
                         or _is_post_table_or_figure(idx, family)
                         or _is_consecutive_footnote(idx)
                     )
-                    if layout_ok and not (family == "star" and _is_bullet_list_cluster(idx)):
+                    if layout_ok and not _is_bullet_list_cluster(idx):
                         blk["type"] = "footnote"
                         payload = blk.setdefault("payload", {})
                         payload["marker"] = marker
@@ -473,7 +480,8 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
         c0 = c.get("start_col_offset_idx", 0)
         rs = max(1, int(c.get("row_span", 1) or 1))
         cs = max(1, int(c.get("col_span", 1) or 1))
-        txt = _normalize_text((c.get("text") or "").strip().replace("\n", " "))
+        txt = (c.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+        txt = html.escape(txt).replace("\n", "<br/>")
         if 0 <= r0 < max_r and 0 <= c0 < max_c:
             cell_at[(r0, c0)] = c
             for dr in range(rs):
@@ -503,12 +511,13 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
                 attrs += f' rowspan="{rs}"'
             if cs > 1:
                 attrs += f' colspan="{cs}"'
-            val = _normalize_text((c.get("text") or "").strip().replace("\n", " "))
+            val = grid[r_idx][c_idx]
             parts.append(f"<{tag}{attrs}>{val}</{tag}>")
         html_rows.append(f"<tr>{''.join(parts)}</tr>")
     html_rows.append("</table>")
 
     # Flat Markdown fallback
+    grid = [[value.replace("|", r"\|") for value in row] for row in grid]
     md_lines = [
         "| " + " | ".join(grid[0]) + " |",
         "| " + " | ".join(["---"] * max_c) + " |",
@@ -1108,6 +1117,89 @@ def _fix_local_heading_order(res_list: list[dict[str, Any]]) -> list[dict[str, A
     return items
 
 
+_PAGE_NUMBER_RE = re.compile(
+    r"^\s*(?:[-–—]\s*\d{1,4}\s*[-–—]|\d{1,4}|(?:page|p\.?|頁)\s*\d+(?:\s*/\s*\d+)?|\d+\s*/\s*\d+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _reclassify_spurious_headers_footers(
+    blocks: list[dict[str, Any]],
+    pages_meta: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Demote mislabeled Paddle `header`/`footer` blocks back to `paragraph` (`include_in_markdown=True`).
+
+    Keeps genuine headers/footers:
+    - Page numbers (`source_label == "number"` or page-number regex).
+    - Repeating headers/footers appearing on >= 2 distinct pages in multi-page documents.
+    - Non-repeating blocks only if they sit inside the extreme margin strip (`header`: y2 <= 8%, `footer`: y1 >= 92%).
+    Blocks outside the 15% top/bottom zone are always promoted back to `paragraph`.
+    """
+    page_heights: dict[int, float] = {}
+    for pm in pages_meta or []:
+        pno = pm.get("page_no")
+        ph = pm.get("height")
+        if pno is not None and ph:
+            page_heights[int(pno)] = float(ph)
+
+    num_pages = len(page_heights) or len(
+        {(b.get("provenance") or {}).get("page_no") for b in blocks if (b.get("provenance") or {}).get("page_no")}
+    )
+
+    def _template(txt: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"\d+", "#", txt.strip().lower()))
+
+    pages_by_tmpl: dict[tuple[str, str], set[int]] = {}
+    for blk in blocks:
+        btype = blk.get("type")
+        if btype not in ("header", "footer"):
+            continue
+        txt = (blk.get("text") or "").strip()
+        if not txt:
+            continue
+        pno = int((blk.get("provenance") or {}).get("page_no") or 1)
+        pages_by_tmpl.setdefault((btype, _template(txt)), set()).add(pno)
+
+    for blk in blocks:
+        btype = blk.get("type")
+        if btype not in ("header", "footer"):
+            continue
+        txt = (blk.get("text") or "").strip()
+        if not txt:
+            continue
+        prov = blk.get("provenance") or {}
+        if prov.get("source_label") == "number" or _PAGE_NUMBER_RE.match(txt):
+            continue
+
+        pno = int(prov.get("page_no") or 1)
+        ph = page_heights.get(pno)
+        bbox = prov.get("bbox")
+        y1_ratio: float | None = None
+        y2_ratio: float | None = None
+        if ph and ph > 0 and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            y1_ratio = float(bbox[1]) / ph
+            y2_ratio = float(bbox[3]) / ph
+
+        demote = False
+        if btype == "footer" and y1_ratio is not None and y1_ratio < 0.85:
+            demote = True
+        elif btype == "header" and y2_ratio is not None and y2_ratio > 0.15:
+            demote = True
+        elif num_pages >= 2:
+            repeats = len(pages_by_tmpl.get((btype, _template(txt)), set())) >= 2
+            if not repeats:
+                if btype == "footer" and (y1_ratio is None or y1_ratio < 0.92):
+                    demote = True
+                elif btype == "header" and (y2_ratio is None or y2_ratio > 0.08):
+                    demote = True
+
+        if demote:
+            blk["type"] = "paragraph"
+            blk["include_in_markdown"] = True
+
+    return blocks
+
+
 def from_paddle(
     pages_raw: list[dict[str, Any]] | str | Path,
     *,
@@ -1153,6 +1245,8 @@ def from_paddle(
                     page_h=page_h,
                 )
             )
+            # A separate title box can repeat the first line of an overlapping text region.
+            page_start = len(blocks)
             for blk in res_list:
                 lbl = (blk.get("block_label") or "text").strip()
                 content = _normalize_text((blk.get("block_content") or "").strip())
@@ -1223,10 +1317,46 @@ def from_paddle(
                     if content:
                         order += 1
                         blocks.append(_make_block(order, "paragraph", heading_path, content, {}, prov))
+            page_blocks = blocks[page_start:]
+            filtered = []
+            for block in page_blocks:
+                text = block["text"]
+                box = block["provenance"]["bbox"]
+                if block["type"] == "paragraph" and text and "\n" not in text and box:
+                    area = (box[2] - box[0]) * (box[3] - box[1])
+                    for other in page_blocks:
+                        other_box = other["provenance"]["bbox"]
+                        lines = other["text"].splitlines()
+                        if other["type"] != "paragraph" or not other_box or len(lines) < 2 or lines[0] != text:
+                            continue
+                        overlap = (
+                            max(0, min(box[2], other_box[2]) - max(box[0], other_box[0]))
+                            * max(0, min(box[3], other_box[3]) - max(box[1], other_box[1]))
+                        )
+                        if area > 0 and overlap / area >= 0.5:
+                            break
+                    else:
+                        filtered.append(block)
+                    continue
+                filtered.append(block)
+            blocks[page_start:] = filtered
     finally:
         if pdf_doc is not None:
             pdf_doc.close()
 
+    blocks = _reclassify_spurious_headers_footers(blocks, pages_meta=pages_meta)
+    heights = {page["page_no"]: page["height"] for page in pages_meta}
+
+    def _footer_at_bottom(block: dict[str, Any]) -> bool:
+        prov = block["provenance"]
+        bbox = prov.get("bbox")
+        height = heights.get(prov["page_no"])
+        return bool(block["type"] == "footer" and bbox and height and bbox[1] >= 0.92 * height)
+
+    blocks.sort(key=lambda block: (block["provenance"]["page_no"], _footer_at_bottom(block)))
+    for n, block in enumerate(blocks, 1):
+        block["id"] = f"b_{n:04d}"
+        block["order"] = n
     blocks = _attach_captions(blocks, pages_meta=pages_meta)
     blocks = _promote_footnotes(blocks, pages_meta=pages_meta)
     doc_name = source_file or "document.pdf"

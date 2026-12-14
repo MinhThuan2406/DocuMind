@@ -30,6 +30,7 @@ Thumbs.db
 .agent/
 .playwright-mcp/
 datasets/
+debug/
 diagrams/
 docs/
 feat/

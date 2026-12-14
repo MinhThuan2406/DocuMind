@@ -13,6 +13,7 @@ Step 2 of `backend.parsing.pre_processing`:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import tempfile
@@ -579,12 +580,26 @@ def inspect(
     target_fmt = get_target_format(src)
     out_dir = prepare_doc_output_dir(src, outputs_root)
 
-    if ext in (".docx", ".pptx"):
+    if ext == ".docx":
         flags = inspect_office_red_flags(src)
+        use_native_docx = os.getenv("DOCX_NATIVE_ENABLED", "1").strip().lower() not in ("0", "false", "off")
+        needs_ocr_fallback = any(f in ("corrupt_ooxml", "ink", "ole_object") for f in flags)
+        if use_native_docx and not needs_ocr_fallback:
+            dst = out_dir / src.name
+            if dst.resolve() != src:
+                shutil.copyfile(src, dst)
+            return InspectionResult(src, dst, "docx", converted=False, method="native_ooxml", red_flags=flags)
         if flags:
             dst = out_dir / f"{src.stem}.pdf"
             convert_with_libreoffice(src, dst, "pdf", soffice_path=soffice_path, timeout=timeout)
             return InspectionResult(src, dst, "pdf", converted=True, method="libreoffice", red_flags=flags)
+
+    if ext == ".pptx":
+        flags = inspect_office_red_flags(src)
+        dst = out_dir / src.name
+        if dst.resolve() != src:
+            shutil.copyfile(src, dst)
+        return InspectionResult(src, dst, "pptx", converted=False, method="native_ooxml", red_flags=flags)
 
     if ext == ".xlsx":
         xlsx_flags = inspect_xlsx_sheet_red_flags(src)

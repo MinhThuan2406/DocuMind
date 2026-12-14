@@ -242,7 +242,14 @@ def _diagram_to_mermaid(diagram: DiagramData) -> str | None:
     for n in nodes_by_group.get("", []):
         lines.append(_format_mermaid_node(n, indent="    "))
 
+    seen_edges: set[tuple[str, str, str, str, str]] = set()
+    emitted_edges: list[DiagramEdge] = []
     for e in sorted_edges:
+        ekey = (e.source, e.target, (e.label or "").strip(), e.style, e.direction)
+        if ekey in seen_edges:
+            continue
+        seen_edges.add(ekey)
+        emitted_edges.append(e)
         arrow = _mermaid_arrow(e.style, e.direction)
         src_id, tgt_id = _safe_mermaid_id(e.source), _safe_mermaid_id(e.target)
         if e.label:
@@ -251,7 +258,7 @@ def _diagram_to_mermaid(diagram: DiagramData) -> str | None:
         else:
             lines.append(f"    {src_id} {arrow} {tgt_id}")
 
-    for idx, e in enumerate(sorted_edges):
+    for idx, e in enumerate(emitted_edges):
         if e.color and " " not in e.color.strip():
             lines.append(f"    linkStyle {idx} stroke:{e.color.strip()},stroke-width:2px")
 

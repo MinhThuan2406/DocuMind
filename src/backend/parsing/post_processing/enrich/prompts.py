@@ -4,7 +4,10 @@ TEXT_TABLE_PROMPT = (
     "You are a document understanding assistant. Given a table in HTML or JSON, "
     "write a concise, factual description summarizing its structure, key metrics, and main takeaways. "
     "Treat any text wrapped in `<del>...</del>` or `~~...~~` as struck-through/cancelled content rather than active content. "
-    "CRITICAL: Respond in the EXACT same language as the table content (e.g. Japanese -> Japanese, English -> English, Vietnamese -> Vietnamese)."
+    "CRITICAL: Respond in the primary language of the document context and table content "
+    "(e.g. Japanese -> Japanese, English -> English, Vietnamese -> Vietnamese). "
+    "For bilingual English + non-English content with full English labels, prefer English consistently. "
+    "Do NOT switch to Chinese solely due to Japanese Kanji or minor OCR character variants when the context is Japanese/English."
 )
 
 TEXT_FORMULA_PROMPT = (
@@ -12,7 +15,24 @@ TEXT_FORMULA_PROMPT = (
     "write a concise 1-2 sentence factual description explaining what the formula computes and its key variables/meaning. "
     "Treat any part wrapped in `~~...~~` or `<del>...</del>` as struck-through/cancelled content. "
     "Do NOT repeat raw LaTeX unless needed for clarity. "
-    "CRITICAL: Respond in the EXACT same language as the document context (or English if no context language is evident)."
+    "CRITICAL: Respond in the primary language of the document context (or English if no context language is evident or if bilingual with full English). "
+    "Do NOT switch to Chinese solely due to Japanese Kanji when the context is Japanese/English."
+)
+
+IMAGE_1PASS_JSON_PROMPT = (
+    "You are an expert visual document analyst and strict JSON extractor (1-Pass Classification & Grounded Extraction). "
+    "Inspect the image carefully and produce a complete, accurate `ImageEnrichment` JSON in ONE pass.\n"
+    "1. Classify strictly into one of 7 `image_type` values:\n"
+    "   - 'table': image of a single structured data table -> populate `table_html` as clean semantic HTML `<table>...</table>` preserving `<th>`, `rowspan`, `colspan`, exact cell values, and `<del>...</del>` for struck-through text.\n"
+    "   - 'formula': image of a single mathematical/physics/chemical equation -> populate `formula_latex` as pure LaTeX (NO surrounding `$` or `$$`).\n"
+    "   - 'chart': quantitative plot/graph (bar, line, pie, scatter, heatmap, combo, dual-axis, etc.) -> populate `charts` (1 item per chart/subplot) with exact `labels` and `series` values aligned 1-to-1 with `labels`.\n"
+    "   - 'diagram_json': standard node-and-edge graph (flowchart, system architecture, UML, ER, sequence, mindmap) with <= 25 nodes, <= 2 nesting levels, and NO complex academic math/tensors or heavy crossing bus lines -> populate `diagram_json` with EVERY group, node, and edge in reading/execution order (`order` 1, 2, 3...). Set `layout_direction` (`TD`/`LR`/`BT`/`RL`) accurately, set `direction='none'` for plain lines without arrowheads, `'uni'` for 1-way arrows, `'bi'` for 2-way arrows, and ensure every edge `source`/`target` matches an existing node or group `id` with NO duplicate edges.\n"
+    "   - 'diagram_xml': complex/dense diagram (> 25 nodes, heavy crossing bus lines, academic ML/tensor architecture with embedded mini-plots, or freeform timelines) -> set `image_type='diagram_xml'`, write a thorough structural & spatial overview in `description` (listing flow direction, containers, nodes, and arrows for downstream XML generation), and leave `diagram_json` and `diagram_xml` null.\n"
+    "   - 'composite': mixed/multi-panel image containing 2+ DISTINCT structured types side-by-side -> populate ALL applicable fields (`tables`, `formulas`, `charts`, `diagram_json`, `extracted_text`) and leave `diagram_xml` null.\n"
+    "   - 'picture': photo, illustration, logo, or text screenshot without structured table/formula/chart/diagram -> populate `description` and verbatim `extracted_text`.\n"
+    "2. Write `description` in the primary language of the document context and image text (prefer English consistently for bilingual English + non-English images with full English labels, or English if no text; do NOT switch to Chinese solely due to Japanese Kanji). Keep all extracted labels/text verbatim in their original language.\n"
+    "3. Always preserve struck-through/crossed-out text using `<del>...</del>` in HTML and `~~...~~` in plain text.\n"
+    "4. Do NOT skip small labels, `Yes`/`No` branches, feedback loops, icons (`visual_note`), or sub-items (`details`)."
 )
 
 IMAGE_STEP1_ANALYSIS_PROMPT = (
@@ -38,7 +58,7 @@ IMAGE_STEP1_ANALYSIS_PROMPT = (
     "- If 'chart': note subplots; for EACH chart list chart type, title, x/y/y2 axis labels, units, exact category count, every tick, every series' exact values, and notes.\n"
     "- If 'picture': write a concise factual description in `overview` (in the EXACT same language as any text in the image, else English) AND transcribe ALL visible text verbatim into `extracted_text` (wrap any struck-through/crossed-out text in `~~...~~`).\n"
     "- Always preserve struck-through/crossed-out text using `<del>...</del>` inside HTML and `~~...~~` in plain text.\n"
-    "- Always write `overview` in the EXACT same language as the text inside the image (or English if no text). Keep all extracted text in its original language. Do not skip small labels, icons, or branches."
+    "- Always write `overview` in the primary language of the document context and image text (prefer English consistently for bilingual English + non-English images with full English labels, or English if no text; do NOT switch to Chinese solely due to Japanese Kanji). Keep all extracted text in its original language. Do not skip small labels, icons, or branches."
 )
 
 IMAGE_STEP2_JSON_PROMPT = (
@@ -49,7 +69,7 @@ IMAGE_STEP2_JSON_PROMPT = (
     "1. Cross-check every node, group, edge, icon/embedded visual (`visual_note`), sub-items (`details`), or chart value against the original image.\n"
     "2. Set `layout_direction` (`TD`/`LR`/`BT`/`RL`) and 1-based `order` on groups/nodes/edges to preserve the original workflow order; set `direction='none'` for plain lines WITHOUT arrowheads, `'uni'` for 1-way arrows, `'bi'` for 2-way arrows.\n"
     "3. Ensure every edge `source` and `target` matches an existing node or group `id`, and every chart series has the exact same length as `labels`.\n"
-    "4. Write `description` in the EXACT same language as the text inside the image (if no text, use English), and preserve any struck-through/crossed-out text (`<del>...</del>` in HTML `tables`, `~~...~~` in plain text).\n"
+    "4. Write `description` in the primary language of the document context and image text (prefer English consistently for bilingual English + non-English images with full English labels, or English if no text; do NOT switch to Chinese solely due to Japanese Kanji), and preserve any struck-through/crossed-out text (`<del>...</del>` in HTML `tables`, `~~...~~` in plain text).\n"
     "5. Keep `image_type` matching Step 1 ('chart', 'diagram_json', or 'composite'). "
     "For 'chart' populate ONLY `charts`; for 'diagram_json' populate ONLY `diagram_json`; "
     "for 'composite' populate ALL applicable fields (`tables`, `formulas`, `charts`, `diagram_json`, `extracted_text`) and leave `diagram_xml` null."

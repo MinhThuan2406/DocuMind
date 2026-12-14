@@ -10,7 +10,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from backend.parsing.parser.docx_native import parse_docx_native
+from backend.parsing.parser.docx_textbox_recovery import recover_docx_overlapping_textboxes
+from backend.parsing.parser.ooxml_comments import attach_docx_comments
 from backend.parsing.parser.pdf_paddle import parse_with_paddle
+from backend.parsing.parser.pptx_native import parse_pptx_native
 from backend.parsing.parser.unify import SCHEMA_VERSION, from_docling, from_paddle
 from backend.parsing.parser.xml_docling import parse_with_docling
 from backend.parsing.post_processing.render.run import render
@@ -244,7 +248,12 @@ def parse(
         _emit(on_progress, "pre", "inspect", f"XLSX split: {n_clean} clean sheet(s), {n_dirty} dirty sheet(s)")
     elif insp_res.red_flags:
         flags = ", ".join(insp_res.red_flags)
-        _emit(on_progress, "pre", "inspect", f"Red flags ({flags}) → routed to PDF")
+        route_note = (
+            f"{insp_res.target_format.upper()} (native OOXML)"
+            if insp_res.method == "native_ooxml"
+            else insp_res.target_format.upper()
+        )
+        _emit(on_progress, "pre", "inspect", f"Red flags ({flags}) → routed to {route_note}")
     else:
         _emit(on_progress, "pre", "inspect", f"Clean layout → routed to {insp_res.target_format.upper()}")
 
@@ -263,13 +272,48 @@ def parse(
         unified = from_paddle(
             pad_res.data,
             source_file=insp_res.source_path.name,
-            source_format="pdf",
+            source_format=insp_res.source_path.suffix.lstrip(".").lower() or "pdf",
             red_flags=insp_res.red_flags,
             pdf_path=insp_res.output_path,
             output_dir=doc_dir,
         )
+        recovered_cnt = 0
+        docx_comments_cnt = 0
+        if insp_res.source_path.suffix.lower() == ".docx":
+            recovered_cnt = recover_docx_overlapping_textboxes(unified, insp_res.source_path)
+            docx_comments_cnt = attach_docx_comments(unified, insp_res.source_path)
         unify_ms = _ms(t0)
-        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL")
+        msg = f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL"
+        extras: list[str] = []
+        if recovered_cnt:
+            extras.append(f"recovered {recovered_cnt} overlapping DOCX textbox(es)")
+        if docx_comments_cnt:
+            extras.append(f"{docx_comments_cnt} DOCX comment thread(s)")
+        if extras:
+            msg += f" ({', '.join(extras)} from OOXML)"
+        _emit(on_progress, "core", "unify", msg)
+    elif insp_res.target_format == "docx" and insp_res.method == "native_ooxml":
+        _emit(on_progress, "core", "parse", "Parsing DOCX natively from OOXML (including off-page, oMath, footnotes & comments)...")
+        t0 = time.perf_counter()
+        unified = parse_docx_native(
+            insp_res.output_path,
+            output_dir=doc_dir,
+            red_flags=insp_res.red_flags,
+        )
+        parse_ms = _ms(t0)
+        unify_ms = 0
+        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks natively from DOCX")
+    elif insp_res.target_format == "pptx":
+        _emit(on_progress, "core", "parse", "Parsing PPTX natively from OOXML (including off-canvas & notes)...")
+        t0 = time.perf_counter()
+        unified = parse_pptx_native(
+            insp_res.output_path,
+            output_dir=doc_dir,
+            red_flags=insp_res.red_flags,
+        )
+        parse_ms = _ms(t0)
+        unify_ms = 0
+        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks natively from PPTX")
     else:
         _emit(on_progress, "core", "parse", f"Parsing {insp_res.target_format.upper()} via Docling...")
         t0 = time.perf_counter()
@@ -283,8 +327,25 @@ def parse(
             red_flags=insp_res.red_flags,
             output_dir=doc_dir,
         )
+        docx_comments_cnt = 0
+        if insp_res.source_path.suffix.lower() == ".docx":
+            docx_comments_cnt = attach_docx_comments(unified, insp_res.source_path)
         unify_ms = _ms(t0)
-        _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
+        msg = f"Unified {len(unified.get('blocks') or [])} blocks from Docling"
+        if docx_comments_cnt:
+            msg += f" ({docx_comments_cnt} DOCX comment thread(s) from OOXML)"
+        _emit(on_progress, "core", "unify", msg)
+
+    verify_usage: dict[str, Any] = {}
+    verify_ms = 0
+    if do_enrich and insp_res.source_path.suffix.lower() == ".pdf":
+        from backend.parsing.post_processing.pdf_text_verify import verify_scan_text
+
+        t0 = time.perf_counter()
+        verify_usage = verify_scan_text(
+            unified, insp_res.output_path, lambda msg: _emit(on_progress, "core", "verify", msg),
+        )
+        verify_ms = _ms(t0)
 
     unified_json_path = doc_dir / f"{stem}.json"
     unified_json_path.write_text(json.dumps(unified, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -300,19 +361,34 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
+    parser_backend = (unified.get("document") or {}).get("parser_backend") or ""
+    if parser_backend == "xml_pptx":
+        _emit(on_progress, "post", "annotate", "Strikethrough handled natively in PPTX OOXML")
+    elif parser_backend == "xml_docx":
+        _emit(on_progress, "post", "annotate", "Strikethrough handled natively in DOCX OOXML")
+    elif os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
         from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
+        from backend.parsing.post_processing.annotate.strikethrough.xml import ooxml_has_strikethrough
 
-        st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
-        found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
-        if found_cnt:
+        src_ext = insp_res.source_path.suffix.lower()
+        if src_ext in (".docx", ".xlsx") and not ooxml_has_strikethrough(insp_res.source_path):
             _emit(
                 on_progress,
                 "post",
                 "annotate",
-                f"Annotated strikethrough in {found_cnt} block(s) "
-                f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
+                f"No strikethrough tags in {src_ext.lstrip('.').upper()} OOXML → skipped PDF strike scan",
             )
+        else:
+            st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
+            found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
+            if found_cnt:
+                _emit(
+                    on_progress,
+                    "post",
+                    "annotate",
+                    f"Annotated strikethrough in {found_cnt} block(s) "
+                    f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
+                )
     annotate_ms = _ms(t0)
 
     enrich_usage: dict[str, Any] = {
@@ -359,17 +435,18 @@ def parse(
     assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
     _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
 
-    total_in = annotate_usage["input_tokens"] + enrich_usage["input_tokens"]
-    total_out = annotate_usage["output_tokens"] + enrich_usage["output_tokens"]
-    total_thk = annotate_usage["thinking_tokens"] + enrich_usage["thinking_tokens"]
-    total_tok = annotate_usage["total_tokens"] + enrich_usage["total_tokens"]
-    total_cost = round(float(annotate_usage["cost_usd"]) + float(enrich_usage["cost_usd"]), 6)
+    usage_steps = (verify_usage, annotate_usage, enrich_usage)
+    total_in = sum(usage.get("input_tokens", 0) for usage in usage_steps)
+    total_out = sum(usage.get("output_tokens", 0) for usage in usage_steps)
+    total_thk = sum(usage.get("thinking_tokens", 0) for usage in usage_steps)
+    total_tok = total_in + total_out + total_thk
+    total_cost = round(sum(float(usage.get("cost_usd", 0)) for usage in usage_steps), 6)
 
     metrics: dict[str, Any] = {
         "total_latency_ms": _ms(t_total),
         "stages": {
             "pre": {"latency_ms": norm_ms + insp_ms},
-            "core": {"latency_ms": parse_ms + unify_ms},
+            "core": {"latency_ms": parse_ms + unify_ms + verify_ms},
             "post": {"latency_ms": annotate_ms + enrich_ms + render_ms},
         },
         "steps": {
@@ -380,6 +457,7 @@ def parse(
             "annotate": {
                 "latency_ms": annotate_ms,
                 "calls": annotate_usage["calls"],
+                "cache_hits": annotate_usage.get("cache_hits", 0),
                 "input_tokens": annotate_usage["input_tokens"],
                 "output_tokens": annotate_usage["output_tokens"],
                 "thinking_tokens": annotate_usage["thinking_tokens"],
@@ -388,6 +466,7 @@ def parse(
             "enrich": {
                 "latency_ms": enrich_ms,
                 "calls": enrich_usage["calls"],
+                "cache_hits": enrich_usage.get("cache_hits", 0),
                 "input_tokens": enrich_usage["input_tokens"],
                 "output_tokens": enrich_usage["output_tokens"],
                 "thinking_tokens": enrich_usage["thinking_tokens"],
@@ -402,8 +481,10 @@ def parse(
             "total": total_tok,
         },
         "cost_usd": total_cost,
-        "model": enrich_usage["model"] or annotate_usage["model"] or None,
+        "model": enrich_usage["model"] or annotate_usage["model"] or verify_usage.get("model"),
     }
+    if verify_ms:
+        metrics["steps"]["verify"] = {"latency_ms": verify_ms, **verify_usage}
 
     return ParsePipelineResult(
         source_path=Path(input_path).resolve(),
