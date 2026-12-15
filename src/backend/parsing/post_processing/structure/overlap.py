@@ -109,3 +109,53 @@ def dedup_figure_overlaps(
             drop_indices.add(idx)
 
     return [blk for idx, blk in enumerate(blocks) if idx not in drop_indices]
+
+
+def dedup_paragraph_overlaps(
+    blocks: list[dict[str, Any]],
+    *,
+    min_overlap: float = 0.50,
+) -> list[dict[str, Any]]:
+    """Drop single-line `paragraph` blocks that duplicate the first line of an overlapping multi-line `paragraph`."""
+    multi_by_page: dict[int, list[tuple[int, str, list[Any] | tuple[Any, ...]]]] = {}
+    for idx, blk in enumerate(blocks):
+        if blk.get("type") != "paragraph":
+            continue
+        lines = (blk.get("text") or "").splitlines()
+        if len(lines) < 2:
+            continue
+        prov = blk.get("provenance") or {}
+        pno = prov.get("page_no")
+        bbox = prov.get("bbox")
+        if pno is None or not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            continue
+        multi_by_page.setdefault(int(pno), []).append((idx, lines[0], bbox))
+
+    if not multi_by_page:
+        return blocks
+
+    drop_indices: set[int] = set()
+    for idx, blk in enumerate(blocks):
+        if blk.get("type") != "paragraph":
+            continue
+        text = blk.get("text") or ""
+        if not text or "\n" in text:
+            continue
+        prov = blk.get("provenance") or {}
+        pno = prov.get("page_no")
+        bbox = prov.get("bbox")
+        if pno is None or not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            continue
+        area = _bbox_area(bbox)
+        if area <= 0:
+            continue
+        for m_idx, first_line, m_box in multi_by_page.get(int(pno), ()):
+            if m_idx == idx or first_line != text:
+                continue
+            if _intersection_area(bbox, m_box) / area >= min_overlap:
+                drop_indices.add(idx)
+                break
+
+    if not drop_indices:
+        return blocks
+    return [blk for idx, blk in enumerate(blocks) if idx not in drop_indices]

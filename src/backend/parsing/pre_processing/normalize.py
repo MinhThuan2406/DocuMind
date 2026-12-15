@@ -12,6 +12,7 @@ Normalizes heterogeneous document formats into canonical targets:
 from __future__ import annotations
 
 import csv
+import io
 import shutil
 import subprocess
 import tempfile
@@ -127,8 +128,10 @@ def convert_image_to_pdf(input_path: str | Path, output_path: str | Path) -> Pat
     dpi = 150.0
     with Image.open(src) as img:
         raw_dpi = img.info.get("dpi")
-        if isinstance(raw_dpi, (tuple, list)) and raw_dpi and float(raw_dpi[0]) > 0:
-            dpi = float(raw_dpi[0])
+        if isinstance(raw_dpi, (tuple, list)) and raw_dpi:
+            cand_dpi = float(raw_dpi[0])
+            if 50.0 <= cand_dpi <= 1200.0:
+                dpi = cand_dpi
         for frame in ImageSequence.Iterator(img):
             pages.append(_to_rgb_white_bg(frame.copy()))
 
@@ -162,6 +165,7 @@ def convert_txt_to_md(input_path: str | Path, output_path: str | Path) -> Path:
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     text, _ = _read_text_with_fallback(src)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     dst.write_text(text, encoding="utf-8")
     return dst
 
@@ -187,7 +191,7 @@ def convert_delimited_to_xlsx(input_path: str | Path, output_path: str | Path) -
 
     wb = openpyxl.Workbook(write_only=True)
     ws = wb.create_sheet(title=src.stem[:31] or "Sheet1")
-    reader = csv.reader(text.splitlines(), delimiter=delimiter)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     for row in reader:
         ws.append([str(cell) for cell in row])
     wb.save(dst)

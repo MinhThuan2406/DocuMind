@@ -34,8 +34,32 @@ REGISTRY_PATH = OUTPUTS_DIR / "_registry.json"
 INPUTS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
+
+def _recover_interrupted_jobs() -> None:
+    """Mark any jobs left in `processing` state from a prior process/crash as `error`."""
+    with _lock:
+        reg = _load_registry()
+        changed = False
+        now = _now_iso()
+        for rec in reg.values():
+            if rec.get("status") != "processing":
+                continue
+            msg = "Interrupted: backend restarted before job completed."
+            logs = list(rec.get("logs") or [])
+            logs.append({"ts": now, "stage": "error", "action": "interrupted", "message": msg})
+            rec["status"] = "error"
+            rec["stage"] = "error"
+            rec["error"] = msg
+            rec["logs"] = logs
+            rec["finished_at"] = now
+            changed = True
+        if changed:
+            _save_registry(reg)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    _recover_interrupted_jobs()
     threading.Thread(target=warmup_docling, name="docling-warmup", daemon=True).start()
     yield
 

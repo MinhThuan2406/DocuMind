@@ -221,7 +221,8 @@ def promote_footnotes(
 
     def _is_bullet_list_cluster(idx: int) -> bool:
         txt = (blocks[idx].get("text") or "").strip()
-        if not _BULLET_STAR_START_RE.match(txt):
+        marker = _match_tier3_marker(txt)
+        if marker is None or marker[0] not in ("star", "num", "let"):
             return False
         cur_pno = (blocks[idx].get("provenance") or {}).get("page_no")
         for n_idx in (idx - 1, idx + 1):
@@ -232,7 +233,12 @@ def promote_footnotes(
                 nb_pno = (nb.get("provenance") or {}).get("page_no")
                 if cur_pno is not None and nb_pno is not None and cur_pno != nb_pno:
                     continue
-                if _BULLET_STAR_START_RE.match((nb.get("text") or "").strip()):
+                neighbor = _match_tier3_marker((nb.get("text") or "").strip())
+                if neighbor and neighbor[0] == marker[0] and (
+                    marker[0] == "star"
+                    or (marker[0] == "num" and int(neighbor[1][4:]) - int(marker[1][4:]) == n_idx - idx)
+                    or (marker[0] == "let" and ord(neighbor[1][-1]) - ord(marker[1][-1]) == n_idx - idx)
+                ):
                     return True
         return False
 
@@ -275,7 +281,7 @@ def promote_footnotes(
                         or _is_post_table_or_figure(idx, family)
                         or _is_consecutive_footnote(idx)
                     )
-                    if layout_ok and not (family == "star" and _is_bullet_list_cluster(idx)):
+                    if layout_ok and not _is_bullet_list_cluster(idx):
                         blk["type"] = "footnote"
                         payload = blk.setdefault("payload", {})
                         payload["marker"] = marker

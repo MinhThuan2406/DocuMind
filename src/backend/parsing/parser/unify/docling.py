@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,8 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
         c0 = c.get("start_col_offset_idx", 0)
         rs = max(1, int(c.get("row_span", 1) or 1))
         cs = max(1, int(c.get("col_span", 1) or 1))
-        txt = _normalize_text((c.get("text") or "").strip().replace("\n", " "))
+        raw_txt = _normalize_text((c.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").strip())
+        txt = html.escape(raw_txt).replace("\n", "<br/>")
         if 0 <= r0 < max_r and 0 <= c0 < max_c:
             cell_at[(r0, c0)] = c
             for dr in range(rs):
@@ -71,17 +73,18 @@ def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, boo
                 attrs += f' rowspan="{rs}"'
             if cs > 1:
                 attrs += f' colspan="{cs}"'
-            val = _normalize_text((c.get("text") or "").strip().replace("\n", " "))
+            val = grid[r_idx][c_idx]
             parts.append(f"<{tag}{attrs}>{val}</{tag}>")
         html_rows.append(f"<tr>{''.join(parts)}</tr>")
     html_rows.append("</table>")
 
     # Flat Markdown fallback
+    md_grid = [[value.replace("|", r"\|") for value in row] for row in grid]
     md_lines = [
-        "| " + " | ".join(grid[0]) + " |",
+        "| " + " | ".join(md_grid[0]) + " |",
         "| " + " | ".join(["---"] * max_c) + " |",
     ]
-    for row in grid[1:]:
+    for row in md_grid[1:]:
         md_lines.append("| " + " | ".join(row) + " |")
 
     return "".join(html_rows), "\n".join(md_lines), has_merged
