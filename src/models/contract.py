@@ -55,6 +55,7 @@ _WARNING_CODES = (
     "vlm_error",
     "layout_empty",
     "vlm_repetition_truncated",
+    "vlm_separator_recovered",
     "vlm_fallback_used",
     "vlm_text_layer_mismatch",
     "office_render_unavailable",

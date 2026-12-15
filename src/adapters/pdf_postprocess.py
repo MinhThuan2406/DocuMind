@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -131,6 +132,110 @@ def classify_text(elements: list[Element]) -> None:
 def _title_key(text: str) -> str:
     text = unicodedata.normalize("NFKC", text).casefold()
     return "".join(c for c in text if c.isalnum())
+
+
+def recover_margin_text(elements: list[Element], pages: dict[int, dict]) -> None:
+    margins = [
+        e
+        for e in elements
+        if e.type in {"page_header", "page_footer"} and e.bbox and e.text
+    ]
+    if not margins:
+        return
+    header_count = Counter(e.page for e in margins if e.type == "page_header")
+    titled_or_tabular = {
+        e.page for e in elements if e.type in {"title", "section_header", "table"}
+    }
+    keys = Counter(re.sub(r"\d+", "#", _title_key(e.text)) for e in margins)
+    body = defaultdict(list)
+    for e in elements:
+        if e.type not in {"page_header", "page_footer"} and e.text:
+            body[e.page].append(_title_key(e.text))
+    for e in margins:
+        key = _title_key(e.text)
+        if not 4 <= len(key) <= 160 or keys[re.sub(r"\d+", "#", key)] != 1:
+            continue
+        if re.search(r"https?://|www\.|@|\|", e.text, re.IGNORECASE) or any(
+            key in s for s in body[e.page]
+        ):
+            continue
+        page = pages[e.page]
+        w, h = page["width_pt"], page["height_pt"]
+        x, y, right, bottom = e.bbox
+        if e.type == "page_footer":
+            if not (
+                0.5 * h < y < bottom < 0.89 * h
+                and len(key) >= 10
+                and e.text.endswith(("?", "？"))
+            ):
+                continue
+            e.type = "text"
+        else:
+            if not (0.02 * h <= y < bottom <= 0.18 * h and right - x > 0.18 * w):
+                continue
+            numbered = bottom - y > 0.035 * h and re.fullmatch(
+                r"(?:revision|lesson|unit|chapter|section|exercise|example|problem)\s+\d+(?:\.\d+)*",
+                e.text,
+                re.IGNORECASE,
+            )
+            centered = (
+                e.page not in titled_or_tabular
+                and header_count[e.page] == 1
+                and e.metadata.get("source_line_count") == 2
+                and abs(x + right - w) < 0.14 * w
+                and bottom - y >= 0.028 * h
+                and sum(map(len, body[e.page])) <= 100
+                and any(c.isalpha() for c in key)
+            )
+            if not (numbered or centered):
+                continue
+            e.type = "section_header"
+            e.metadata["heading_level"] = 1
+        e.metadata.pop("is_running_furniture", None)
+
+
+def order_numbered_pairs(elements: list[Element]) -> None:
+    def marker(e):
+        if e.type not in {"text", "list_item"} or not e.bbox:
+            return None
+        return re.match(r"^(\d{2})\s+\S", e.text)
+
+    start = 0
+    while start < len(elements):
+        end = start
+        numbers = []
+        while (
+            end < len(elements)
+            and elements[start].page == elements[end].page
+            and (m := marker(elements[end]))
+        ):
+            numbers.append(int(m[1]))
+            end += 1
+        run = elements[start:end]
+        start = max(start + 1, end)
+        if (
+            len(run) < 4
+            or len(run) % 2
+            or sorted(numbers) != list(range(1, len(run) + 1))
+        ):
+            continue
+        half = len(run) // 2
+        if numbers != [*range(1, len(run), 2), *range(2, len(run) + 1, 2)]:
+            continue
+        pairs = list(zip(run[:half], run[half:], strict=True))
+        if any(
+            l.bbox[2] >= r.bbox[0]
+            or abs(l.bbox[1] - r.bbox[1])
+            > 0.5 * min(l.bbox[3] - l.bbox[1], r.bbox[3] - r.bbox[1])
+            for l, r in pairs
+        ):
+            continue
+        if any(
+            max(l.bbox[3], r.bbox[3]) > min(u.bbox[1], v.bbox[1])
+            for (l, r), (u, v) in itertools.pairwise(pairs)
+        ):
+            continue
+        elements[end - len(run) : end] = [e for pair in pairs for e in pair]
 
 
 def _promote_header_titles(elements: list[Element], pages: dict[int, dict]) -> None:

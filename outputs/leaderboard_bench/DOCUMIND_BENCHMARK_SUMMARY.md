@@ -1,12 +1,12 @@
 # DocuMind · Đối chiếu leaderboard
 
-Cập nhật ngày 15/12/2026. Các bảng dùng kết quả chấm lại với cấu hình P1 của PaddleOCR-VL-1.8, bật khôi phục lưới bảng và đối chiếu OTSL với OCR phụ. Các liên kết đến báo cáo DocuMind trỏ tới tệp lưu trên máy local. Vị trí tham chiếu được tính bằng cách thêm điểm local vào bảng của từng dự án và sắp xếp theo Overall giảm dần. DocuMind chưa có thứ hạng chính thức trên các bảng này.
+Cập nhật ngày 15/12/2026. Các bảng dùng kết quả chấm lại 7,371 tài liệu với cấu hình P2 của PaddleOCR-VL-1.8 và scorer chính thức của từng benchmark. Các liên kết đến báo cáo DocuMind trỏ tới tệp lưu trên máy local. Vị trí tham chiếu được tính bằng cách thêm điểm local vào bảng của từng dự án và sắp xếp theo Overall giảm dần. DocuMind chưa có thứ hạng chính thức trên các bảng này.
 
 Các bảng dưới đây trích ba vị trí đầu và tối đa hai vị trí liền kề mỗi phía của DocuMind. Điểm càng cao càng tốt, ngoại trừ các cột có dấu ↓.
 
 ## OmniDocBench v1.6_full
 
-**96.75 · Vị trí tham chiếu 7/44** theo [leaderboard của dự án](https://github.com/opendatalab/OmniDocBench#end-to-end-evaluation). [DocuMind](p1local/full/omni/scores/omni/results/dm82d0d17b8c2b_quick_match_run_summary.json) dùng PP-DocLayoutV4 và PaddleOCR-VL-1.8 trên 1,651 trang, thấp hơn 0.68 điểm so với PaddleOCR-VL-1.8 do nhóm phát triển công bố.
+**96.91 · Đồng hạng tham chiếu 6/44** theo [leaderboard của dự án](https://github.com/opendatalab/OmniDocBench#end-to-end-evaluation). [DocuMind](p2local/final/omni/scores/omni/results/dm5041d025dddb_quick_match_run_summary.json) dùng PP-DocLayoutV4 và PaddleOCR-VL-1.8 trên 1,651 trang, thấp hơn 0.52 điểm so với PaddleOCR-VL-1.8 do nhóm phát triển công bố. Điểm DocuMind là 96.9069. Khi làm tròn đến hai chữ số thập phân theo leaderboard, DocuMind và TeleOCR cùng đạt 96.91.
 
 | Vị trí | Hệ thống | Overall ↑ | Text Edit ↓ | Formula CDM | Table TEDS | Reading Order Edit ↓ |
 |---:|---|---:|---:|---:|---:|---:|
@@ -15,13 +15,13 @@ Các bảng dưới đây trích ba vị trí đầu và tối đa hai vị trí
 | 3 | Sangfor-OCR | 97.12 | 0.02880 | 98.59 | 95.65 | 0.11740 |
 | 5 | OXR-1.0 | 97.03 | 0.02440 | 96.93 | 96.61 | 0.12160 |
 | 6 | TeleOCR | 96.91 | 0.02670 | 96.59 | 96.82 | 0.11840 |
-| **7** | **DocuMind** | **96.75** | **0.03406** | **98.03** | **95.62** | **0.12455** |
+| **6** | **DocuMind** | **96.91** | **0.03168** | **98.13** | **95.76** | **0.12092** |
 | 8 | OvisOCR3 | 96.69 | 0.02585 | 97.66 | 94.99 | 0.11329 |
 | 9 | OvisOCR2 | 96.47 | 0.02650 | 97.49 | 94.58 | 0.11200 |
 
 ## olmOCR-Bench
 
-**82.8 · Vị trí tham chiếu 2/10** theo [leaderboard của dự án](https://github.com/allenai/olmocr#benchmark). [DocuMind](p1local/final/olm/scores/olm/score.log) đạt 82.8% trên 1,403 PDF và 8,413 bài kiểm tra. Khoảng tin cậy 95% là 81.8–83.7%. Các cột điểm tính theo %.
+**82.8 · Vị trí tham chiếu 2/10** theo [leaderboard của dự án](https://github.com/allenai/olmocr#benchmark). [DocuMind](p2local/final/olm/scores/olm/score.log) đạt 82.8% trên 1,403 PDF và 8,413 bài kiểm tra. Khoảng tin cậy 95% là 81.9–83.7%. Các cột điểm tính theo %.
 
 | Vị trí | Hệ thống | Overall ↑ | arXiv | Toán scan cũ | Bảng | Scan cũ | Đầu/cuối trang | Nhiều cột | Chữ nhỏ | Base |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -32,7 +32,7 @@ Các bảng dưới đây trích ba vị trí đầu và tối đa hai vị trí
 
 ## ParseBench v2
 
-**79.11 · Vị trí tham chiếu 19/68** theo [leaderboard của dự án](https://github.com/run-llama/ParseBench/blob/main/leaderboard-v2.csv). [DocuMind](p1local/full/parse/scores/parse/results/_next_score.json) được chấm trên 4,317 tài liệu thuộc 13 nhóm. Chỉ nhóm [Charts](p1local/full/parse/scores/parse/results/charts/_evaluation_report.md) dùng thêm Claude Haiku 5.5 qua OpenRouter.
+**79.11 · Vị trí tham chiếu 19/68** theo [leaderboard của dự án](https://github.com/run-llama/ParseBench/blob/main/leaderboard-v2.csv). [DocuMind](p2local/final/parse/scores/parse/results/_next_score.json) được chấm trên 4,317 tài liệu thuộc 13 nhóm. Chỉ nhóm [Charts](p2local/final/parse/scores/parse/results/charts/_evaluation_report.md) dùng lại kết quả Claude Haiku 5.5 đã lưu từ OpenRouter.
 
 | Vị trí | Hệ thống | Overall ↑ | Text | Formatting | Tables | Charts | Visual Grounding | Forms |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|

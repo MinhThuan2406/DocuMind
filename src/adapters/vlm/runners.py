@@ -39,6 +39,7 @@ from src.adapters.vlm.base import (
     is_uniform_image,
     pixel_crop,
     plan_page_correction,
+    recover_separator_text,
     repeat_start,
     repetition_detected,
     to_points,
@@ -283,6 +284,7 @@ class BaseVlmRunner(ABC):
 
         penalties: tuple[float | None, ...] = (initial, *decoding.retry_penalties)
         completed = Completion("")
+        first = None
         formula_loop = None
         index = 0
         while index < len(penalties):
@@ -321,8 +323,21 @@ class BaseVlmRunner(ABC):
             ):
                 max_tokens = token_cap
                 continue
+            if first is None:
+                first = completed
             index += 1
 
+        if self.profile.media.recover_separators and index >= 2 and first is not None:
+            recovered = recover_separator_text(label, first, completed)
+            if recovered:
+                return VlmBlock(
+                    label,
+                    points,
+                    recovered,
+                    0.80,
+                    warnings=("vlm_separator_recovered",),
+                    merge_prev=layout.merge_prev,
+                )
         warnings: list[str] = []
         vertical = (preflight is not None and preflight.vertical_text_risk) or (
             layout.angle % 180 == 0

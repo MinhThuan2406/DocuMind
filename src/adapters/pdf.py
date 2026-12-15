@@ -40,6 +40,8 @@ from src.adapters.pdf_postprocess import (
     merge_paragraphs,
     nearby_labels,
     order_elements,
+    order_numbered_pairs,
+    recover_margin_text,
     tag_furniture,
 )
 from src.adapters.routing import (
@@ -66,6 +68,7 @@ from src.adapters.vlm_content import (
     _MATH,
     format_chart_table,
     has_unmapped_glyph,
+    math_steps,
     normalize_text,
     parse_latex,
     parse_table,
@@ -130,6 +133,7 @@ _DIRECT = {
 }
 _CROSSCHECK_TYPES = {"text", "section_header", "title", "list_item", "caption"}
 _WARNING_MESSAGES = {
+    "vlm_separator_recovered": "Preserved text after decorative separators confirmed across retries.",
     "formula_parse_empty": "Formula was empty or contained unbalanced braces.",
     "formula_recovered": "Repaired a stray brace or retained complete rows of a truncated formula. Verify against the source.",
     "low_confidence": "Element confidence is below 0.70.",
@@ -644,6 +648,12 @@ class PdfAdapter(BaseDocumentAdapter):
                     page_stack.close()
                     raise
 
+            media = (
+                self.runner.profile.media
+                if isinstance(self.runner, BaseVlmRunner)
+                else None
+            )
+
             def finalize_page(item: _PreparedPage, blocks: list[VlmBlock]) -> None:
                 unit, page, size = item.unit, item.page, item.size
                 page_elements = []
@@ -651,6 +661,18 @@ class PdfAdapter(BaseDocumentAdapter):
                 page_diagrams = []
                 page_flags = []
                 body: list[tuple[str, float, float]] = []
+                steps = {}
+                if media and media.preserve_math_steps:
+                    steps = {
+                        id(b): lines
+                        for b in blocks
+                        if b.label == "text"
+                        and not b.angle
+                        and not b.warnings
+                        and (lines := math_steps(b.text))
+                    }
+                    if len(steps) > 6:
+                        steps.clear()
                 for block in blocks:
                     failure = next(
                         (
@@ -698,6 +720,16 @@ class PdfAdapter(BaseDocumentAdapter):
                     element, flags = _make_element(
                         block, ref, _words_in(box, item.words), page_tables
                     )
+                    if id(block) in steps and element.text == normalize_text(
+                        block.text
+                    ):
+                        element.text = steps[id(block)]
+                    if block.label == "content" and "vlm_separator_recovered" in flags:
+                        element.text = "\n\n".join(
+                            normalize_text(line)
+                            for line in block.text.splitlines()
+                            if line.strip()
+                        )
                     page_elements.append(element)
                     if flags:
                         page_flags.append((element, flags))
@@ -943,6 +975,8 @@ class PdfAdapter(BaseDocumentAdapter):
                 page_data.update(page_info.get(page_data["number"], {}))
             all_pages = {page["number"]: page for page in metadata["pages"]}
             classify_text(elements)
+            if media and media.recover_margin_text:
+                recover_margin_text(elements, all_pages)
             tag_furniture(elements, all_pages)
             for figure in elements:
                 if (
@@ -956,6 +990,8 @@ class PdfAdapter(BaseDocumentAdapter):
                 elements, {id(element) for element, _ in warnings}
             )
             elements = merge_formula_numbers(elements)
+            if media and media.order_numbered_pairs:
+                order_numbered_pairs(elements)
             elements = absorb_table_figures(elements, tables)
             elements = filter_figure_noise(elements, all_pages)
             live_ids = {id(element) for element in elements}

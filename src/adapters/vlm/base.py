@@ -185,6 +185,43 @@ def repeat_start(text: str, *, table: bool = False) -> int | None:
     return None
 
 
+def recover_separator_text(
+    label: str, first: Completion, last: Completion
+) -> str | None:
+    if (
+        label not in {"algorithm", "content"}
+        or first.finish_reason != "stop"
+        or last.finish_reason != "stop"
+    ):
+        return None
+    start = repeat_start(last.text)
+    if start is None:
+        return None
+    if label == "algorithm":
+        if first.text != last.text:
+            return None
+        rule = r"(?m)^[ \t]*\*{12,}[ \t]*$"
+        restored = last.text
+    else:
+        rule = r"\.{4,}"
+        restored = re.sub(rule, " ... ", last.text)
+        if restored.count(" ... ") < 3:
+            return None
+        if (
+            re.sub(rule, " ", first.text).split()
+            != re.sub(rule, " ", last.text).split()
+        ):
+            return None
+    if not any(m.start() <= start < m.end() for m in re.finditer(rule, last.text)):
+        return None
+    remainder = re.sub(rule, " ", last.text[start:])
+    if not re.search(r"\w{3}", remainder) or repetition_detected(
+        re.sub(rule, " ", last.text)
+    ):
+        return None
+    return restored.strip()
+
+
 def repetition_detected(
     text: str, finish_reason: str | None = None, *, table: bool = False
 ) -> bool:

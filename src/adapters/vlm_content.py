@@ -82,6 +82,47 @@ def normalize_text(text: str, *, code: bool = False) -> str:
     return "".join(parts).strip()
 
 
+def math_steps(text: str) -> str | None:
+    if "\n" not in text or r"\textcircled" in text or text.count(r"\(") < 2:
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if any(line.startswith((r"\(^", r"\(\underline{\text{")) for line in lines):
+        return None
+    if any(re.search(r"\\\)\s+(?:\d+\s+){2,}\d+", line) for line in lines):
+        return None
+    options = re.findall(r"(?m)^[ \t]*[(（]([A-Da-d])[)）]", text)
+    if len(options) < 2 and sum(line.startswith(r"\(") for line in lines) < 2:
+        return None
+    if options and "".join(options).upper() not in "ABCD":
+        return None
+    prefixes = [
+        line.split(r"\(", 1)[0].strip() for line in lines if not line.startswith(r"\(")
+    ]
+    repeated = [p for p in prefixes if len(p) >= 3]
+    if len(repeated) != len(set(repeated)):
+        return None
+    for line in lines:
+        if (
+            any(
+                line.count(left) != line.count(right)
+                for left, right in (
+                    (r"\(", r"\)"),
+                    (r"\[", r"\]"),
+                    (r"\begin{", r"\end{"),
+                    ("{", "}"),
+                )
+            )
+            or line.count("$") % 2
+        ):
+            return None
+    result = "\n\n".join(normalize_text(line) for line in lines)
+    return (
+        result
+        if re.sub(r"\s+", "", result) == re.sub(r"\s+", "", normalize_text(text))
+        else None
+    )
+
+
 def normalize_list(text: str) -> str:
     bullet = re.match(r"^[•●・▪◦‣-]\s*", text)
     if bullet:
@@ -90,7 +131,10 @@ def normalize_list(text: str) -> str:
 
 
 def join_text(left: str, right: str) -> str:
-    return normalize_text(f"{left}\n{right}")
+    prefix, _, last = left.rpartition("\n\n")
+    first, _, suffix = right.partition("\n\n")
+    joined = normalize_text(f"{last}\n{first}")
+    return "\n\n".join(filter(None, (prefix, joined, suffix)))
 
 
 def repair_latex(text: str) -> str:

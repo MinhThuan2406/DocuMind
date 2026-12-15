@@ -60,6 +60,11 @@ media:
   recover_table_text: true
   recover_table_grid: true
   reconcile_table_ocr: true
+  preserve_math_steps: true
+  detect_table_borders: true
+  recover_separators: true
+  recover_margin_text: true
+  order_numbered_pairs: true
   rectify_pages: true
   image_format: jpeg
 

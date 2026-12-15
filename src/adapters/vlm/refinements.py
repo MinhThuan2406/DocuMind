@@ -74,7 +74,7 @@ def _reconcile(rows: list[list[str]], auxiliary: str) -> bool:
     return False
 
 
-def _rules(gray, count: int) -> list[float]:
+def _rules(gray, count: int, detect_borders: bool = False) -> list[float]:
     import cv2
     import numpy as np
 
@@ -93,6 +93,14 @@ def _rules(gray, count: int) -> list[float]:
         strength = np.partition(band, thickness - 1, axis=0)[:thickness].mean()
         candidates.append((strength, y / h))
         profile[max(0, y - radius * 2) : y + radius * 2 + 1] = 255
+    if detect_borders:
+        top = [c for c in candidates if c[1] < 0.05 and c[0] <= 190]
+        bottom = [c for c in candidates if c[1] > 0.95 and c[0] <= 190]
+        if not top or not bottom:
+            return []
+        candidates = [(0, min(top)[1]), (0, min(bottom)[1])] + [
+            c for c in candidates if 0.05 <= c[1] <= 0.95
+        ]
     candidates.sort()
     if len(candidates) < count or candidates[count - 1][0] > 185:
         return []
@@ -102,7 +110,7 @@ def _rules(gray, count: int) -> list[float]:
     return positions if positions[0] < 0.05 and positions[-1] > 0.95 else []
 
 
-def _grid(rows: list[list[str]], gray) -> list[list[str]]:
+def _grid(rows: list[list[str]], gray, detect_borders: bool) -> list[list[str]]:
     body = rows[1:]
     if len(body) < 4 or len(rows[0]) < 3:
         return rows
@@ -117,9 +125,9 @@ def _grid(rows: list[list[str]], gray) -> list[list[str]]:
             for col in range(len(rows[0]))
         ):
             continue
-        if not _rules(gray.T, len(rows[0]) + 1):
+        if not _rules(gray.T, len(rows[0]) + 1, detect_borders):
             return rows
-        lines = _rules(gray, len(groups) + 2)
+        lines = _rules(gray, len(groups) + 2, detect_borders)
         if not lines or not 0.05 < lines[1] < 0.30:
             continue
         stride = (lines[-1] - lines[1]) / len(groups)
@@ -181,7 +189,9 @@ def _span(rows: list[list[str]], gray) -> str | None:
     return _encode(rows, gap) if gap else None
 
 
-def table_text(text: str, auxiliary: str, crop=None) -> str:
+def table_text(
+    text: str, auxiliary: str, crop=None, *, detect_borders: bool = False
+) -> str:
     rows = _rows(text)
     if not rows:
         return text
@@ -194,7 +204,7 @@ def table_text(text: str, auxiliary: str, crop=None) -> str:
     gray = crop()
     if min(gray.shape) < 160:
         return text
-    return _span(rows, gray) or _encode(_grid(rows, gray))
+    return _span(rows, gray) or _encode(_grid(rows, gray, detect_borders))
 
 
 def _inline(block: VlmBlock, blocks: list[VlmBlock]) -> VlmBlock:
@@ -273,6 +283,7 @@ def refine_page(
                     block.text,
                     auxiliary.get(block.bbox, ""),
                     crop if media.recover_table_grid else None,
+                    detect_borders=media.detect_table_borders,
                 )
                 block = replace(block, text=text)
             elif (

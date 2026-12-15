@@ -67,6 +67,11 @@ class MediaConfig(BaseModel):
     reconcile_table_ocr: bool = False
     inline_math: bool = False
     refine_order: bool = False
+    preserve_math_steps: bool = False
+    detect_table_borders: bool = False
+    recover_separators: bool = False
+    recover_margin_text: bool = False
+    order_numbered_pairs: bool = False
     recognize_charts: bool = True
     rectify_pages: bool = False
     skip_uniform_crops: bool = False
