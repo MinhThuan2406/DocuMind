@@ -35,6 +35,9 @@ const MemoBlockCard = memo(function MemoBlockCard({
   const btype = block.type.toLowerCase();
   const isFootnote = btype === "footnote";
   const isCaption = btype === "caption";
+  const isComment = btype === "comment";
+  const isNote = btype === "note";
+  const isResolvedComment = isComment && Boolean(block.payload?.resolved);
   const footnoteMarker =
     isFootnote && typeof block.payload?.marker === "string"
       ? block.payload.marker
@@ -59,8 +62,15 @@ const MemoBlockCard = memo(function MemoBlockCard({
             <span className="rounded bg-[#e2e8f0] px-1.5 py-0.5 text-[9px] font-semibold text-[#475569]">
               footnote
             </span>
+          ) : isNote ? (
+            <span>speaker note</span>
           ) : (
             <span>{block.type}</span>
+          )}
+          {isResolvedComment && (
+            <span className="rounded bg-[#f1f5f9] px-1 py-0.2 text-[9px] font-medium normal-case text-[#555555]">
+              resolved
+            </span>
           )}
           {footnoteMarker && (
             <span className="rounded bg-white px-1 py-0.5 font-mono text-[9px] font-medium normal-case text-[#475569] ring-1 ring-[#cbd5e1]">
@@ -70,7 +80,7 @@ const MemoBlockCard = memo(function MemoBlockCard({
           {pageNo ? <span>· p.{pageNo}</span> : null}
           {isExcluded && (
             <span className="rounded bg-[#e7e7e7] px-1 py-0.2 text-[9px] font-medium normal-case text-[#555555]">
-              excluded from MD
+              excluded
             </span>
           )}
         </span>
@@ -147,6 +157,74 @@ function getExt(filename?: string | null): string {
   return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "file";
 }
 
+function formatDocDate(doc: DocumentRecord): string | null {
+  const raw = doc.created_at ?? doc.finished_at ?? doc.logs?.[0]?.ts;
+  if (!raw) return null;
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return null;
+  const dd = String(dt.getDate()).padStart(2, "0");
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  return `${dd}/${mm}/${dt.getFullYear()}`;
+}
+
+const JSON_LINE_HEIGHT = 18;
+const JSON_OVERSCAN = 25;
+
+const VirtualJsonViewer = memo(function VirtualJsonViewer({
+  lines,
+}: {
+  lines: string[];
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(640);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    setScrollTop(0);
+    setViewportHeight(el.clientHeight || 640);
+  }, [lines]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const totalCount = lines.length;
+  const startIdx = Math.max(0, Math.floor(scrollTop / JSON_LINE_HEIGHT) - JSON_OVERSCAN);
+  const visibleCount = Math.ceil(viewportHeight / JSON_LINE_HEIGHT) + JSON_OVERSCAN * 2;
+  const endIdx = Math.min(totalCount, startIdx + visibleCount);
+  const topPad = startIdx * JSON_LINE_HEIGHT;
+  const bottomPad = Math.max(0, (totalCount - endIdx) * JSON_LINE_HEIGHT);
+
+  return (
+    <div
+      ref={containerRef}
+      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      className="max-h-[75vh] overflow-auto rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] text-[#171717]"
+    >
+      <div style={{ paddingTop: topPad, paddingBottom: bottomPad }}>
+        {lines.slice(startIdx, endIdx).map((line, i) => (
+          <div
+            key={startIdx + i}
+            style={{ height: JSON_LINE_HEIGHT, lineHeight: `${JSON_LINE_HEIGHT}px` }}
+            className="whitespace-pre"
+          >
+            {line || " "}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+});
+
 export function ParsingReviewView({
   documents,
   selectedDocId,
@@ -160,7 +238,7 @@ export function ParsingReviewView({
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>("markdown");
   const [mdMode, setMdMode] = useState<MarkdownMode>("preview");
-  const [mdView, setMdView] = useState<MarkdownView>("full");
+  const [mdView, setMdView] = useState<MarkdownView>("blocks");
   const [fullMdCache, setFullMdCache] = useState<{
     docId: string;
     preview?: string;
@@ -178,7 +256,7 @@ export function ParsingReviewView({
       rightPanelRef.current?.resize("40%");
     }
   }, [rightPanelRef]);
-  const [showExcluded, setShowExcluded] = useState(false);
+  const [showExcluded, setShowExcluded] = useState(true);
   const [activePage, setActivePage] = useState(1);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
   const [pdfJumpRequest, setPdfJumpRequest] = useState<{
@@ -224,7 +302,7 @@ export function ParsingReviewView({
     setHighlightedBlockId(null);
     setPdfJumpRequest(null);
     setMdMode("preview");
-    setMdView("full");
+    setMdView("blocks");
 
     const cached = payloadCacheRef.current[effectiveDocId];
     if (cached) {
@@ -313,6 +391,11 @@ export function ParsingReviewView({
       return content.trim().length > 0;
     });
   }, [payload, mdMode, showExcluded]);
+
+  const includedBlocks = useMemo(
+    () => visibleBlocks.filter((b) => b.include_in_markdown !== false),
+    [visibleBlocks],
+  );
 
   const diagramBlocks = useMemo(() => {
     if (!payload?.blocks) return [];
@@ -450,17 +533,16 @@ export function ParsingReviewView({
     window.setTimeout(() => setCopiedMd(false), 1500);
   };
 
-  const filteredJsonText = useMemo(() => {
-    if (!payload) return "";
-    const raw = JSON.stringify(payload, null, 2);
-    if (!jsonSearch.trim()) return raw;
+  const rawJsonLines = useMemo(() => {
+    if (!payload) return [];
+    return JSON.stringify(payload, null, 2).split("\n");
+  }, [payload]);
+
+  const filteredJsonLines = useMemo(() => {
+    if (!jsonSearch.trim()) return rawJsonLines;
     const q = jsonSearch.toLowerCase();
-    return raw
-      .split("\n")
-      .filter((line) => line.toLowerCase().includes(q))
-      .slice(0, 400)
-      .join("\n");
-  }, [payload, jsonSearch]);
+    return rawJsonLines.filter((line) => line.toLowerCase().includes(q));
+  }, [rawJsonLines, jsonSearch]);
 
   return (
     <div className="relative flex h-full w-full overflow-hidden pl-9">
@@ -538,6 +620,7 @@ export function ParsingReviewView({
             <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
               {filteredDocs.map((doc) => {
                 const selected = doc.doc_id === effectiveDocId;
+                const dateLabel = formatDocDate(doc);
                 return (
                   <button
                     key={doc.doc_id}
@@ -554,9 +637,16 @@ export function ParsingReviewView({
                         status={doc.status === "processing" ? doc.stage : doc.status}
                         compact
                       />
-                      <span className="rounded bg-[#f7f7f8] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#777777]">
-                        {getExt(doc.filename)}
-                      </span>
+                      <div className="flex items-center gap-1">
+                        {dateLabel && (
+                          <span className="text-[10px] tabular-nums text-[#777777]">
+                            {dateLabel}
+                          </span>
+                        )}
+                        <span className="rounded bg-[#f7f7f8] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#777777]">
+                          {getExt(doc.filename)}
+                        </span>
+                      </div>
                     </div>
                     <p
                       title={doc.filename}
@@ -663,7 +753,7 @@ export function ParsingReviewView({
                 </div>
 
                 {activeTab === "markdown" && payload && (
-                  <div className="flex w-full items-center gap-1.5">
+                  <div className="flex h-7 w-full items-center gap-1.5">
                     <div className="grid flex-[2] grid-cols-2 rounded-md border border-[#e7e7e7] bg-[#f7f7f8] p-0.5 text-xs">
                       {(["preview", "index"] as const).map((m) => (
                         <button
@@ -704,21 +794,24 @@ export function ParsingReviewView({
                       ))}
                     </div>
 
-                    {mdView !== "blocks" && (
-                      <button
-                        type="button"
-                        onClick={handleCopyMarkdown}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
-                        title="Copy full Markdown"
-                      >
-                        <Copy className="h-3 w-3" />
-                        <span>{copiedMd ? "Copied" : "Copy"}</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={handleCopyMarkdown}
+                      disabled={mdView !== "raw"}
+                      tabIndex={mdView !== "raw" ? -1 : 0}
+                      aria-hidden={mdView !== "raw"}
+                      className={`inline-flex min-w-[74px] shrink-0 items-center justify-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8] ${
+                        mdView !== "raw" ? "invisible pointer-events-none" : ""
+                      }`}
+                      title="Copy full Markdown"
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>{copiedMd ? "Copied" : "Copy"}</span>
+                    </button>
                   </div>
                 )}
                 {activeTab === "json" && payload && (
-                  <div className="flex w-full items-center gap-1.5">
+                  <div className="flex h-7 w-full items-center gap-1.5">
                     <input
                       type="text"
                       value={jsonSearch}
@@ -733,7 +826,7 @@ export function ParsingReviewView({
                           JSON.stringify(payload, null, 2),
                         )
                       }
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
+                      className="inline-flex min-w-[74px] shrink-0 items-center justify-center gap-1 rounded-md border border-[#e7e7e7] bg-white px-2.5 py-1 text-xs font-medium text-[#171717] hover:bg-[#f7f7f8]"
                     >
                       <Copy className="h-3 w-3" />
                       <span>Copy</span>
@@ -749,96 +842,90 @@ export function ParsingReviewView({
                 <p className="text-xs text-[#777777]">
                   Waiting for parsed document payload...
                 </p>
-              ) : activeTab === "markdown" ? (
+              ) : (
                 <>
-                  <div
-                    className={
-                      mdView === "full"
-                        ? "space-y-1 rounded-lg border border-[#e7e7e7] bg-white p-3 text-xs"
-                        : "hidden"
-                    }
-                  >
-                    {visibleBlocks.map((block) => {
-                      const mdText =
-                        block.include_in_markdown === false
-                          ? (block.text ?? "")
-                          : (block.markdown?.[mdMode] ?? block.text ?? "");
-                      return (
-                        <MemoRenderedBlock
-                          key={block.id}
-                          block={block}
-                          mdText={mdText}
-                          isSelected={block.id === highlightedBlockId}
-                          linkable={hasLinkableProvenance && block.provenance?.page_no != null}
-                          onClick={handleClickBlock}
-                        />
-                      );
-                    })}
-                  </div>
-                  <pre
-                    className={
-                      mdView === "raw"
-                        ? "max-h-[75vh] space-y-2 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] leading-relaxed text-[#171717]"
-                        : "hidden"
-                    }
-                  >
-                    {visibleBlocks.map((block) => {
-                      const mdText =
-                        block.include_in_markdown === false
-                          ? (block.text ?? "")
-                          : (block.markdown?.[mdMode] ?? block.text ?? "");
-                      return (
-                        <MemoRawBlock
-                          key={block.id}
-                          block={block}
-                          mdText={mdText}
-                          isSelected={block.id === highlightedBlockId}
-                          linkable={hasLinkableProvenance && block.provenance?.page_no != null}
-                          onClick={handleClickBlock}
-                        />
-                      );
-                    })}
-                  </pre>
-                  <div className={mdView === "blocks" ? "space-y-2" : "hidden"}>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#777777]">
-                      <span>
-                        Click any block to jump to its source region ({visibleBlocks.length} blocks).
-                      </span>
-                      {excludedCount > 0 && (
-                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#777777] hover:text-[#171717]">
-                          <input
-                            type="checkbox"
-                            checked={showExcluded}
-                            onChange={(e) => setShowExcluded(e.target.checked)}
-                            className="h-3 w-3 rounded accent-[#7b35d8]"
+                  <div className={activeTab === "markdown" ? "" : "hidden"}>
+                    <div
+                      className={
+                        mdView === "full"
+                          ? "space-y-1 rounded-lg border border-[#e7e7e7] bg-white p-3 text-xs"
+                          : "hidden"
+                      }
+                    >
+                      {includedBlocks.map((block) => {
+                        const mdText = block.markdown?.[mdMode] ?? block.text ?? "";
+                        return (
+                          <MemoRenderedBlock
+                            key={block.id}
+                            block={block}
+                            mdText={mdText}
+                            isSelected={block.id === highlightedBlockId}
+                            linkable={hasLinkableProvenance && block.provenance?.page_no != null}
+                            onClick={handleClickBlock}
                           />
-                          <span>Show header/footer ({excludedCount})</span>
-                        </label>
-                      )}
+                        );
+                      })}
                     </div>
-                    {visibleBlocks.map((block) => {
-                      const isExcluded = block.include_in_markdown === false;
-                      const mdText = isExcluded
-                        ? (block.text ?? "")
-                        : (block.markdown?.[mdMode] ?? block.text ?? "");
-                      return (
-                        <MemoBlockCard
-                          key={block.id}
-                          block={block}
-                          mdText={mdText}
-                          isSelected={block.id === highlightedBlockId}
-                          linkable={hasLinkableProvenance && block.provenance?.page_no != null}
-                          onClick={handleClickBlock}
-                        />
-                      );
-                    })}
+                    <pre
+                      className={
+                        mdView === "raw"
+                          ? "max-h-[75vh] space-y-2 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] leading-relaxed text-[#171717]"
+                          : "hidden"
+                      }
+                    >
+                      {includedBlocks.map((block) => {
+                        const mdText = block.markdown?.[mdMode] ?? block.text ?? "";
+                        return (
+                          <MemoRawBlock
+                            key={block.id}
+                            block={block}
+                            mdText={mdText}
+                            isSelected={block.id === highlightedBlockId}
+                            linkable={hasLinkableProvenance && block.provenance?.page_no != null}
+                            onClick={handleClickBlock}
+                          />
+                        );
+                      })}
+                    </pre>
+                    <div className={mdView === "blocks" ? "space-y-2" : "hidden"}>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#777777]">
+                        <span className="tabular-nums">{visibleBlocks.length} blocks</span>
+                        {excludedCount > 0 && (
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#777777] hover:text-[#171717]">
+                            <input
+                              type="checkbox"
+                              checked={showExcluded}
+                              onChange={(e) => setShowExcluded(e.target.checked)}
+                              className="h-3 w-3 rounded accent-[#7b35d8]"
+                            />
+                            <span>Show header/footer</span>
+                          </label>
+                        )}
+                      </div>
+                      {visibleBlocks.map((block) => {
+                        const isExcluded = block.include_in_markdown === false;
+                        const rawMd = isExcluded
+                          ? (block.text ?? "")
+                          : (block.markdown?.[mdMode] ?? block.text ?? "");
+                        const mdText =
+                          block.type === "comment" || block.type === "note" || block.type === "footnote"
+                            ? rawMd.replace(/^>\s?/gm, "")
+                            : rawMd;
+                        return (
+                          <MemoBlockCard
+                            key={block.id}
+                            block={block}
+                            mdText={mdText}
+                            isSelected={block.id === highlightedBlockId}
+                            linkable={hasLinkableProvenance && block.provenance?.page_no != null}
+                            onClick={handleClickBlock}
+                          />
+                        );
+                      })}
+                    </div>
                   </div>
-                </>
-              ) : activeTab === "json" ? (
-                <pre className="max-h-[75vh] overflow-auto rounded-lg border border-[#e7e7e7] bg-[#f7f7f8] p-3 font-mono text-[11px] leading-relaxed text-[#171717]">
-                  {filteredJsonText}
-                </pre>
-              ) : activeTab === "diagrams" ? (
+                  {activeTab === "json" && <VirtualJsonViewer lines={filteredJsonLines} />}
+                  {activeTab === "diagrams" && (
                 <div className="space-y-2.5">
                   {diagramBlocks.length === 0 ? (
                     <p className="text-xs text-[#777777]">
@@ -883,9 +970,10 @@ export function ParsingReviewView({
                       })}
                     </>
                   )}
-                </div>
-              ) : (
-                <div className="space-y-2.5">
+                    </div>
+                  )}
+                  {activeTab === "assets" && (
+                    <div className="space-y-2.5">
                   {imageAssets.length === 0 ? (
                     <p className="text-xs text-[#777777]">
                       No images extracted for this document.
@@ -933,7 +1021,9 @@ export function ParsingReviewView({
                       </div>
                     </>
                   )}
-                </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>

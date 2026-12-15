@@ -24,6 +24,32 @@ interface UploadViewProps {
 const ACCEPTED =
   ".pdf,.docx,.pptx,.xlsx,.doc,.ppt,.xls,.odt,.odp,.ods,.rtf,.csv,.tsv,.txt,.md,.html,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff";
 
+function formatDocDate(doc: DocumentRecord): string {
+  const raw = doc.created_at ?? doc.finished_at ?? doc.logs?.[0]?.ts;
+  if (!raw) return "Unknown date";
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return "Unknown date";
+  const dd = String(dt.getDate()).padStart(2, "0");
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  return `${dd}/${mm}/${dt.getFullYear()}`;
+}
+
+function groupDocumentsByDate(
+  documents: DocumentRecord[],
+): Array<{ dateLabel: string; docs: DocumentRecord[] }> {
+  const groups: Array<{ dateLabel: string; docs: DocumentRecord[] }> = [];
+  for (const doc of documents) {
+    const dateLabel = formatDocDate(doc);
+    const last = groups[groups.length - 1];
+    if (last && last.dateLabel === dateLabel) {
+      last.docs.push(doc);
+    } else {
+      groups.push({ dateLabel, docs: [doc] });
+    }
+  }
+  return groups;
+}
+
 function StageStepper({ doc }: { doc: DocumentRecord }) {
   const stages = ["pre", "core", "post", "done"] as const;
   const idx = stages.indexOf(doc.stage as (typeof stages)[number]);
@@ -68,7 +94,7 @@ export function UploadView({
 }: UploadViewProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [doEnrich, setDoEnrich] = useState(false);
+  const [doEnrich, setDoEnrich] = useState(true);
   const [dragOver, setDragOver] = useState(false);
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -207,8 +233,18 @@ export function UploadView({
               No documents yet.
             </div>
           ) : (
-            <div className="divide-y divide-[#e7e7e7]">
-              {documents.map((doc) => {
+            <div className="space-y-3 bg-[#f7f7f8]/60 p-3">
+              {groupDocumentsByDate(documents).map(({ dateLabel, docs }) => (
+                <div
+                  key={dateLabel}
+                  className="overflow-hidden rounded-lg border border-[#e7e7e7] bg-white"
+                >
+                  <div className="flex items-center justify-between border-b border-[#e7e7e7] bg-[#f7f7f8]/80 px-4 py-1.5 text-[11px] font-semibold tracking-wide text-[#555555]">
+                    <span className="tabular-nums">{dateLabel}</span>
+                    <span className="font-normal text-[#777777]">{docs.length}</span>
+                  </div>
+                  <div className="divide-y divide-[#e7e7e7]">
+                    {docs.map((doc) => {
                 const logs = doc.logs ?? [];
                 const redFlags = doc.red_flags ?? [];
                 const lastLog = logs[logs.length - 1];
@@ -401,6 +437,9 @@ export function UploadView({
                   </div>
                 );
               })}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </div>
