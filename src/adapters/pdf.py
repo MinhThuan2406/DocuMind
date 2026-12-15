@@ -69,6 +69,7 @@ from src.adapters.vlm_content import (
     normalize_text,
     parse_latex,
     parse_table,
+    recover_latex,
 )
 from src.models import (
     Diagram,
@@ -130,6 +131,7 @@ _DIRECT = {
 _CROSSCHECK_TYPES = {"text", "section_header", "title", "list_item", "caption"}
 _WARNING_MESSAGES = {
     "formula_parse_empty": "Formula was empty or contained unbalanced braces.",
+    "formula_recovered": "Repaired a stray brace or retained complete rows of a truncated formula. Verify against the source.",
     "low_confidence": "Element confidence is below 0.70.",
     "table_parse_empty": "VLM output did not contain a nonempty table grid.",
     "unmapped_glyph_pua": "Content contains a private-use glyph or unresolved CID.",
@@ -275,6 +277,13 @@ def _make_element(
                 flags.add("unmapped_glyph_pua")
     elif kind == "formula":
         formula = parse_latex(block.text)
+        truncated = "vlm_repetition_truncated" in flags
+        if formula is None or truncated:
+            recovered = recover_latex(block.text, truncated=truncated)
+            if recovered:
+                formula = recovered
+                metadata["vlm_raw_text"] = block.text
+                flags.add("formula_recovered")
         if formula is None:
             kind = "figure"
             flags.add("formula_parse_empty")
@@ -287,10 +296,12 @@ def _make_element(
         text = normalize_text(block.text, code=kind == "code")
         if kind in {"page_header", "page_footer"}:
             metadata["is_running_furniture"] = True
+            if kind == "page_header" and "\n" in block.text.strip():
+                metadata["source_line_count"] = len(block.text.strip().splitlines())
 
     confidence = (
         min(block.confidence, 0.65)
-        if flags & {"formula_parse_empty", "table_parse_empty"}
+        if flags & {"formula_parse_empty", "formula_recovered", "table_parse_empty"}
         else block.confidence
     )
     element = Element(

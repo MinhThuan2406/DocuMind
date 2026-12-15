@@ -125,8 +125,7 @@ def repair_latex(text: str) -> str:
     return text.strip()
 
 
-def parse_latex(text: str) -> str | None:
-    text = repair_latex(text)
+def _balanced_latex(text: str) -> str | None:
     depth = 0
     for token in re.findall(r"\\[\s\S]|[{}]", text):
         if token == "{":
@@ -136,6 +135,54 @@ def parse_latex(text: str) -> str | None:
             if depth < 0:
                 return None
     return text if text and depth == 0 else None
+
+
+def parse_latex(text: str) -> str | None:
+    return _balanced_latex(repair_latex(text))
+
+
+def recover_latex(text: str, *, truncated: bool) -> str | None:
+    body = repair_latex(text).removeprefix(r"\[").strip()
+    start = re.match(r"\\begin\{array\}\{[lcr]\}", body)
+    end = r"\end{array}"
+    if not start or not (body.endswith(end) or truncated):
+        return None
+    complete = body.endswith(end)
+    rows = body[start.end() :].removesuffix(end)
+    depth = last_break = 0
+    nested = []
+    extra = None
+    for m in re.finditer(r"\\(begin|end)\{([^{}]+)\}|\\[\s\S]|[{}]", rows):
+        if m[1] == "begin":
+            nested.append(m[2])
+        elif m[1] == "end":
+            if not nested or nested.pop() != m[2]:
+                return None
+        elif m[0] == "{":
+            depth += 1
+        elif m[0] == "}":
+            if depth:
+                depth -= 1
+            elif (
+                complete
+                and extra is None
+                and not nested
+                and rows[m.end() :].lstrip().startswith(r"\\")
+            ):
+                extra = m.start()
+            else:
+                return None
+        elif m[0] == r"\\" and not depth and not nested:
+            last_break = m.start()
+    if complete:
+        if extra is None or depth or nested:
+            return None
+        rows = rows[:extra] + rows[extra + 1 :]
+    else:
+        rows = rows[:last_break]
+    if not rows.strip():
+        return None
+    return _balanced_latex(start[0] + rows + end)
 
 
 def _span(value: str | None, maximum: int) -> int:

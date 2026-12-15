@@ -62,6 +62,7 @@ _WARNING_CODES = (
     "unmapped_glyph_pua",
     "formula_cached_missing",
     "formula_parse_empty",
+    "formula_recovered",
     "table_parse_empty",
     "duplicate_shape_id",
     "low_confidence",

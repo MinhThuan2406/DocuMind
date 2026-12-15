@@ -128,7 +128,56 @@ def classify_text(elements: list[Element]) -> None:
     assign_heading_levels(headings)
 
 
+def _title_key(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(c for c in text if c.isalnum())
+
+
+def _promote_header_titles(elements: list[Element], pages: dict[int, dict]) -> None:
+    headers = [e for e in elements if e.type == "page_header" and e.text and e.bbox]
+    if not headers:
+        return
+    occurrences = Counter(re.sub(r"\d+", "#", _title_key(e.text)) for e in headers)
+    body = defaultdict(list)
+    for e in elements:
+        if e.type not in {"page_header", "page_footer"} and e.text:
+            body[e.page].append(_title_key(e.text))
+    for e in headers:
+        if e.metadata.get("source_line_count", 1) > 1 or len(e.text) > 80:
+            continue
+        page = pages[e.page]
+        width, height = page["width_pt"], page["height_pt"]
+        x0, y0, x1, y1 = e.bbox
+        if not (0.03 * height <= y0 < y1 <= 0.16 * height):
+            continue
+        if y1 - y0 <= 0.035 * height or x1 - x0 <= 0.16 * width:
+            continue
+        numbered = re.fullmatch(
+            r"(?:example|exercise|problem|chapter|section)\s+\d+(?:\.\d+)*",
+            e.text,
+            re.IGNORECASE,
+        )
+        centered = abs(x0 + x1 - width) <= 0.12 * width and y1 - y0 >= 0.04 * height
+        if not (numbered or centered) or re.search(
+            r"\n|https?://|www\.|@|\||[.!?。]$", e.text, re.IGNORECASE
+        ):
+            continue
+        key = _title_key(e.text)
+        if (
+            len(key) < 4
+            or not any(c.isalpha() for c in key)
+            or occurrences[re.sub(r"\d+", "#", key)] != 1
+        ):
+            continue
+        if any(key in text for text in body[e.page]):
+            continue
+        e.type = "section_header"
+        e.metadata.pop("is_running_furniture", None)
+        e.metadata["heading_level"] = 1
+
+
 def tag_furniture(elements: list[Element], pages: dict[int, dict]) -> None:
+    _promote_header_titles(elements, pages)
     texts: dict[tuple[str, str], set[int]] = defaultdict(set)
     candidates = []
     for element in elements:
