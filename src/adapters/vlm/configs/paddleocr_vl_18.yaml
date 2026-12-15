@@ -58,6 +58,8 @@ decoding:
 media:
   drop_inline_glyphs: true
   recover_table_text: true
+  recover_table_grid: true
+  reconcile_table_ocr: true
   rectify_pages: true
   image_format: jpeg
 

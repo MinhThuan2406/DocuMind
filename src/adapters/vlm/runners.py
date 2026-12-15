@@ -45,6 +45,7 @@ from src.adapters.vlm.base import (
 )
 from src.adapters.vlm.parsers import parse_layout, parse_page_output
 from src.adapters.vlm.profile import DEFAULT_VLM_PROFILE, VlmProfile, load_profile
+from src.adapters.vlm.refinements import refine_page
 from src.adapters.vlm_content import normalize_text
 
 if TYPE_CHECKING:
@@ -436,18 +437,33 @@ class BaseVlmRunner(ABC):
             wait(futures)
         if failure and not any(b.text.strip() for b in results):
             raise failure
-        if not self.profile.media.recover_table_text:
-            return results
-        return self._recover_table_text(
-            image,
-            blocks,
-            results,
-            system_prompt,
-            prompts,
-            deadline,
-            executor,
-            correction,
-        )
+        media = self.profile.media
+        auxiliary = {}
+        if media.recover_table_text:
+            results = self._recover_table_text(
+                image,
+                blocks,
+                results,
+                system_prompt,
+                prompts,
+                deadline,
+                executor,
+                correction,
+                auxiliary if media.reconcile_table_ocr else None,
+            )
+        if (
+            media.recover_table_grid
+            or auxiliary
+            or media.inline_math
+            or media.refine_order
+        ):
+            inline = {
+                to_points(b.bbox, page_size)
+                for b in blocks
+                if b.label == "inline_formula"
+            }
+            return refine_page(results, inline, image, page_size, auxiliary, media)
+        return results
 
     # Re-read tables far sparser than the page's body text; a text-dense reading replaces the table.
     def _recover_table_text(
@@ -460,6 +476,7 @@ class BaseVlmRunner(ABC):
         deadline: float,
         executor: ThreadPoolExecutor,
         correction: PageCorrection | None = None,
+        auxiliary: dict[tuple[float, ...], str] | None = None,
     ) -> list[VlmBlock]:
         body = [b for b in blocks if b.label not in _NON_TEXT and b.confidence > 0]
         body_area = sum(_area(b.bbox) for b in body)
@@ -505,6 +522,8 @@ class BaseVlmRunner(ABC):
                     table, warnings=(*table.warnings, error.code)
                 )
                 continue
+            if auxiliary is not None and text:
+                auxiliary[table.bbox] = text
             chars = _visible_chars(text)
             if chars >= limit * _area(table.bbox) and chars >= 2 * _visible_chars(
                 table.text

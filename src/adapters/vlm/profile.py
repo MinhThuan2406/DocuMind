@@ -63,6 +63,10 @@ class MediaConfig(BaseModel):
 
     drop_inline_glyphs: bool = False
     recover_table_text: bool = False
+    recover_table_grid: bool = False
+    reconcile_table_ocr: bool = False
+    inline_math: bool = False
+    refine_order: bool = False
     recognize_charts: bool = True
     rectify_pages: bool = False
     skip_uniform_crops: bool = False
