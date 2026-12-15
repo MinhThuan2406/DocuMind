@@ -11,6 +11,7 @@ from backend.parsing.post_processing.annotate.notes.schema import (
     CommentItem,
     SpeakerNoteItem,
     build_comment_block,
+    build_comment_figure_block,
     build_note_block,
     clean_ws,
     compact_text,
@@ -308,6 +309,20 @@ def insert_linked_notes(
         )
         inserts_after.setdefault(insert_pos, []).append(cblk)
         comments_added += 1
+
+        for img_seq, img_rel in enumerate(item.image_paths, start=1):
+            fig_bid = f"b_{next_id_num:04d}"
+            next_id_num += 1
+            fblk = build_comment_figure_block(
+                img_rel,
+                block_id=fig_bid,
+                parent_comment_id=bid,
+                page_no=page_no,
+                bbox=bbox,
+                heading_path=hpath,
+                source_id=f"{item.source_id or bid}_img_{img_seq}",
+            )
+            inserts_after.setdefault(insert_pos, []).append(fblk)
 
     notes_added = 0
     for sn in speaker_notes:

@@ -36,7 +36,7 @@ def run_notes(
     speaker_notes = []
 
     if ext == ".docx":
-        linked_comments = link_docx_comments(doc, src, pdf_path=pdf_p)
+        linked_comments = link_docx_comments(doc, src, pdf_path=pdf_p, output_dir=uj_path.parent)
     elif ext == ".pptx":
         linked_comments, speaker_notes = link_pptx_notes_and_comments(doc, src, pdf_path=pdf_p)
     elif ext == ".xlsx":

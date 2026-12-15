@@ -77,6 +77,7 @@ class CommentItem:
     cell_ref: str = ""
     row_idx: int | None = None
     replies: list[CommentReply] = field(default_factory=list)
+    image_paths: list[str] = field(default_factory=list)
     source_backend: str = ""
     source_label: str = "comment"
     source_id: str = ""
@@ -136,6 +137,41 @@ def build_comment_block(
             "source_id": item.source_id or f"cm_{item.comment_id}",
         },
         "include_in_markdown": True,
+    }
+
+
+def build_comment_figure_block(
+    image_path: str,
+    *,
+    block_id: str,
+    parent_comment_id: str,
+    page_no: int | None,
+    bbox: list[float] | None,
+    heading_path: list[str],
+    source_id: str,
+) -> dict[str, Any]:
+    """Build a Unified Schema `figure` block for an image embedded inside a comment (auto-flows to enrich)."""
+    return {
+        "id": block_id,
+        "order": 0,
+        "type": "figure",
+        "heading_path": list(heading_path),
+        "text": "",
+        "payload": {
+            "image_path": image_path,
+            "parent_comment_id": parent_comment_id,
+        },
+        "enrichment": None,
+        "provenance": {
+            "page_no": page_no,
+            "page_end": None,
+            "bbox": bbox,
+            "source_backend": "xml_docx_comments",
+            "source_label": "docx_comment_image",
+            "source_id": source_id,
+        },
+        "include_in_markdown": True,
+        "markdown": {"preview": "", "index": ""},
     }
 
 

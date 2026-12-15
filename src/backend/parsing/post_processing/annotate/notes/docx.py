@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shutil
 import tempfile
@@ -29,6 +30,9 @@ from backend.parsing.post_processing.annotate.notes.schema import (
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _W14_NS = "http://schemas.microsoft.com/office/word/2010/wordml"
 _W15_NS = "http://schemas.microsoft.com/office/word/2012/wordml"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_ALLOWED_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".svg"})
 _FALSE_VALS = {"0", "false", "off", "none"}
 _CM_MARKER_RE = re.compile(r"⟦CM:([^⟧]+)⟧")
 
@@ -279,18 +283,47 @@ def _extract_docx_anchors(zf: zipfile.ZipFile) -> dict[str, tuple[int, str, str,
     return out
 
 
-def extract_docx_comments(docx_path: str | Path) -> list[CommentItem]:
-    """Extract threaded comments (authors, dates, resolved, strikethrough, prev/host/next context) from `.docx`."""
+def _load_comment_image_rels(zf: zipfile.ZipFile) -> dict[str, str]:
+    """Return `{rId: zip_media_path}` for embedded images in `word/_rels/comments.xml.rels`."""
+    rels_path = "word/_rels/comments.xml.rels"
+    if rels_path not in zf.namelist():
+        return {}
+    try:
+        root = ET.fromstring(zf.read(rels_path))
+    except ET.ParseError:
+        return {}
+    out: dict[str, str] = {}
+    for rel in root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
+        if rel.attrib.get("TargetMode") == "External":
+            continue
+        if "image" not in (rel.attrib.get("Type") or "").lower():
+            continue
+        rid = (rel.attrib.get("Id") or "").strip()
+        target = (rel.attrib.get("Target") or "").strip()
+        if rid and target:
+            norm = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("word", target))
+            out[rid] = norm
+    return out
+
+
+def extract_docx_comments(
+    docx_path: str | Path,
+    *,
+    output_dir: Path | None = None,
+) -> list[CommentItem]:
+    """Extract threaded comments (authors, dates, resolved, strikethrough, embedded images, context) from `.docx`."""
     src = Path(docx_path)
     if not src.exists() or src.suffix.lower() != ".docx":
         return []
 
+    cm_image_bytes: dict[str, list[tuple[str, bytes]]] = {}
     try:
         with zipfile.ZipFile(src, "r") as zf:
             names = set(zf.namelist())
             if "word/comments.xml" not in names:
                 return []
             cm_root = ET.fromstring(zf.read("word/comments.xml"))
+            img_rels = _load_comment_image_rels(zf) if output_dir is not None else {}
 
             parent_para_of: dict[str, str] = {}
             done_para: dict[str, bool] = {}
@@ -308,9 +341,46 @@ def extract_docx_comments(docx_path: str | Path) -> list[CommentItem]:
                 except ET.ParseError:
                     pass
 
+            if img_rels:
+                for c_el in cm_root:
+                    if _tag_local(c_el.tag) != "comment":
+                        continue
+                    cid = c_el.attrib.get(f"{{{_W_NS}}}id")
+                    if cid is None:
+                        continue
+                    seen_rids: set[str] = set()
+                    for el in c_el.iter():
+                        loc = _tag_local(el.tag)
+                        rid = ""
+                        if loc == "blip":
+                            rid = el.attrib.get(f"{{{_R_NS}}}embed", "")
+                        elif loc == "imagedata":
+                            rid = el.attrib.get(f"{{{_R_NS}}}id", "")
+                        if not rid or rid in seen_rids or rid not in img_rels:
+                            continue
+                        media_path = img_rels[rid]
+                        if media_path not in names:
+                            continue
+                        ext = Path(media_path).suffix.lower() or ".png"
+                        if ext not in _ALLOWED_IMG_EXTS:
+                            continue
+                        seen_rids.add(rid)
+                        cm_image_bytes.setdefault(cid, []).append((ext, zf.read(media_path)))
+
             anchors = _extract_docx_anchors(zf)
     except (OSError, zipfile.BadZipFile, ET.ParseError):
         return []
+
+    saved_images: dict[str, list[str]] = {}
+    if output_dir is not None and cm_image_bytes:
+        imgs_dir = Path(output_dir) / "imgs"
+        imgs_dir.mkdir(parents=True, exist_ok=True)
+        for cid, blobs in cm_image_bytes.items():
+            safe_cid = re.sub(r"[^A-Za-z0-9_-]", "_", str(cid))
+            for seq, (ext, raw_bytes) in enumerate(blobs, start=1):
+                fname = f"comment_{safe_cid}_{seq:02d}{ext}"
+                (imgs_dir / fname).write_bytes(raw_bytes)
+                saved_images.setdefault(cid, []).append(f"imgs/{fname}")
 
     raw_entries: dict[str, dict[str, Any]] = {}
     para_to_cid: dict[str, str] = {}
@@ -337,7 +407,8 @@ def extract_docx_comments(docx_path: str | Path) -> list[CommentItem]:
                 para_texts.append(ptxt)
 
         text = "\n".join(para_texts).strip()
-        if not text:
+        imgs = saved_images.get(cid, [])
+        if not text and not imgs:
             continue
 
         resolved = any(done_para.get(pid, False) for pid in para_ids)
@@ -349,6 +420,7 @@ def extract_docx_comments(docx_path: str | Path) -> list[CommentItem]:
             "resolved": resolved,
             "para_ids": para_ids,
             "parent_cid": None,
+            "image_paths": imgs,
         }
         raw_order.append(cid)
 
@@ -384,6 +456,7 @@ def extract_docx_comments(docx_path: str | Path) -> list[CommentItem]:
             host_text=host_t,
             prev_text=prev_t,
             next_text=next_t,
+            image_paths=list(ent["image_paths"]),
             source_backend="xml_docx_comments",
             source_label="docx_comment",
             source_id=f"docx_cm_{cid}",
@@ -395,9 +468,12 @@ def extract_docx_comments(docx_path: str | Path) -> list[CommentItem]:
             continue
         rcid = _root_cid(cid)
         if rcid in items_by_id:
-            items_by_id[rcid].replies.append(
-                CommentReply(author=ent["author"], date=ent["date"], text=ent["text"])
-            )
+            if ent["text"]:
+                items_by_id[rcid].replies.append(
+                    CommentReply(author=ent["author"], date=ent["date"], text=ent["text"])
+                )
+            if ent["image_paths"]:
+                items_by_id[rcid].image_paths.extend(ent["image_paths"])
             if ent["resolved"]:
                 items_by_id[rcid].resolved = True
 
@@ -425,9 +501,10 @@ def link_docx_comments(
     docx_path: str | Path,
     *,
     pdf_path: str | Path | None = None,
+    output_dir: Path | None = None,
 ) -> list[tuple[CommentItem, int | None, int | None, list[float] | None]]:
     """Extract and link DOCX comments to blocks via Word COM coords -> PyMuPDF bridge -> 3-tier text."""
-    items = extract_docx_comments(docx_path)
+    items = extract_docx_comments(docx_path, output_dir=output_dir)
     if not items:
         return []
 
