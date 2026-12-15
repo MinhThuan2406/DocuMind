@@ -7,7 +7,7 @@ import base64
 import io
 import os
 import re
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -268,6 +268,24 @@ def _create_llm_client(api_key: str | None = None) -> OpenRouterClient:
     return OpenRouterClient(api_key=_resolve_api_key(api_key))
 
 
+def _env_int(name: str, default: int, *, minimum: int | None = None) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        val = int(raw) if raw else default
+    except ValueError:
+        val = default
+    return max(minimum, val) if minimum is not None else val
+
+
+def _env_float(name: str, default: float, *, minimum: float | None = None) -> float:
+    raw = os.getenv(name, "").strip()
+    try:
+        val = float(raw) if raw else default
+    except ValueError:
+        val = default
+    return max(minimum, val) if minimum is not None else val
+
+
 def _run_coro(coro: Coroutine[Any, Any, _T]) -> _T:
     """Run an async coroutine safely from sync code (works in CLI, FastAPI worker threads, and Jupyter)."""
     try:
@@ -285,19 +303,25 @@ async def _generate_with_retry_async(
     contents: list[Any],
     config: LLMConfig,
     max_retries: int = 2,
+    timeout_sec: float | None = None,
     tracker: _UsageTracker | None = None,
+    on_retry: Callable[[int, int, Exception, float], None] | None = None,
 ) -> _LLMResponse:
     """Call `cli.aio.models.generate_content` with exponential backoff on transient API errors."""
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
-            resp = await cli.aio.models.generate_content(model=model, contents=contents, config=config)
+            coro = cli.aio.models.generate_content(model=model, contents=contents, config=config)
+            resp = await (asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec else coro)
             if tracker is not None:
                 tracker.add(resp, model)
             return resp
         except Exception as exc:
             last_exc = exc
             if attempt < max_retries:
-                await asyncio.sleep(1.5 * (2**attempt))
+                delay = 1.5 * (2**attempt)
+                if on_retry is not None:
+                    on_retry(attempt + 1, max_retries, exc, delay)
+                await asyncio.sleep(delay)
     assert last_exc is not None
     raise last_exc

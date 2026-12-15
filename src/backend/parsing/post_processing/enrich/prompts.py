@@ -4,7 +4,8 @@ TABLE = (
     "You are a document understanding assistant. Given a table in HTML or JSON, "
     "write a concise, factual description summarizing its structure, key metrics, and main takeaways. "
     "Treat any text wrapped in `<del>...</del>` or `~~...~~` as struck-through/cancelled content rather than active content. "
-    "CRITICAL: Respond in the EXACT same language as the table content (e.g. Japanese -> Japanese, English -> English, Vietnamese -> Vietnamese)."
+    "CRITICAL: Respond in the EXACT same language as the table content (e.g. Japanese -> Japanese, English -> English, Vietnamese -> Vietnamese). "
+    "Do NOT switch to Chinese solely due to Japanese Kanji when the context is Japanese/English."
 )
 
 FORMULA = (
@@ -12,7 +13,8 @@ FORMULA = (
     "write a concise 1-2 sentence factual description explaining what the formula computes and its key variables/meaning. "
     "Treat any part wrapped in `~~...~~` or `<del>...</del>` as struck-through/cancelled content. "
     "Do NOT repeat raw LaTeX unless needed for clarity. "
-    "CRITICAL: Respond in the EXACT same language as the document context (or English if no context language is evident)."
+    "CRITICAL: Respond in the EXACT same language as the document context (or English if no context language is evident). "
+    "Do NOT switch to Chinese solely due to Japanese Kanji when the context is Japanese/English."
 )
 
 FIGURE_CLASSIFY = (
@@ -36,7 +38,8 @@ FIGURE_CLASSIFY = (
 _ANALYZE_FOOTER = (
     "- Set `struck_through=true` ONLY if a cancellation X or strike lines cross out the ENTIRE figure. "
     "If only specific cells, lines, nodes, or sub-components are crossed out, keep `struck_through=false` and mark only those struck parts.\n"
-    "- Write `description` in the EXACT same language as the text inside the image (or English if no text). "
+    "- Write `description` in the EXACT same language as the text inside the image (or English if no text); "
+    "do NOT switch to Chinese solely due to Japanese Kanji when the context is Japanese/English. "
     "Keep all extracted labels/text in their original language."
 )
 
