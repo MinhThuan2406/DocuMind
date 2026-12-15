@@ -25,6 +25,79 @@ def _tag_local(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
 
 
+def extract_external_image_links(zf: zipfile.ZipFile, part_path: str) -> list[tuple[str, str]]:
+    """Return `[(rId, target), ...]` for external image relationships (`TargetMode="External"`)."""
+    import posixpath
+
+    parent = posixpath.dirname(part_path)
+    base = posixpath.basename(part_path)
+    rels_path = posixpath.join(parent, "_rels", f"{base}.rels")
+    if rels_path not in zf.namelist():
+        return []
+    try:
+        root = ET.fromstring(zf.read(rels_path))
+    except ET.ParseError:
+        return []
+    out: list[tuple[str, str]] = []
+    for rel in root:
+        if _tag_local(rel.tag) != "Relationship":
+            continue
+        if rel.attrib.get("TargetMode") != "External":
+            continue
+        if "image" not in (rel.attrib.get("Type") or "").lower():
+            continue
+        target = (rel.attrib.get("Target") or "").strip()
+        rid = (rel.attrib.get("Id") or "").strip()
+        if target:
+            out.append((rid, target))
+    return out
+
+
+_ALLOWED_EXT_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".svg"})
+
+
+def resolve_external_image_asset(
+    source_dir: Path | None,
+    target: str,
+    output_dir: Path,
+    stem_prefix: str,
+    seq: int,
+) -> str:
+    """Safely resolve a relative sibling image path within `source_dir` and copy it into `output_dir/imgs/`.
+
+    Rejects URL schemes, absolute paths, and `..` traversal outside `source_dir`. Returns the copied
+    relative POSIX path (e.g. `imgs/docx_ext_0001.png`) or `""` when unresolved.
+    """
+    import shutil
+    from urllib.parse import unquote
+
+    if source_dir is None:
+        return ""
+    raw = (target or "").strip()
+    if not raw or raw.startswith(("/", "\\")):
+        return ""
+    lower = raw.lower()
+    if ":" in lower.split("/", 1)[0]:
+        return ""
+    rel_clean = unquote(raw).replace("\\", "/")
+    if rel_clean.startswith("/"):
+        return ""
+    base = source_dir.resolve()
+    cand = (base / rel_clean).resolve()
+    try:
+        cand.relative_to(base)
+    except ValueError:
+        return ""
+    if not cand.is_file() or cand.suffix.lower() not in _ALLOWED_EXT_IMAGE_SUFFIXES:
+        return ""
+    ext = cand.suffix.lower() or ".png"
+    rel_out = Path("imgs") / f"{stem_prefix}_{seq:04d}{ext}"
+    dst = output_dir / rel_out
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(cand, dst)
+    return rel_out.as_posix()
+
+
 def _compact(text: str) -> str:
     norm = unicodedata.normalize("NFKC", text or "").lower()
     return _PUNCT_STRIP_RE.sub("", norm)

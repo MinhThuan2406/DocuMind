@@ -20,14 +20,37 @@ class _HTMLTableParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[list[dict[str, Any]]] = []
+        self._table_depth = 0
         self._in_thead = False
         self._cur_row: list[dict[str, Any]] | None = None
         self._cur_cell: dict[str, Any] | None = None
         self._buf: list[str] = []
+        self._nested_row_has_cell = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "table":
+            self._table_depth += 1
+            if self._table_depth > 1 and self._cur_cell is not None:
+                self._nested_row_has_cell = False
+            return
+        if self._table_depth > 1:
+            if self._cur_cell is None:
+                return
+            if t == "tr":
+                if self._buf and not self._buf[-1].endswith((" / ", " ")):
+                    self._buf.append(" / ")
+                self._nested_row_has_cell = False
+            elif t in ("th", "td"):
+                if self._nested_row_has_cell:
+                    self._buf.append(" : ")
+                self._nested_row_has_cell = True
+            elif t == "br":
+                self._buf.append(" ")
+            elif t in ("del", "s", "strike"):
+                self._buf.append("~~")
+            return
         if t == "thead":
             self._in_thead = True
         elif t == "tr":
@@ -49,6 +72,13 @@ class _HTMLTableParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t == "table":
+            self._table_depth = max(0, self._table_depth - 1)
+            return
+        if self._table_depth > 1:
+            if self._cur_cell is not None and t in ("del", "s", "strike"):
+                self._buf.append("~~")
+            return
         if t == "thead":
             self._in_thead = False
         elif t in ("th", "td") and self._cur_cell is not None and self._cur_row is not None:
@@ -245,8 +275,10 @@ def _render_table_preview(payload: dict[str, Any]) -> str:
     caption = (payload.get("caption") or "").strip()
     if caption:
         parts.append(f"**{caption}**")
-    if payload.get("has_merged_cells") and payload.get("html"):
-        parts.append(payload["html"].strip())
+    raw_html = (payload.get("html") or "").strip()
+    has_nested = raw_html.lower().count("<table") > 1
+    if (payload.get("has_merged_cells") or has_nested) and raw_html:
+        parts.append(raw_html)
     elif payload.get("markdown"):
         parts.append(payload["markdown"].strip())
     elif payload.get("html"):

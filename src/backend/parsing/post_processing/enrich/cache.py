@@ -12,7 +12,7 @@ from typing import Any
 from PIL import Image
 
 # Bump when enrichment prompts or output schema semantics change.
-CACHE_SCHEMA_VERSION = "v3-1pass"
+CACHE_SCHEMA_VERSION = "v4-1pass"
 
 
 def is_cache_enabled() -> bool:

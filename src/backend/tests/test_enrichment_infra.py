@@ -389,6 +389,10 @@ def test_strikethrough_propagates_to_table_caption_only_when_fully_struck():
     old_rpm = os.environ.get("GEMINI_RPM_LIMIT")
     try:
         os.environ["GEMINI_RPM_LIMIT"] = "0"
+        original_html = (
+            "<table><tr><th>Site</th><th>Node</th></tr>"
+            "<tr><td>Fab-1</td><td>2nm</td></tr></table>"
+        )
 
         # Case 1: Entire table crossed out -> caption wrapped in ~~...~~
         full_tbl_html = (
@@ -397,7 +401,7 @@ def test_strikethrough_propagates_to_table_caption_only_when_fully_struck():
         )
         blk_full = {
             "type": "table",
-            "payload": {"caption": "Foundry Monthly Wafer Starts", "html": "<table>...</table>"},
+            "payload": {"caption": "Foundry Monthly Wafer Starts", "html": original_html},
         }
         cli_full = _FakeGeminiClient(
             [StrikeBlockResult(has_strikethrough=True, annotated_table_html=full_tbl_html).model_dump_json()]
@@ -416,7 +420,7 @@ def test_strikethrough_propagates_to_table_caption_only_when_fully_struck():
         )
         blk_part = {
             "type": "table",
-            "payload": {"caption": "Active Fab Table", "html": "<table>...</table>"},
+            "payload": {"caption": "Active Fab Table", "html": original_html},
         }
         cli_part = _FakeGeminiClient(
             [StrikeBlockResult(has_strikethrough=True, annotated_table_html=partial_tbl_html).model_dump_json()]

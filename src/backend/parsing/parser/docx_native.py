@@ -26,9 +26,15 @@ from typing import Any
 import pypdfium2 as pdfium
 from PIL import Image
 
-from backend.parsing.parser.ooxml_comments import attach_docx_comments
+from backend.parsing.parser.ooxml_comments import (
+    attach_docx_comments,
+    extract_external_image_links,
+    resolve_external_image_asset,
+)
 from backend.parsing.parser.pptx_native import _extract_math_text
 from backend.parsing.parser.unify import SCHEMA_VERSION
+from backend.parsing.parser.xlsx_native import _read_chart
+from backend.parsing.post_processing.enrich.utils import json_to_mermaid
 from backend.parsing.pre_processing.normalize import convert_with_libreoffice
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -498,7 +504,9 @@ def _extract_docx_table_payload(
                 elif loc == "tbl":
                     sub_pay, sub_dr = _extract_docx_table_payload(ch)
                     embedded_drawings.extend(sub_dr)
-                    # Flatten nested table rows cleanly into cell text
+                    sub_html = (sub_pay.get("html") or "").strip()
+                    if sub_html:
+                        cell_html_parts.append(sub_html)
                     sub_md = (sub_pay.get("markdown") or "").strip()
                     if sub_md:
                         sub_lines = [
@@ -506,7 +514,6 @@ def _extract_docx_table_payload(
                             for ln in sub_md.splitlines()
                             if ln.strip() and not set(ln.replace("|", "").replace("-", "").strip()) == set()
                         ]
-                        cell_html_parts.append("<br/>".join(html.escape(s) for s in sub_lines))
                         cell_md_parts.append(" / ".join(sub_lines))
 
             row_cells.append({
@@ -719,6 +726,7 @@ def parse_docx_native(
     *,
     output_dir: str | Path,
     red_flags: tuple[str, ...] = (),
+    source_dir: Path | None = None,
     soffice_path: str | None = None,
     timeout: int = 120,
 ) -> dict[str, Any]:
@@ -890,6 +898,7 @@ def parse_docx_native(
                         rid = chart_el.attrib.get(f"{{{_R_NS}}}id", "")
                         chart_path = doc_rels[rid][1] if rid in doc_rels else ""
                         grounding = _extract_chart_grounding(zf, chart_path) if chart_path else ""
+                        native_chart = _read_chart(zf, chart_path) if chart_path and chart_path in zf.namelist() else None
                         fig_seq += 1
                         rel = f"imgs/p{page_no:02d}_chart_{fig_seq:04d}.png"
                         chart_terms = [seg.split(":", 1)[-1].strip() for seg in grounding.split("|") if seg.strip()]
@@ -902,16 +911,29 @@ def parse_docx_native(
                             used_visual_rects,
                             grounding_terms=chart_terms,
                         )
-                        if cropped:
+                        if cropped or native_chart is not None:
+                            payload: dict[str, Any] = {
+                                "caption": native_chart.title if native_chart is not None else "",
+                                "image_path": rel if cropped else "",
+                                "ocr_text": grounding,
+                            }
+                            if chart_path:
+                                payload["chart_part"] = chart_path
                             _append_block(
                                 "figure",
                                 "",
-                                {"caption": "", "image_path": rel, "ocr_text": grounding},
+                                payload,
                                 page_no=page_no,
                                 source_label="docx_chart",
                                 source_id=f"p{page_no}_chart_{fig_seq}",
-                                bbox=bbox,
+                                bbox=bbox if cropped else None,
                             )
+                            if native_chart is not None:
+                                blocks[-1]["enrichment"] = {
+                                    "image_type": "chart",
+                                    "charts": [native_chart.model_dump()],
+                                    "chart_mermaid": [json_to_mermaid(native_chart)],
+                                }
                         elif grounding:
                             _append_block(
                                 "paragraph",
@@ -1234,6 +1256,30 @@ def parse_docx_native(
         "pages": pages,
         "blocks": blocks,
     }
+
+    asset_root = source_dir or src.parent
+    with zipfile.ZipFile(src, "r") as zf_ext:
+        for ext_idx, (rid, target) in enumerate(extract_external_image_links(zf_ext, "word/document.xml"), start=1):
+            order += 1
+            resolved_img = resolve_external_image_asset(asset_root, target, out_dir, "docx_ext", ext_idx)
+            blocks.append({
+                "id": f"b_{order:04d}",
+                "order": order,
+                "type": "figure",
+                "heading_path": [],
+                "text": "",
+                "payload": {"caption": "", "image_path": resolved_img, "external_src": target, "ocr_text": ""},
+                "enrichment": None,
+                "provenance": {
+                    "page_no": 1,
+                    "page_end": None,
+                    "bbox": None,
+                    "source_backend": "xml_docx",
+                    "source_label": "docx_external_image",
+                    "source_id": rid,
+                },
+                "include_in_markdown": True,
+            })
 
     # Attach Word comments (`word/comments.xml` + `commentsExtended.xml`)
     attach_docx_comments(unified, src)

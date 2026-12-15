@@ -179,7 +179,7 @@ def parse_with_paddle(
                 target["page_index"] = start_idx + offset
             pages_data.append(page_obj)
 
-    json_path = src.parent / f"{src.stem}.json"
+    json_path = src.parent / f"{src.stem}.paddle.json"
     json_path.write_text(json.dumps(pages_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return PaddleParseResult(

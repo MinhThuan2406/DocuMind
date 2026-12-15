@@ -12,14 +12,25 @@ from typing import Any
 
 from backend.parsing.parser.docx_native import parse_docx_native
 from backend.parsing.parser.docx_textbox_recovery import recover_docx_overlapping_textboxes
-from backend.parsing.parser.ooxml_comments import attach_docx_comments
+from backend.parsing.parser.markup_source import (
+    enrich_html_from_source,
+    enrich_markdown_from_source,
+    restore_txt_linebreaks,
+)
+from backend.parsing.parser.ooxml_comments import (
+    attach_docx_comments,
+    extract_external_image_links,
+    resolve_external_image_asset,
+)
 from backend.parsing.parser.pdf_paddle import parse_with_paddle
+from backend.parsing.parser.pdf_source import attach_pdf_annotations, attach_raster_figures, restore_pdf_text_layer
 from backend.parsing.parser.pptx_native import parse_pptx_native
 from backend.parsing.parser.unify import SCHEMA_VERSION, from_docling, from_paddle
 from backend.parsing.parser.xml_docling import parse_with_docling
+from backend.parsing.parser.xlsx_native import native_raster_figures, native_xlsx_blocks, native_xlsx_charts
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.pre_processing.inspect import InspectionResult, inspect
-from backend.parsing.pre_processing.normalize import normalize
+from backend.parsing.pre_processing.normalize import IMAGE_EXTS, normalize
 
 ProgressCallback = Callable[[str, str, str], None]
 
@@ -48,169 +59,126 @@ def _merge_xlsx_sheets(
     insp: InspectionResult,
     on_progress: ProgressCallback | None = None,
 ) -> tuple[dict[str, Any], int, int]:
-    """Parse clean XLSX sheets via Docling and dirty sheet PDFs via PaddleOCR-VL, then merge in original sheet order."""
-    blocks_by_sheet: dict[str, list[dict[str, Any]]] = {}
+    """Preserve native sheet grids and attach OCR results for visual objects."""
+    from backend.parsing.post_processing.render.table import _HTMLTableParser
+
     doc_dir = insp.output_path.parent
+    dirty_pages: list[dict[str, Any]] = []
+    visual_by_sheet: dict[str, list[dict[str, Any]]] = {}
+    sheet_pages = {sheet: first for sheet, first, _ in insp.sheet_page_ranges}
     parse_ms = 0
     unify_ms = 0
 
-    if insp.target_format == "xlsx" and insp.output_path.exists():
-        _emit(on_progress, "core", "parse", "Parsing clean XLSX sheets via Docling...")
-        t_p = time.perf_counter()
-        doc_res = parse_with_docling(insp.output_path)
-        parse_ms += _ms(t_p)
-        t_u = time.perf_counter()
-        u_clean = from_docling(
-            doc_res.data,
-            source_file=insp.source_path.name,
-            source_format="xlsx",
-            red_flags=insp.red_flags,
-            output_dir=doc_dir,
+    def read_visuals(pdf_path: Path, page_map: dict[int, str], fallback_sheet: str = "") -> None:
+        nonlocal parse_ms, unify_ms
+        started = time.perf_counter()
+        parsed = parse_with_paddle(
+            pdf_path, on_progress=lambda msg: _emit(on_progress, "core", "parse", msg),
         )
-        for blk in u_clean.get("blocks") or []:
-            hpath = blk.get("heading_path") or []
-            sname = hpath[0] if hpath else (insp.sheet_order[0] if insp.sheet_order else "Sheet1")
-            blocks_by_sheet.setdefault(sname, []).append(blk)
-        unify_ms += _ms(t_u)
+        parse_ms += _ms(started)
+        started = time.perf_counter()
+        # The per-sheet fallback uses separate image directories to avoid name collisions.
+        image_dir = doc_dir if page_map else doc_dir / pdf_path.stem
+        result = from_paddle(parsed.data, sheet_name=fallback_sheet or None, pdf_path=pdf_path, output_dir=image_dir)
+        offset = len(dirty_pages)
+        for page in result["pages"]:
+            dirty_pages.append({**page, "page_no": page["page_no"] + offset})
+        for block in result["blocks"]:
+            page = block["provenance"]["page_no"]
+            sheet = page_map.get(page, fallback_sheet)
+            if not sheet:
+                continue
+            provenance = block["provenance"]
+            provenance["page_no"] += offset
+            if provenance.get("page_end") is not None:
+                provenance["page_end"] += offset
+            if not block["heading_path"] or block["heading_path"][0] != sheet:
+                block["heading_path"] = [sheet, *block["heading_path"]]
+            path = block["payload"].get("image_path")
+            if path and image_dir != doc_dir:
+                block["payload"]["image_path"] = (image_dir.relative_to(doc_dir) / path).as_posix()
+            visual_by_sheet.setdefault(sheet, []).append(block)
+        unify_ms += _ms(started)
 
-    dirty_pages: list[dict[str, Any]] = []
-    dirty_pdf: Path | None = None
     if insp.sheet_page_ranges:
-        dirty_pdf = insp.extra_outputs[0] if insp.target_format == "xlsx" and insp.extra_outputs else insp.output_path
-
-    if dirty_pdf is not None and dirty_pdf.exists():
-        n_sheets = len(insp.sheet_page_ranges)
-        _emit(on_progress, "core", "parse", f"Parsing {n_sheets} dirty sheet(s) ({dirty_pdf.name}) via PaddleOCR-VL...")
-        t_p = time.perf_counter()
-        pad_res = parse_with_paddle(
-            dirty_pdf,
-            on_progress=(lambda msg: _emit(on_progress, "core", "parse", msg)) if on_progress else None,
-        )
-        parse_ms += _ms(t_p)
-        t_u = time.perf_counter()
-        u_dirty = from_paddle(
-            pad_res.data,
-            source_file=dirty_pdf.name,
-            source_format="pdf",
-            red_flags=insp.red_flags,
-            pdf_path=dirty_pdf,
-            output_dir=doc_dir,
-        )
-        dirty_pages = list(u_dirty.get("pages") or [])
-        page_to_sheet: dict[int, str] = {}
-        for sname, p0, p1 in insp.sheet_page_ranges:
-            for pno in range(p0, p1 + 1):
-                page_to_sheet[pno] = sname
-
-        for blk in u_dirty.get("blocks") or []:
-            pno = int((blk.get("provenance") or {}).get("page_no") or 1)
-            sname = page_to_sheet.get(pno) or insp.sheet_page_ranges[0][0]
-            hpath = list(blk.get("heading_path") or [])
-            if not hpath or hpath[0] != sname:
-                blk["heading_path"] = [sname, *hpath]
-            blocks_by_sheet.setdefault(sname, []).append(blk)
-
-        for sname, p0, _ in insp.sheet_page_ranges:
-            sheet_blocks = blocks_by_sheet.setdefault(sname, [])
-            has_sheet_heading = bool(
-                sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname
-            )
-            if not has_sheet_heading:
-                sheet_blocks.insert(
-                    0,
-                    {
-                        "id": "b_0000",
-                        "order": 0,
-                        "type": "heading",
-                        "heading_path": [sname],
-                        "text": sname,
-                        "payload": {"level": 1},
-                        "enrichment": None,
-                        "provenance": {
-                            "page_no": p0,
-                            "page_end": None,
-                            "bbox": None,
-                            "source_backend": "pdf_paddle",
-                            "source_label": "sheet",
-                            "source_id": sname,
-                        },
-                        "include_in_markdown": True,
-                    },
-                )
-        unify_ms += _ms(t_u)
+        dirty_pdf = insp.extra_outputs[0] if insp.target_format == "xlsx" else insp.output_path
+        page_map = {page: name for name, first, last in insp.sheet_page_ranges for page in range(first, last + 1)}
+        _emit(on_progress, "core", "parse", f"Parsing {len(sheet_pages)} visual sheet(s) ({dirty_pdf.name}) via PaddleOCR-VL...")
+        read_visuals(dirty_pdf, page_map)
     else:
-        total_dirty = len(insp.sheet_pdfs)
-        for idx, (sname, pdf_path) in enumerate(insp.sheet_pdfs, start=1):
-            _emit(on_progress, "core", "parse", f"Parsing dirty sheet {idx}/{total_dirty} ({sname}) via PaddleOCR-VL...")
-            t_p = time.perf_counter()
-            pad_res = parse_with_paddle(pdf_path)
-            parse_ms += _ms(t_p)
-            t_u = time.perf_counter()
-            u_dirty = from_paddle(
-                pad_res.data,
-                source_file=pdf_path.name,
-                source_format="pdf",
-                sheet_name=sname,
-                red_flags=insp.red_flags,
-                pdf_path=pdf_path,
-                output_dir=doc_dir,
-            )
-            sheet_blocks = u_dirty.get("blocks") or []
-            has_sheet_heading = bool(sheet_blocks and sheet_blocks[0].get("type") == "heading" and sheet_blocks[0].get("text") == sname)
-            if not has_sheet_heading:
-                sheet_blocks.insert(
-                    0,
-                    {
-                        "id": "b_0000",
-                        "order": 0,
-                        "type": "heading",
-                        "heading_path": [sname],
-                        "text": sname,
-                        "payload": {"level": 1},
-                        "enrichment": None,
-                        "provenance": {
-                            "page_no": 1,
-                            "page_end": None,
-                            "bbox": None,
-                            "source_backend": "pdf_paddle",
-                            "source_label": "sheet",
-                            "source_id": sname,
-                        },
-                        "include_in_markdown": True,
-                    },
-                )
-            blocks_by_sheet[sname] = sheet_blocks
-            unify_ms += _ms(t_u)
+        for sheet, pdf_path in insp.sheet_pdfs:
+            sheet_pages[sheet] = len(dirty_pages) + 1
+            _emit(on_progress, "core", "parse", f"Parsing visual sheet {sheet} via PaddleOCR-VL...")
+            read_visuals(pdf_path, {}, sheet)
 
-    t_m = time.perf_counter()
+    started = time.perf_counter()
+    native = native_xlsx_blocks(insp.source_path, sheet_pages)
+    raster = native_raster_figures(insp.source_path, doc_dir, sheet_pages)
+    charts = native_xlsx_charts(insp.source_path, sheet_pages)
     merged_blocks: list[dict[str, Any]] = []
-    order = 0
-    ordered_names = list(insp.sheet_order) + [s for s in blocks_by_sheet if s not in insp.sheet_order]
-    for sname in ordered_names:
-        for blk in blocks_by_sheet.get(sname, []):
-            order += 1
-            blk["id"] = f"b_{order:04d}"
-            blk["order"] = order
-            merged_blocks.append(blk)
-    unify_ms += _ms(t_m)
+    for sheet, blocks in native.items():
+        merged_blocks.extend(blocks)
+        figures, fully_native = raster.get(sheet, ([], False))
+        merged_blocks.extend(figures)
+        native_charts = charts.get(sheet, [])
+        merged_blocks.extend(native_charts)
+        if fully_native:
+            continue
+        visual_blocks = visual_by_sheet.get(sheet, [])
+        crops = sorted((b for b in visual_blocks if b["type"] == "figure"
+                        and b["provenance"]["source_label"] == "chart" and b["provenance"].get("bbox")),
+                       key=lambda b: (b["provenance"]["page_no"], b["provenance"]["bbox"][1]))
+        anchors = [b["payload"]["chart_anchor"] for b in native_charts]
+        ends = [b["payload"]["chart_end_row"] for b in native_charts]
+        aligned = (bool(native_charts) and len(crops) == len(native_charts) and all(anchors)
+                   and all(end is not None and end <= anchor[0] for end, anchor in zip(ends, anchors[1:])))
+        if aligned:
+            for original, crop in zip(native_charts, crops):
+                original["payload"]["image_path"] = crop["payload"]["image_path"]
+                original["provenance"].update(page_no=crop["provenance"]["page_no"], bbox=crop["provenance"]["bbox"])
+        native_text = {str(value) for block in blocks for value in block["payload"].get("cells", {}).values()}
+        for block in visual_blocks:
+            kind = block["type"]
+            if native_charts and kind == "figure" and block["provenance"]["source_label"] == "chart":
+                if not aligned:
+                    # Keep unmatched visual evidence without generating competing chart values.
+                    block["provenance"]["source_label"] = "xlsx_chart_preview"
+                    merged_blocks.append(block)
+                continue
+            if kind == "table":
+                parser = _HTMLTableParser()
+                parser.feed(block["payload"].get("html") or "")
+                recognized = {c["text"] for row in parser.rows for c in row if c["text"]}
+                # The workbook already supplies OCR tables that echo native cells.
+                if len(native_text.intersection(recognized)) >= 2:
+                    continue
+            elif kind not in ("figure", "formula", "code", "caption"):
+                continue
+            elif kind == "caption" and block["text"] in native_text:
+                continue
+            merged_blocks.append(block)
 
-    _emit(on_progress, "core", "unify", f"Merged {len(merged_blocks)} blocks across {len(ordered_names)} sheet(s)")
-    unified = {
+    for order, block in enumerate(merged_blocks, 1):
+        block["id"] = f"b_{order:04d}"
+        block["order"] = order
+    unify_ms += _ms(started)
+    _emit(on_progress, "core", "unify", f"Merged {len(merged_blocks)} blocks across {len(native)} sheet(s) using native XLSX cells")
+
+    return {
         "schema_version": SCHEMA_VERSION,
         "document": {
             "doc_id": insp.source_path.stem,
             "source_file": insp.source_path.name,
             "source_format": "xlsx",
-            "parser_backend": "xml_docling+pdf_paddle",
+            "parser_backend": "xml_xlsx+pdf_paddle" if dirty_pages else "xml_xlsx",
             "sheet_name": None,
-            "num_pages": len(dirty_pages) if dirty_pages else None,
+            "num_pages": len(dirty_pages) or None,
             "languages": [],
             "red_flags": list(insp.red_flags),
         },
         "pages": dirty_pages,
         "blocks": merged_blocks,
-    }
-    return unified, parse_ms, unify_ms
+    }, parse_ms, unify_ms
 
 
 def parse(
@@ -258,7 +226,7 @@ def parse(
         _emit(on_progress, "pre", "inspect", f"Clean layout → routed to {insp_res.target_format.upper()}")
 
     # 2. Core parser + Unify into Unified Schema v1.0.0
-    if insp_res.sheet_order:
+    if insp_res.source_path.suffix.lower() == ".xlsx":
         unified, parse_ms, unify_ms = _merge_xlsx_sheets(insp_res, on_progress=on_progress)
     elif insp_res.target_format == "pdf":
         _emit(on_progress, "core", "parse", "Parsing PDF via PaddleOCR-VL...")
@@ -279,9 +247,40 @@ def parse(
         )
         recovered_cnt = 0
         docx_comments_cnt = 0
+        ext_img_cnt = 0
         if insp_res.source_path.suffix.lower() == ".docx":
+            import zipfile
+
             recovered_cnt = recover_docx_overlapping_textboxes(unified, insp_res.source_path)
             docx_comments_cnt = attach_docx_comments(unified, insp_res.source_path)
+            with zipfile.ZipFile(insp_res.source_path) as zf:
+                ext_imgs = extract_external_image_links(zf, "word/document.xml")
+            if ext_imgs:
+                blks = unified.setdefault("blocks", [])
+                for ext_idx, (rid, target) in enumerate(ext_imgs, start=1):
+                    order = len(blks) + 1
+                    resolved_img = resolve_external_image_asset(
+                        insp_res.source_path.parent, target, doc_dir, "docx_ext", ext_idx
+                    )
+                    blks.append({
+                        "id": f"b_{order:04d}",
+                        "order": order,
+                        "type": "figure",
+                        "heading_path": [],
+                        "text": "",
+                        "payload": {"caption": "", "image_path": resolved_img, "external_src": target, "ocr_text": ""},
+                        "enrichment": None,
+                        "provenance": {
+                            "page_no": 1,
+                            "page_end": None,
+                            "bbox": None,
+                            "source_backend": "xml_docx",
+                            "source_label": "docx_external_image",
+                            "source_id": rid,
+                        },
+                        "include_in_markdown": True,
+                    })
+                ext_img_cnt = len(ext_imgs)
         unify_ms = _ms(t0)
         msg = f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL"
         extras: list[str] = []
@@ -289,8 +288,18 @@ def parse(
             extras.append(f"recovered {recovered_cnt} overlapping DOCX textbox(es)")
         if docx_comments_cnt:
             extras.append(f"{docx_comments_cnt} DOCX comment thread(s)")
+        if ext_img_cnt:
+            extras.append(f"{ext_img_cnt} external image link(s)")
+        if Path(input_path).suffix.lower() == ".pdf":
+            restored = restore_pdf_text_layer(unified, insp_res.source_path)
+            annotations = attach_pdf_annotations(unified, insp_res.source_path)
+            extras.extend((f"{restored} native PDF text block(s)", f"{annotations} native PDF annotation(s)"))
+        elif Path(input_path).suffix.lower() in IMAGE_EXTS:
+            raster_figures = attach_raster_figures(unified, Path(input_path), doc_dir)
+            if raster_figures:
+                extras.append(f"{raster_figures} source raster figure(s)")
         if extras:
-            msg += f" ({', '.join(extras)} from OOXML)"
+            msg += f" ({', '.join(extras)})"
         _emit(on_progress, "core", "unify", msg)
     elif insp_res.target_format == "docx" and insp_res.method == "native_ooxml":
         _emit(on_progress, "core", "parse", "Parsing DOCX natively from OOXML (including off-page, oMath, footnotes & comments)...")
@@ -299,6 +308,7 @@ def parse(
             insp_res.output_path,
             output_dir=doc_dir,
             red_flags=insp_res.red_flags,
+            source_dir=insp_res.source_path.parent,
         )
         parse_ms = _ms(t0)
         unify_ms = 0
@@ -310,6 +320,7 @@ def parse(
             insp_res.output_path,
             output_dir=doc_dir,
             red_flags=insp_res.red_flags,
+            source_dir=insp_res.source_path.parent,
         )
         parse_ms = _ms(t0)
         unify_ms = 0
@@ -328,12 +339,22 @@ def parse(
             output_dir=doc_dir,
         )
         docx_comments_cnt = 0
+        markup_cnt = 0
+        orig_ext = Path(input_path).suffix.lower()
         if insp_res.source_path.suffix.lower() == ".docx":
             docx_comments_cnt = attach_docx_comments(unified, insp_res.source_path)
+        elif orig_ext == ".txt":
+            markup_cnt = restore_txt_linebreaks(unified, insp_res.output_path)
+        elif insp_res.target_format == "md":
+            markup_cnt = enrich_markdown_from_source(unified, insp_res.source_path, doc_dir)
+        elif insp_res.target_format == "html":
+            markup_cnt = enrich_html_from_source(unified, insp_res.source_path, doc_dir)
         unify_ms = _ms(t0)
         msg = f"Unified {len(unified.get('blocks') or [])} blocks from Docling"
         if docx_comments_cnt:
             msg += f" ({docx_comments_cnt} DOCX comment thread(s) from OOXML)"
+        elif markup_cnt:
+            msg += f" ({markup_cnt} source structure update(s))"
         _emit(on_progress, "core", "unify", msg)
 
     verify_usage: dict[str, Any] = {}
@@ -343,7 +364,10 @@ def parse(
 
         t0 = time.perf_counter()
         verify_usage = verify_scan_text(
-            unified, insp_res.output_path, lambda msg: _emit(on_progress, "core", "verify", msg),
+            unified,
+            insp_res.output_path,
+            lambda msg: _emit(on_progress, "core", "verify", msg),
+            source_is_raster=Path(input_path).suffix.lower() in IMAGE_EXTS,
         )
         verify_ms = _ms(t0)
 

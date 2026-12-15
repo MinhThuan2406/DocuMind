@@ -109,6 +109,7 @@ def inspect_office_red_flags(path: str | Path) -> tuple[str, ...]:
 def inspect_xlsx_sheet_red_flags(path: str | Path) -> dict[str, tuple[str, ...]]:
     """Inspect each sheet of an .xlsx file for drawings, images, charts, SmartArt, or OLE embeddings."""
     import openpyxl
+    from backend.parsing.parser.xlsx_native import worksheet_relationships
 
     src = Path(path)
     if src.suffix.lower() != ".xlsx":
@@ -129,18 +130,17 @@ def inspect_xlsx_sheet_red_flags(path: str | Path) -> dict[str, tuple[str, ...]]
     try:
         with zipfile.ZipFile(src, "r") as zf:
             names = set(zf.namelist())
-            for idx, name in enumerate(sheet_names, start=1):
-                rels_path = f"xl/worksheets/_rels/sheet{idx}.xml.rels"
-                if rels_path in names:
-                    rels_data = zf.read(rels_path)
-                    if b"drawing" in rels_data and "drawings" not in sheet_flags[name]:
-                        sheet_flags[name].append("drawings")
-                    if b"diagram" in rels_data:
-                        sheet_flags[name].append("smartart")
-                    if b"oleObject" in rels_data or b"embeddings" in rels_data:
-                        sheet_flags[name].append("ole_object")
-                    if b"/ink" in rels_data or b"inkml" in rels_data.lower():
-                        sheet_flags[name].append("ink")
+            for name, relationships in worksheet_relationships(zf).items():
+                kinds = {kind for kind, _ in relationships.values()}
+                targets = {target.lower() for _, target in relationships.values()}
+                if "drawing" in kinds:
+                    sheet_flags[name].append("drawings")
+                if any(kind.startswith("diagram") for kind in kinds):
+                    sheet_flags[name].append("smartart")
+                if "oleObject" in kinds or any("/embeddings/" in target for target in targets):
+                    sheet_flags[name].append("ole_object")
+                if any(kind.lower().startswith("ink") for kind in kinds) or any("/ink/" in t for t in targets):
+                    sheet_flags[name].append("ink")
             if any("/ink/" in n for n in names):
                 for name in sheet_names:
                     if "ink" not in sheet_flags[name] and "drawings" in sheet_flags[name]:
@@ -583,7 +583,7 @@ def inspect(
     if ext == ".docx":
         flags = inspect_office_red_flags(src)
         use_native_docx = os.getenv("DOCX_NATIVE_ENABLED", "1").strip().lower() not in ("0", "false", "off")
-        needs_ocr_fallback = any(f in ("corrupt_ooxml", "ink", "ole_object") for f in flags)
+        needs_ocr_fallback = any(f in ("corrupt_ooxml", "ole_object") for f in flags)
         if use_native_docx and not needs_ocr_fallback:
             dst = out_dir / src.name
             if dst.resolve() != src:

@@ -29,7 +29,11 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
         lvl = max(1, min(int(payload.get("level") or 1), 6))
         rendered = f"{'#' * lvl} {text}" if text else ""
     elif btype == "paragraph":
-        rendered = re.sub(r"\n{3,}", "\n\n", text)
+        cleaned = re.sub(r"\n{3,}", "\n\n", text)
+        if payload.get("blockquote") and cleaned:
+            rendered = "\n".join(f"> {ln}" if ln else ">" for ln in cleaned.splitlines())
+        else:
+            rendered = cleaned
     elif btype == "list":
         ordered = bool(payload.get("ordered", False))
         lines: list[str] = []

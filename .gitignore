@@ -42,6 +42,7 @@ data/inputs/runs/*
 data/outputs/runs/*
 !data/outputs/runs/.gitkeep
 data/inputs/uploads/
+data/inputs/demo/smoke/
 data/outputs/baselines/
 ~$*
 

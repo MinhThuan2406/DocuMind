@@ -408,6 +408,10 @@ async def _generate_with_retry_async(
                         pass
                 await asyncio.sleep(sleep_s)
                 chosen, wait_s = active_router.try_acquire(pool, rpm=rpm)
+                if chosen is None and attempt == max_attempts - 1 and 0 < wait_s <= 15.0:
+                    _LOGGER.info("Waiting %.1fs for a Gemini model to leave cooldown before the final call", wait_s)
+                    await asyncio.sleep(wait_s)
+                    chosen, wait_s = active_router.try_acquire(pool, rpm=rpm)
                 if chosen is None:
                     if wait_s < 0:
                         break

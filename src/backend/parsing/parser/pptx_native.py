@@ -29,10 +29,15 @@ from PIL import Image
 
 from backend.parsing.parser.ooxml_comments import (
     _build_comment_block,
+    extract_external_image_links,
     extract_pptx_slide_comments,
     load_pptx_authors,
+    resolve_external_image_asset,
 )
 from backend.parsing.parser.unify import SCHEMA_VERSION
+from backend.parsing.parser.xlsx_native import _read_chart
+from backend.parsing.post_processing.enrich.schema import DiagramData, DiagramEdge, DiagramNode
+from backend.parsing.post_processing.enrich.utils import json_to_mermaid
 from backend.parsing.pre_processing.normalize import convert_with_libreoffice
 
 EMU_PER_PT = 12700.0
@@ -251,16 +256,29 @@ def _unwrap_alternate_content(ac_elem: ET.Element) -> list[ET.Element]:
     return []
 
 
+_SUBSCRIPT_MAP = str.maketrans("₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₕₖₗₘₙₚₛₜ", "0123456789+-=()aeoxhklmnpst")
+_SUPERSCRIPT_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ", "0123456789+-=()ni")
+_SUBSCRIPT_RUN_RE = re.compile(r"([₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₕₖₗₘₙₚₛₜ]+)")
+_SUPERSCRIPT_RUN_RE = re.compile(r"([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ]+)")
+
+
 def _extract_math_text(elem: ET.Element, *, latex: bool = False) -> str:
     """Recursively convert an OOXML `m:oMath` / `a14:m` subtree to readable text or LaTeX."""
 
     def _norm(s: str) -> str:
-        s = unicodedata.normalize("NFKC", s)
         if latex:
+            s = _SUBSCRIPT_RUN_RE.sub(lambda m: f"_{{{m.group(1).translate(_SUBSCRIPT_MAP)}}}", s)
+            s = _SUPERSCRIPT_RUN_RE.sub(lambda m: f"^{{{m.group(1).translate(_SUPERSCRIPT_MAP)}}}", s)
+            s = unicodedata.normalize("NFKC", s)
             for ch, rep in _LATEX_SYMBOL_MAP.items():
                 if ch in s:
                     s = s.replace(ch, rep)
-        return s
+            return s
+        # Keep Unicode sub/superscripts intact in plain-text math mode
+        return "".join(
+            ch if (_SUBSCRIPT_RUN_RE.fullmatch(ch) or _SUPERSCRIPT_RUN_RE.fullmatch(ch)) else unicodedata.normalize("NFKC", ch)
+            for ch in s
+        )
 
     def _walk(node: ET.Element) -> str:
         loc = _tag_local(node.tag)
@@ -683,6 +701,77 @@ class _RawItem:
     end_cxn_id: str = ""
     has_fill_or_border: bool = False
     formula_display_text: str = ""
+    formula_is_display: bool = True
+
+
+def _build_native_diagram_enrichment(members: list[_RawItem]) -> dict[str, Any] | None:
+    """Build deterministic DiagramData enrichment directly from OOXML shapes & attached connectors."""
+    shapes = [m for m in members if m.kind == "shape" and m.text and m.shape_id]
+    connectors = [m for m in members if m.kind == "connector"]
+    if len(shapes) < 2 or not connectors:
+        return None
+    shape_by_id = {m.shape_id: m for m in shapes}
+    if not all(c.st_cxn_id in shape_by_id and c.end_cxn_id in shape_by_id for c in connectors):
+        return None
+
+    ordered_shapes = sorted(
+        shapes,
+        key=lambda m: (round(m.orig_bbox_pt[1] / 24.0), m.orig_bbox_pt[0], m.z_order),
+    )
+    sid_to_nid: dict[str, str] = {}
+    nodes: list[DiagramNode] = []
+    for idx, shp in enumerate(ordered_shapes, start=1):
+        nid = f"N{idx}"
+        sid_to_nid[shp.shape_id] = nid
+        label = " ".join(shp.text.split())
+        kind = "decision" if label.endswith("?") else "process"
+        nodes.append(DiagramNode(id=nid, label=label, kind=kind, order=idx))
+
+    edges: list[DiagramEdge] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for cxn in sorted(connectors, key=lambda c: c.z_order):
+        src_nid = sid_to_nid[cxn.st_cxn_id]
+        dst_nid = sid_to_nid[cxn.end_cxn_id]
+        if (src_nid, dst_nid) in seen_pairs:
+            continue
+        seen_pairs.add((src_nid, dst_nid))
+        edges.append(
+            DiagramEdge(
+                source=src_nid,
+                target=dst_nid,
+                direction="uni",
+                order=len(edges) + 1,
+            )
+        )
+    if not edges:
+        return None
+
+    xs = [v for m in ordered_shapes for v in (m.orig_bbox_pt[0], m.orig_bbox_pt[2])]
+    ys = [v for m in ordered_shapes for v in (m.orig_bbox_pt[1], m.orig_bbox_pt[3])]
+    layout_dir = "LR" if (max(xs) - min(xs)) >= (max(ys) - min(ys)) else "TD"
+    diagram = DiagramData(
+        diagram_type="flowchart",
+        layout_direction=layout_dir,
+        nodes=nodes,
+        edges=edges,
+    )
+    mermaid = json_to_mermaid(diagram)
+    node_summary = " → ".join(n.label for n in nodes[:6])
+    desc = f"Flowchart diagram with {len(nodes)} nodes and {len(edges)} directed connections ({node_summary})."
+    return {
+        "image_type": "diagram_json",
+        "description": desc,
+        "extracted_text": "",
+        "table_html": "",
+        "formula_latex": "",
+        "tables": [],
+        "formulas": [],
+        "charts": [],
+        "diagram_json": diagram.model_dump(),
+        "diagram_xml": None,
+        "diagram_mermaid": mermaid,
+        "chart_mermaid": [],
+    }
 
 
 def _detect_connector_diagram_clusters(
@@ -981,6 +1070,7 @@ def parse_pptx_native(
     *,
     output_dir: str | Path,
     red_flags: tuple[str, ...] = (),
+    source_dir: Path | None = None,
     soffice_path: str | None = None,
     timeout: int = 120,
 ) -> dict[str, Any]:
@@ -1196,11 +1286,11 @@ def parse_pptx_native(
                         formula_latex = standalone_latex or "\n".join(part for part in mixed_math if part)
                         if formula_latex:
                             source_text = ""
-                            if not standalone_latex:
+                            if not standalone_latex or child in fallback_bodies:
                                 source_text = "\n".join(
                                     _extract_paragraph_text(p)[0]
                                     for p in fallback_bodies.get(child, tx_body).findall(f"{{{_A_NS}}}p")
-                                )
+                                ).strip()
                             raw_items.append(
                                 _RawItem(
                                     kind="formula",
@@ -1212,6 +1302,7 @@ def parse_pptx_native(
                                     rot_deg=rot_deg,
                                     text=formula_latex,
                                     formula_display_text=source_text,
+                                    formula_is_display=bool(standalone_latex),
                                 )
                             )
                             continue
@@ -1418,7 +1509,7 @@ def parse_pptx_native(
                             "type": "formula",
                             "heading_path": list(heading_path),
                             "text": it.formula_display_text,
-                            "payload": {"latex": it.text, "display": not bool(it.formula_display_text)},
+                            "payload": {"latex": it.text, "display": it.formula_is_display},
                             "enrichment": None,
                             "provenance": {
                                 "page_no": s_idx,
@@ -1497,11 +1588,33 @@ def parse_pptx_native(
                         fig_seq += 1
                         img_rel = f"imgs/p{s_idx:02d}_chart_{fig_seq:04d}.png"
                         img_abs = out_dir / img_rel
-                        if not _crop_pdf_region(
+                        cropped = _crop_pdf_region(
                             pdf_doc, page_cache, s_idx - 1, it.bbox_pt, page_w_pt, page_h_pt, img_abs
-                        ):
+                        )
+                        native_chart = (
+                            _read_chart(zf, it.chart_zip_path)
+                            if it.chart_zip_path and it.chart_zip_path in zf.namelist()
+                            else None
+                        )
+                        if not cropped and native_chart is None:
                             continue
                         grounding = _extract_chart_grounding_text(zf, it.chart_zip_path)
+                        payload: dict[str, Any] = {
+                            "caption": native_chart.title if native_chart is not None else "",
+                            "image_path": img_rel if cropped else "",
+                            "ocr_text": grounding,
+                        }
+                        if it.chart_zip_path:
+                            payload["chart_part"] = it.chart_zip_path
+                        enrichment = (
+                            {
+                                "image_type": "chart",
+                                "charts": [native_chart.model_dump()],
+                                "chart_mermaid": [json_to_mermaid(native_chart)],
+                            }
+                            if native_chart is not None
+                            else None
+                        )
                         order += 1
                         blocks.append({
                             "id": f"b_{order:04d}",
@@ -1509,8 +1622,8 @@ def parse_pptx_native(
                             "type": "figure",
                             "heading_path": list(heading_path),
                             "text": "",
-                            "payload": {"caption": "", "image_path": img_rel, "ocr_text": grounding},
-                            "enrichment": None,
+                            "payload": payload,
+                            "enrichment": enrichment,
                             "provenance": {
                                 "page_no": s_idx,
                                 "page_end": None,
@@ -1531,6 +1644,7 @@ def parse_pptx_native(
                         ):
                             continue
                         grounding = " | ".join(m.text for m in members if m.kind == "shape" and m.text)
+                        native_enrichment = _build_native_diagram_enrichment(members)
                         order += 1
                         blocks.append({
                             "id": f"b_{order:04d}",
@@ -1539,7 +1653,7 @@ def parse_pptx_native(
                             "heading_path": list(heading_path),
                             "text": "",
                             "payload": {"caption": "", "image_path": img_rel, "ocr_text": grounding},
-                            "enrichment": None,
+                            "enrichment": native_enrichment,
                             "provenance": {
                                 "page_no": s_idx,
                                 "page_end": None,
@@ -1570,6 +1684,29 @@ def parse_pptx_native(
                             "source_backend": "xml_pptx",
                             "source_label": "pptx_notes",
                             "source_id": f"s{s_idx}_notes",
+                        },
+                        "include_in_markdown": True,
+                    })
+
+                asset_root = source_dir or src.parent
+                for ext_idx, (rid, target) in enumerate(extract_external_image_links(zf, f"ppt/slides/slide{s_idx}.xml"), start=1):
+                    order += 1
+                    resolved_img = resolve_external_image_asset(asset_root, target, out_dir, f"s{s_idx}_ext", ext_idx)
+                    blocks.append({
+                        "id": f"b_{order:04d}",
+                        "order": order,
+                        "type": "figure",
+                        "heading_path": list(heading_path),
+                        "text": "",
+                        "payload": {"caption": "", "image_path": resolved_img, "external_src": target, "ocr_text": ""},
+                        "enrichment": None,
+                        "provenance": {
+                            "page_no": s_idx,
+                            "page_end": None,
+                            "bbox": None,
+                            "source_backend": "xml_pptx",
+                            "source_label": "pptx_external_image",
+                            "source_id": f"s{s_idx}_{rid}",
                         },
                         "include_in_markdown": True,
                     })

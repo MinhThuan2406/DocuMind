@@ -549,6 +549,13 @@ async def enrich_async(
     for b in blocks:
         if b.get("type") != "figure":
             continue
+        src_label = (b.get("provenance") or {}).get("source_label")
+        if src_label in ("xlsx_chart", "xlsx_chart_preview"):
+            continue
+        if src_label in ("docx_chart", "pptx_chart", "pptx_chart_off_canvas") and (b.get("enrichment") or {}).get("charts"):
+            continue
+        if src_label in ("pptx_diagram", "pptx_diagram_off_canvas") and (b.get("enrichment") or {}).get("diagram_json"):
+            continue
         rel_img = (b.get("payload") or {}).get("image_path") or ""
         if not rel_img:
             continue
@@ -653,13 +660,15 @@ async def enrich_async(
                 ),
             )
             blk["enrichment"] = res
+            blk.pop("enrichment_error", None)
             done_count += 1
             suffix = " [cache]" if from_cache else ""
             _emit(f"Enriched {done_count}/{total}: table {idx}/{len(table_blocks)}{suffix}")
         except Exception as exc:
             done_count += 1
             failed_count += 1
-            _emit(f"Failed {done_count}/{total}: table {idx}/{len(table_blocks)} ({_format_exc(exc)})")
+            blk["enrichment_error"] = _format_exc(exc)
+            _emit(f"Failed {done_count}/{total}: table {idx}/{len(table_blocks)} {blk['id']} ({blk['enrichment_error']})")
 
     async def _run_formula(idx: int, blk: dict[str, Any]) -> None:
         nonlocal done_count, failed_count

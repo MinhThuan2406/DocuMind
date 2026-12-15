@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import logging
 from collections.abc import Callable
+from html.parser import HTMLParser
 from typing import Any
 
 import cv2
@@ -25,6 +27,44 @@ from backend.parsing.post_processing.utils import (
     _resolve_model,
     build_generate_config,
 )
+
+_LOG = logging.getLogger(__name__)
+_STRIKE_TAGS = {"del", "s", "strike"}
+
+
+class _TableContent(HTMLParser):
+    """Record markup and text with strikethrough wrappers removed."""
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.parts: list[tuple] = []
+        self.depth = 0
+        self.valid = True
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _STRIKE_TAGS:
+            self.valid &= not attrs
+            self.depth += 1
+        else:
+            self.parts.append(("start", tag, sorted(dict(attrs).items())))
+
+    def handle_endtag(self, tag):
+        if tag in _STRIKE_TAGS:
+            self.depth -= 1
+            self.valid &= self.depth >= 0
+        else:
+            self.parts.append(("end", tag))
+
+    def handle_data(self, data):
+        if self.parts and self.parts[-1][0] == "text":
+            self.parts[-1] = ("text", self.parts[-1][1] + data)
+        else:
+            self.parts.append(("text", data))
+
+    def signature(self):
+        return [part for part in self.parts if part[0] != "text" or part[1].strip()]
 
 
 class StrikeBlockResult(BaseModel):
@@ -299,6 +339,13 @@ async def annotate_block_with_gemini_async(
 
     if btype == "table" and res.annotated_table_html.strip():
         annotated_html = res.annotated_table_html.strip()
+        original = _TableContent(payload.get("html") or "")
+        candidate = _TableContent(annotated_html)
+        if not candidate.valid or candidate.depth or original.signature() != candidate.signature():
+            _LOG.warning("Rejected strikethrough rewrite of table %s: content or structure changed", block.get("id"))
+            return False
+        if annotated_html == payload.get("html"):
+            return False
         payload["html"] = annotated_html
         cap = (payload.get("caption") or "").strip()
         if cap and not (cap.startswith("~~") and cap.endswith("~~")) and "<del" not in cap.lower():

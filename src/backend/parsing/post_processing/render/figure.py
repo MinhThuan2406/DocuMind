@@ -132,9 +132,13 @@ def render_figure(payload: dict[str, Any], enrichment: dict[str, Any] | None, mo
     parts: list[str] = []
 
     if not enrichment:
+        external_src = (payload.get("external_src") or "").strip()
         if mode == "preview" and img_path:
             img_md = f"![{caption}]({img_path})"
             return f"{img_md}\n\n*{caption}*" if caption else img_md
+        if external_src and not img_path:
+            label = caption or external_src
+            return f"[External image: {label}]({external_src})"
         return f"**{caption}**" if caption else ""
 
     itype = enrichment.get("image_type", "picture")
