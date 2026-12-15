@@ -63,19 +63,72 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
     elif btype == "footnote":
         if text:
             if mode == "index":
-                rendered = f"> *Footnote:* {text}"
+                rendered = f"*Footnote:* {text}"
             else:
                 marker = (payload.get("marker") or "").strip()
                 if marker and text.startswith(marker):
                     rest = text[len(marker):].lstrip()
-                    rendered = f"> **{marker}** {rest}" if rest else f"> **{marker}**"
+                    rendered = f"**{marker}** {rest}" if rest else f"**{marker}**"
                 else:
-                    rendered = f"> {text}"
+                    rendered = text
+    elif btype == "comment":
+        author = (payload.get("author") or "").strip()
+        resolved = bool(payload.get("resolved", False))
+        anchor = (payload.get("anchor_text") or "").strip()
+        replies = payload.get("replies") or []
+        kind = (payload.get("kind") or "comment").strip().lower()
+        kind_title = "Note" if kind in ("cell_note", "sticky_note") else "Comment"
+        meta_parts: list[str] = []
+        if author:
+            meta_parts.append(author)
+        if resolved:
+            meta_parts.append("resolved")
+        if anchor:
+            short_anchor = anchor if len(anchor) <= 60 else anchor[:57] + "..."
+            meta_parts.append(f'on "{short_anchor}"')
+        meta_str = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+        label = f"*{kind_title}" if mode == "index" else f"**{kind_title}"
+        label_end = "*" if mode == "index" else "**"
+        lines = []
+        if text:
+            t_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            lines.append(f"{label}{meta_str}:{label_end} {t_lines[0]}")
+            for extra_ln in t_lines[1:]:
+                lines.append(extra_ln)
+        elif replies:
+            lines.append(f"{label}{meta_str}:{label_end}")
+        for rep in replies:
+            if not isinstance(rep, dict):
+                continue
+            r_txt = (rep.get("text") or "").strip()
+            if not r_txt:
+                continue
+            r_author = (rep.get("author") or "").strip()
+            r_prefix = f"Reply ({r_author}):" if r_author else "Reply:"
+            r_lines = [ln.strip() for ln in r_txt.splitlines() if ln.strip()]
+            if mode == "index":
+                lines.append(f"- *{r_prefix}* {r_lines[0]}")
+            else:
+                lines.append(f"- **{r_prefix}** {r_lines[0]}")
+            for extra_r in r_lines[1:]:
+                lines.append(f"  {extra_r}")
+        rendered = "\n".join(lines)
+    elif btype == "note":
+        if text:
+            n_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            prefix = "*Speaker Note:*" if mode == "index" else "**Speaker Note:**"
+            out_lines = [f"{prefix} {n_lines[0]}"]
+            for extra_ln in n_lines[1:]:
+                out_lines.append(extra_ln)
+            rendered = "\n".join(out_lines)
     elif btype == "caption":
         if mode == "index" and payload.get("target_block_id"):
             rendered = ""
         else:
             rendered = f"*{text}*" if text else ""
+    elif btype in ("header", "footer"):
+        if text:
+            rendered = f"*{text}*" if mode == "preview" else text
 
     return rendered.strip()
 

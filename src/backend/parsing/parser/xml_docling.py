@@ -9,10 +9,12 @@ import json
 import os
 import tempfile
 import threading
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from backend.parsing.post_processing.annotate.notes.docx import prepare_docx_with_comment_markers
 from backend.parsing.post_processing.annotate.strikethrough.xml import prepare_office_with_strike_markers
 
 _converter_lock = threading.Lock()
@@ -68,11 +70,14 @@ def parse_with_docling(input_path: str | Path) -> DoclingParseResult:
 
     converter = _get_converter()
     enable_strike = os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off")
-    if enable_strike:
-        with prepare_office_with_strike_markers(src) as docling_src:
-            doc = converter.convert(str(docling_src)).document
-    else:
-        doc = converter.convert(str(src)).document
+    enable_notes = os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off")
+    with ExitStack() as stack:
+        docling_src = src
+        if enable_strike:
+            docling_src = stack.enter_context(prepare_office_with_strike_markers(docling_src))
+        if enable_notes:
+            docling_src = stack.enter_context(prepare_docx_with_comment_markers(docling_src))
+        doc = converter.convert(str(docling_src)).document
     data = doc.export_to_dict()
 
     json_path = src.parent / f"{src.stem}.json"

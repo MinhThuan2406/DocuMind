@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import sys
 import threading
@@ -12,6 +14,39 @@ from pathlib import Path
 
 _COM_LOCK = threading.Lock()
 _SUPPORTED_EXTS = {".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt"}
+
+
+def _export_word_comment_positions(doc: object, pdf_dst: Path) -> None:
+    """Best-effort export of exact Word COM comment `(page_no, x_pt, y_pt)` sidecar JSON next to `pdf_dst`."""
+    try:
+        comments = getattr(doc, "Comments", None)
+        if comments is None or int(comments.Count) <= 0:
+            return
+        entries: list[dict[str, object]] = []
+        for idx in range(1, int(comments.Count) + 1):
+            try:
+                cm = comments(idx)
+                scope = cm.Scope
+                page_no = int(scope.Information(3))  # wdActiveEndPageNumber
+                x_pt = float(scope.Information(5))   # wdHorizontalPositionRelativeToPage
+                y_pt = float(scope.Information(6))   # wdVerticalPositionRelativeToPage
+                if page_no > 0 and x_pt >= 0.0 and y_pt >= 0.0:
+                    entries.append({
+                        "index": int(getattr(cm, "Index", idx)),
+                        "author": str(getattr(cm, "Author", "") or "").strip(),
+                        "text": str(getattr(cm.Range, "Text", "") or "").strip(),
+                        "anchor": str(getattr(scope, "Text", "") or "").strip()[:140],
+                        "page_no": page_no,
+                        "x_pt": round(x_pt, 2),
+                        "y_pt": round(y_pt, 2),
+                    })
+            except Exception:
+                continue
+        if entries:
+            sidecar = pdf_dst.with_suffix(".word_comments.json")
+            sidecar.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        return
 
 
 def convert_local_com(input_path: str | Path, output_path: str | Path) -> Path:
@@ -48,6 +83,7 @@ def convert_local_com(input_path: str | Path, output_path: str | Path) -> Path:
                         ReadOnly=True,
                         AddToRecentFiles=False,
                     )
+                    _export_word_comment_positions(doc, dst)
                     doc.ExportAsFixedFormat(OutputFileName=str(dst), ExportFormat=17)
                 finally:
                     if doc is not None:
@@ -124,9 +160,11 @@ def convert_with_office_com(
         headers={"Content-Type": "application/octet-stream"},
         method="POST",
     )
+    sidecar_b64 = ""
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             pdf_bytes = resp.read()
+            sidecar_b64 = resp.headers.get("X-Word-Comments-B64") or ""
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"Office COM server error HTTP {exc.code} ({src.name}): {detail}") from exc
@@ -139,4 +177,9 @@ def convert_with_office_com(
     if not pdf_bytes.startswith(b"%PDF"):
         raise RuntimeError(f"Office COM server returned non-PDF response for {src.name}")
     dst.write_bytes(pdf_bytes)
+    if sidecar_b64:
+        try:
+            dst.with_suffix(".word_comments.json").write_bytes(base64.b64decode(sidecar_b64))
+        except Exception:
+            pass
     return dst

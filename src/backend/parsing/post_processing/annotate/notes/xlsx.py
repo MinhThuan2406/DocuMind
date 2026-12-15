@@ -1,0 +1,417 @@
+"""XLSX Threaded Comments & Legacy Cell Notes extraction (with empty-cell Col/Row context & dedup)."""
+
+from __future__ import annotations
+
+import posixpath
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from backend.parsing.post_processing.annotate.notes.linker import (
+    find_text_rect_in_pdf,
+    match_block_by_bbox,
+    scale_pdf_rect_to_page,
+)
+from backend.parsing.post_processing.annotate.notes.schema import (
+    CommentItem,
+    CommentReply,
+    clean_ws,
+    compact_text,
+)
+
+_SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_CELL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$", re.IGNORECASE)
+_THREADED_MIRROR_PREFIX = "[threaded comment]"
+
+
+def _tag_local(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _resolve_rels(zf: zipfile.ZipFile, part_path: str) -> dict[str, tuple[str, str]]:
+    parent = posixpath.dirname(part_path)
+    base = posixpath.basename(part_path)
+    rels_path = posixpath.join(parent, "_rels", f"{base}.rels") if parent else f"_rels/{base}.rels"
+    if rels_path not in zf.namelist():
+        return {}
+    try:
+        root = ET.fromstring(zf.read(rels_path))
+    except ET.ParseError:
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for rel in root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
+        rid = rel.attrib.get("Id", "")
+        rtype = rel.attrib.get("Type", "")
+        target = rel.attrib.get("Target", "")
+        if not rid or not target or rel.attrib.get("TargetMode") == "External":
+            continue
+        norm_t = posixpath.normpath(posixpath.join(parent, target)) if not target.startswith("/") else target.lstrip("/")
+        out[rid] = (rtype, norm_t)
+    return out
+
+
+def _col_to_num(col: str) -> int:
+    n = 0
+    for ch in col.upper():
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n
+
+
+def _parse_cell_ref(ref: str) -> tuple[str, int, int] | None:
+    m = _CELL_REF_RE.match((ref or "").strip())
+    if not m:
+        return None
+    col_s, row_s = m.group(1).upper(), int(m.group(2))
+    return col_s, _col_to_num(col_s), row_s
+
+
+def _load_shared_strings(zf: zipfile.ZipFile) -> list[str]:
+    if "xl/sharedStrings.xml" not in zf.namelist():
+        return []
+    try:
+        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+    except ET.ParseError:
+        return []
+    out: list[str] = []
+    for si in root.findall(f"{{{_SS_NS}}}si"):
+        parts = [t.text for t in si.iter() if _tag_local(t.tag) == "t" and t.text]
+        out.append(clean_ws("".join(parts)))
+    return out
+
+
+def _load_persons(zf: zipfile.ZipFile) -> dict[str, str]:
+    persons: dict[str, str] = {}
+    for name in zf.namelist():
+        if name.startswith("xl/persons/") and name.endswith(".xml"):
+            try:
+                root = ET.fromstring(zf.read(name))
+            except ET.ParseError:
+                continue
+            for el in root:
+                if _tag_local(el.tag) == "person":
+                    pid = el.attrib.get("id", "")
+                    dname = (el.attrib.get("displayName") or "").strip()
+                    if pid and dname:
+                        persons[pid] = dname
+    return persons
+
+
+def _load_sheet_cells(zf: zipfile.ZipFile, sheet_path: str, shared: list[str]) -> dict[str, str]:
+    """Read `{cell_ref: display_text}` from a worksheet XML."""
+    try:
+        root = ET.fromstring(zf.read(sheet_path))
+    except ET.ParseError:
+        return {}
+    cells: dict[str, str] = {}
+    for c in root.iter(f"{{{_SS_NS}}}c"):
+        ref = (c.attrib.get("r") or "").upper()
+        if not ref:
+            continue
+        ctype = c.attrib.get("t", "")
+        val = ""
+        if ctype == "s":
+            v_el = c.find(f"{{{_SS_NS}}}v")
+            if v_el is not None and v_el.text and v_el.text.isdigit():
+                idx = int(v_el.text)
+                if 0 <= idx < len(shared):
+                    val = shared[idx]
+        elif ctype == "inlineStr":
+            parts = [t.text for t in c.iter() if _tag_local(t.tag) == "t" and t.text]
+            val = clean_ws("".join(parts))
+        else:
+            v_el = c.find(f"{{{_SS_NS}}}v")
+            if v_el is not None and v_el.text:
+                val = clean_ws(v_el.text)
+        if val:
+            cells[ref] = val
+    return cells
+
+
+def _cell_context(ref: str, cells: dict[str, str]) -> tuple[str, str, str, int | None]:
+    """Return `(cell_val, col_header, row_label, row_idx)` for `ref` (works even when `ref` is empty)."""
+    parsed = _parse_cell_ref(ref)
+    if parsed is None:
+        return cells.get(ref.upper(), ""), "", "", None
+    col_s, col_n, row_idx = parsed
+    cell_val = cells.get(f"{col_s}{row_idx}", "")
+
+    col_header = ""
+    for r in range(1, min(row_idx, 6)):
+        v = cells.get(f"{col_s}{r}", "")
+        if v:
+            col_header = v
+            break
+
+    row_label = ""
+    best_col = 10**9
+    for k, v in cells.items():
+        kp = _parse_cell_ref(k)
+        if kp and kp[2] == row_idx and kp[1] < col_n and kp[1] < best_col:
+            best_col = kp[1]
+            row_label = v
+
+    return cell_val, col_header, row_label, row_idx
+
+
+def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
+    """Extract Threaded Comments & Legacy Cell Notes (deduplicating Excel 365 mirror notes) from `.xlsx`."""
+    src = Path(xlsx_path)
+    if not src.exists() or src.suffix.lower() != ".xlsx":
+        return []
+
+    items: list[CommentItem] = []
+    try:
+        with zipfile.ZipFile(src, "r") as zf:
+            names = set(zf.namelist())
+            if "xl/workbook.xml" not in names:
+                return []
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_rels = _resolve_rels(zf, "xl/workbook.xml")
+            shared = _load_shared_strings(zf)
+            persons = _load_persons(zf)
+
+            sheets_el = wb_root.find(f"{{{_SS_NS}}}sheets")
+            if sheets_el is None:
+                return []
+
+            for sh_el in sheets_el.findall(f"{{{_SS_NS}}}sheet"):
+                if (sh_el.attrib.get("state") or "").strip().lower() in ("hidden", "veryhidden"):
+                    continue
+                sheet_name = (sh_el.attrib.get("name") or "").strip()
+                rid = sh_el.attrib.get(f"{{{_R_NS}}}id", "")
+                _, sheet_path = wb_rels.get(rid, ("", ""))
+                if not sheet_path or sheet_path not in names:
+                    continue
+
+                srels = _resolve_rels(zf, sheet_path)
+                threaded_targets = [
+                    t for rtype, t in srels.values()
+                    if "threadedcomment" in rtype.lower() and t in names
+                ]
+                legacy_targets = [
+                    t for rtype, t in srels.values()
+                    if "threadedcomment" not in rtype.lower() and rtype.lower().endswith("/comments") and t in names
+                ]
+                if not threaded_targets and not legacy_targets:
+                    continue
+
+                cells = _load_sheet_cells(zf, sheet_path, shared)
+                threaded_refs: set[str] = set()
+
+                # 1. Threaded Comments (Office 365 purple triangle)
+                for tpath in threaded_targets:
+                    try:
+                        troot = ET.fromstring(zf.read(tpath))
+                    except ET.ParseError:
+                        continue
+                    raw_tc: list[dict[str, Any]] = []
+                    for el in troot:
+                        if _tag_local(el.tag) != "threadedComment":
+                            continue
+                        cid = el.attrib.get("id", "")
+                        ref = (el.attrib.get("ref") or "").upper()
+                        pid = el.attrib.get("personId", "")
+                        author = persons.get(pid, pid)
+                        date = el.attrib.get("dT", "")
+                        parent_id = el.attrib.get("parentId", "")
+                        done = (el.attrib.get("done") or "0").strip().lower() in ("1", "true")
+                        t_el = None
+                        for ch in el:
+                            if _tag_local(ch.tag) == "text":
+                                t_el = ch
+                                break
+                        txt = clean_ws(t_el.text or "") if t_el is not None else ""
+                        if not txt:
+                            continue
+                        raw_tc.append({
+                            "id": cid,
+                            "ref": ref,
+                            "author": author,
+                            "date": date,
+                            "parent_id": parent_id,
+                            "done": done,
+                            "text": txt,
+                        })
+
+                    roots_by_id: dict[str, CommentItem] = {}
+                    for ent in raw_tc:
+                        if ent["parent_id"]:
+                            continue
+                        ref = ent["ref"]
+                        if ref:
+                            threaded_refs.add(ref)
+                        cval, col_h, row_l, r_idx = _cell_context(ref, cells)
+                        ctx_bits = [b for b in (col_h, row_l) if b]
+                        ctx_str = f" ({' · '.join(ctx_bits)})" if ctx_bits else ""
+                        anchor = f"{ref}{ctx_str}: {cval}" if cval else f"{ref}{ctx_str}"
+                        ci = CommentItem(
+                            comment_id=ent["id"] or f"{sheet_name}_{ref}",
+                            author=ent["author"],
+                            date=ent["date"],
+                            text=ent["text"],
+                            resolved=ent["done"],
+                            kind="comment",
+                            anchor_text=anchor.strip(),
+                            host_text=" ".join(b for b in (cval, row_l, col_h) if b),
+                            sheet_name=sheet_name,
+                            cell_ref=ref,
+                            row_idx=r_idx,
+                            source_backend="xml_xlsx_comments",
+                            source_label="xlsx_comment",
+                            source_id=f"xlsx_{sheet_name}_{ref}",
+                        )
+                        roots_by_id[ent["id"]] = ci
+                        items.append(ci)
+
+                    for ent in raw_tc:
+                        if not ent["parent_id"]:
+                            continue
+                        parent = roots_by_id.get(ent["parent_id"])
+                        if parent is not None:
+                            parent.replies.append(
+                                CommentReply(author=ent["author"], date=ent["date"], text=ent["text"])
+                            )
+                            if ent["done"]:
+                                parent.resolved = True
+
+                # 2. Legacy Cell Notes (red triangle) — skip Office 365 `[Threaded comment]` mirrors!
+                for lpath in legacy_targets:
+                    try:
+                        lroot = ET.fromstring(zf.read(lpath))
+                    except ET.ParseError:
+                        continue
+                    authors: list[str] = []
+                    auth_el = lroot.find(f"{{{_SS_NS}}}authors")
+                    if auth_el is not None:
+                        for a in auth_el.findall(f"{{{_SS_NS}}}author"):
+                            authors.append((a.text or "").strip())
+
+                    cm_list = lroot.find(f"{{{_SS_NS}}}commentList")
+                    if cm_list is None:
+                        continue
+                    for cm in cm_list.findall(f"{{{_SS_NS}}}comment"):
+                        ref = (cm.attrib.get("ref") or "").upper()
+                        if ref and ref in threaded_refs:
+                            continue
+                        a_idx = int(cm.attrib.get("authorId", "0") or 0)
+                        author = authors[a_idx] if 0 <= a_idx < len(authors) else ""
+                        txt_parts = [t.text for t in cm.iter() if _tag_local(t.tag) == "t" and t.text]
+                        raw_txt = "".join(txt_parts).strip()
+                        if not raw_txt or raw_txt.lower().startswith(_THREADED_MIRROR_PREFIX):
+                            continue
+                        cval, col_h, row_l, r_idx = _cell_context(ref, cells)
+                        ctx_bits = [b for b in (col_h, row_l) if b]
+                        ctx_str = f" ({' · '.join(ctx_bits)})" if ctx_bits else ""
+                        anchor = f"{ref}{ctx_str}: {cval}" if cval else f"{ref}{ctx_str}"
+                        items.append(
+                            CommentItem(
+                                comment_id=f"{sheet_name}_{ref}_note",
+                                author=author,
+                                date="",
+                                text=clean_ws(raw_txt),
+                                resolved=False,
+                                kind="cell_note",
+                                anchor_text=anchor.strip(),
+                                host_text=" ".join(b for b in (cval, row_l, col_h) if b),
+                                sheet_name=sheet_name,
+                                cell_ref=ref,
+                                row_idx=r_idx,
+                                source_backend="xml_xlsx_comments",
+                                source_label="xlsx_note",
+                                source_id=f"xlsx_{sheet_name}_{ref}_note",
+                            )
+                        )
+    except (OSError, zipfile.BadZipFile, ET.ParseError):
+        return []
+
+    return items
+
+
+def link_xlsx_comments(
+    doc: dict[str, Any],
+    xlsx_path: str | Path,
+    *,
+    pdf_path: str | Path | None = None,
+) -> list[tuple[CommentItem, int | None, int | None, list[float] | None]]:
+    """Extract and link XLSX comments/notes to the matching sheet's `table` block (handles empty cells)."""
+    items = extract_xlsx_comments(xlsx_path)
+    if not items:
+        return []
+
+    blocks: list[dict[str, Any]] = doc.get("blocks") or []
+    pages_by_no = {
+        int(p["page_no"]): (p.get("width"), p.get("height"))
+        for p in (doc.get("pages") or [])
+        if isinstance(p, dict) and p.get("page_no") is not None
+    }
+
+    # Index table blocks by sheet name
+    tables_by_sheet: dict[str, list[int]] = {}
+    all_tables: list[int] = []
+    doc_sheet = ((doc.get("document") or {}).get("sheet_name") or "").strip()
+    for idx, blk in enumerate(blocks):
+        if blk.get("type") != "table":
+            continue
+        all_tables.append(idx)
+        hpath = blk.get("heading_path") or []
+        sname = (hpath[0] if hpath else doc_sheet or "").strip()
+        if sname:
+            tables_by_sheet.setdefault(compact_text(sname), []).append(idx)
+
+    pdf_p = Path(pdf_path).resolve() if pdf_path else None
+    fitz_doc = None
+    if pdf_p and pdf_p.is_file():
+        try:
+            import pymupdf
+
+            fitz_doc = pymupdf.open(str(pdf_p))
+        except Exception:
+            fitz_doc = None
+
+    results: list[tuple[CommentItem, int | None, int | None, list[float] | None]] = []
+    try:
+        for item in items:
+            sheet_tables = tables_by_sheet.get(compact_text(item.sheet_name), []) or all_tables
+            tgt_idx: int | None = None
+            res_page: int | None = None
+            res_bbox: list[float] | None = None
+
+            if len(sheet_tables) == 1:
+                tgt_idx = sheet_tables[0]
+            elif len(sheet_tables) > 1:
+                sheet_pages = sorted({
+                    int((blocks[i].get("provenance") or {})["page_no"])
+                    for i in sheet_tables
+                    if (blocks[i].get("provenance") or {}).get("page_no") is not None
+                })
+                if fitz_doc is not None and sheet_pages and item.host_text:
+                    found = find_text_rect_in_pdf(
+                        fitz_doc,
+                        item.host_text.split(" "),
+                        restrict_pages=sheet_pages,
+                    )
+                    if found is not None:
+                        f_pno, f_rect, pdf_w, pdf_h = found
+                        pw, ph = pages_by_no.get(f_pno, (pdf_w, pdf_h))
+                        scaled = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
+                        tgt_idx = match_block_by_bbox(blocks, f_pno, scaled, allowed_types={"table"})
+                        res_page = f_pno
+                        res_bbox = scaled
+                if tgt_idx is None:
+                    tgt_idx = sheet_tables[0]
+
+            if tgt_idx is not None:
+                t_prov = blocks[tgt_idx].get("provenance") or {}
+                if res_page is None and t_prov.get("page_no") is not None:
+                    res_page = int(t_prov["page_no"])
+
+            results.append((item, tgt_idx, res_page, res_bbox))
+    finally:
+        if fitz_doc is not None:
+            fitz_doc.close()
+
+    return results

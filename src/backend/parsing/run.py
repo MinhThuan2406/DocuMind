@@ -16,6 +16,7 @@ from backend.parsing.parser.unify.docling import from_docling
 from backend.parsing.parser.unify.paddle import from_paddle
 from backend.parsing.parser.unify.utils import SCHEMA_VERSION
 from backend.parsing.parser.xml_docling import parse_with_docling
+from backend.parsing.post_processing.annotate.notes.run import run_notes
 from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
 from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.render.run import render
@@ -292,6 +293,18 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
+    if os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off"):
+        notes_pdf: Path | None = None
+        if insp_res.target_format == "pdf" and insp_res.output_path.exists():
+            notes_pdf = insp_res.output_path
+        elif (doc_dir / f"{stem}_dirty.pdf").exists():
+            notes_pdf = doc_dir / f"{stem}_dirty.pdf"
+        run_notes(
+            unified_json_path,
+            source_path=insp_res.source_path,
+            pdf_path=notes_pdf,
+            on_progress=on_progress,
+        )
     if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
         st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
         found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]

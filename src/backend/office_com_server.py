@@ -6,6 +6,7 @@ Run on the Windows host (where Microsoft Word, Excel, and PowerPoint are install
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -68,6 +69,8 @@ class _OfficeCOMHandler(BaseHTTPRequestHandler):
                 src.write_bytes(data)
                 convert_local_com(src, dst)
                 pdf_bytes = dst.read_bytes()
+                sidecar = dst.with_suffix(".word_comments.json")
+                sidecar_b64 = base64.b64encode(sidecar.read_bytes()).decode("ascii") if sidecar.is_file() else ""
         except Exception as exc:
             traceback.print_exc()
             self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
@@ -76,6 +79,8 @@ class _OfficeCOMHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/pdf")
         self.send_header("Content-Length", str(len(pdf_bytes)))
+        if sidecar_b64:
+            self.send_header("X-Word-Comments-B64", sidecar_b64)
         self.end_headers()
         self.wfile.write(pdf_bytes)
 
