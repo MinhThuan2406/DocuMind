@@ -36,9 +36,11 @@ def _poll_job(
     idle_timeout: int = 600,
     poll_interval: float = 2.0,
     on_page_progress: Callable[[int, int], None] | None = None,
+    max_queue_wait: int = 3600,
 ) -> list[dict[str, Any]]:
     job_url = f"{base_url}/jobs/{job_id}"
-    deadline = time.monotonic() + idle_timeout
+    started_at = time.monotonic()
+    deadline = started_at + idle_timeout
     last_done = -1
     while time.monotonic() < deadline:
         try:
@@ -51,7 +53,12 @@ def _poll_job(
             status = payload.get("status")
             done_p = payload.get("done_pages")
             total_p = payload.get("total_pages")
-            if isinstance(done_p, int) and done_p != last_done:
+            # Do not count idle timeout while waiting in Kaggle's queue before parsing actually begins
+            if status in ("queued", "pending") and (time.monotonic() - started_at) < max_queue_wait:
+                deadline = time.monotonic() + idle_timeout
+                if on_page_progress:
+                    on_page_progress(0, int(total_p) if isinstance(total_p, int) and total_p > 0 else 0)
+            elif isinstance(done_p, int) and done_p != last_done:
                 last_done = done_p
                 deadline = time.monotonic() + idle_timeout  # Reset idle timer on every completed page
                 if on_page_progress and isinstance(total_p, int) and total_p > 0:
