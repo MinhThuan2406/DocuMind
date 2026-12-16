@@ -36,6 +36,7 @@ function getExt(filename: string): string {
 const COMMENT_RAIL_W = 216;
 
 interface LazyPageImageProps {
+  docId: string;
   pageNo: number;
   imgUrl: string;
   baseWidth: number;
@@ -54,6 +55,7 @@ interface LazyPageImageProps {
 }
 
 const LazyPageImage = memo(function LazyPageImage({
+  docId,
   pageNo,
   imgUrl,
   baseWidth,
@@ -255,6 +257,17 @@ const LazyPageImage = memo(function LazyPageImage({
                 const replies = Array.isArray(payload.replies)
                   ? (payload.replies as Array<{ author?: string; text?: string }>)
                   : [];
+                const attachedImgs = blocks
+                  .filter(
+                    (b) =>
+                      b.type === "figure" &&
+                      (b.payload as Record<string, unknown> | undefined)?.parent_comment_id === cm.id,
+                  )
+                  .map((b) => ({
+                    block: b,
+                    path: String((b.payload as Record<string, unknown> | undefined)?.image_path ?? "").trim(),
+                  }))
+                  .filter((x) => x.path.length > 0);
                 const isSelected = cm.id === highlightedBlockId;
                 const isExpanded = expandedCommentId === cm.id;
 
@@ -296,10 +309,38 @@ const LazyPageImage = memo(function LazyPageImage({
                     >
                       {cm.text}
                     </p>
-                    {!isExpanded && replies.length > 0 && (
+                    {!isExpanded && (replies.length > 0 || attachedImgs.length > 0) && (
                       <p className="mt-1 text-[10px] text-[#777777]">
-                        +{replies.length} {replies.length === 1 ? "reply" : "replies"}
+                        {[
+                          replies.length > 0 ? `+${replies.length} ${replies.length === 1 ? "reply" : "replies"}` : "",
+                          attachedImgs.length > 0 ? `+${attachedImgs.length} ${attachedImgs.length === 1 ? "image" : "images"}` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
                       </p>
+                    )}
+                    {isExpanded && attachedImgs.length > 0 && (
+                      <div className="mt-1.5 space-y-1.5">
+                        {attachedImgs.map(({ block: imgBlk, path }) => {
+                          const imgSrc = `/files/${encodeURIComponent(docId)}/${path
+                            .split("/")
+                            .map(encodeURIComponent)
+                            .join("/")}`;
+                          return (
+                            <img
+                              key={imgBlk.id}
+                              src={imgSrc}
+                              alt={`Comment #${idx + 1} attachment`}
+                              loading="lazy"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectBlock(imgBlk);
+                              }}
+                              className="max-h-28 w-full rounded border border-[#e7e7e7] bg-white object-contain hover:border-[#7b35d8]"
+                            />
+                          );
+                        })}
+                      </div>
                     )}
                     {isExpanded && replies.length > 0 && (
                       <div className="mt-1.5 space-y-1 border-t border-[#eeeeee] pt-1.5">
@@ -629,6 +670,7 @@ export function UnifiedDocumentViewer({
           return (
             <LazyPageImage
               key={`${docId}-p${pg.page_no}-${cacheVersion}`}
+              docId={docId}
               pageNo={pg.page_no}
               imgUrl={`/api/documents/${encodeURIComponent(docId)}/pages/${pg.page_no}?scale=1.5&v=${encodeURIComponent(cacheVersion)}`}
               baseWidth={pg.width}
