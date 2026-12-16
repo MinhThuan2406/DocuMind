@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
+
+from .word_table import read_vertical_tables, restore_split_table
 
 _TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.IGNORECASE | re.DOTALL)
 _CELL_RE = re.compile(r"<t[hd]\b([^>]*)>", re.IGNORECASE)
@@ -44,8 +47,11 @@ def _append_html_rows(h1: str, trs2: list[str]) -> str:
 def merge_multipage_tables(
     blocks: list[dict[str, Any]],
     pages_meta: list[dict[str, Any]] | None = None,
+    *,
+    docx_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Merge consecutive `table` blocks split across adjacent PDF pages with matching columns & geometry."""
+    word_tables = None
     page_heights: dict[int, float] = {}
     for pm in pages_meta or []:
         pno = pm.get("page_no")
@@ -118,16 +124,26 @@ def merge_multipage_tables(
             m1, m2 = (p1.get("markdown") or "").strip(), (p2.get("markdown") or "").strip()
             if h1 and h2:
                 c1, c2 = _html_table_col_count(h1), _html_table_col_count(h2)
-                if c1 <= 0 or c1 != c2:
+                if c1 <= 0 or c2 <= 0:
                     break
-                trs1 = _TR_RE.findall(h1)
-                trs2 = _TR_RE.findall(h2)
-                if not trs1 or not trs2:
-                    break
-                if _norm_tr_text(trs1[0]) == _norm_tr_text(trs2[0]):
-                    trs2 = trs2[1:]
-                if trs2:
-                    p1["html"] = _append_html_rows(h1, trs2)
+                if c1 != c2:
+                    if docx_path is None:
+                        break
+                    if word_tables is None:
+                        word_tables = read_vertical_tables(docx_path)
+                    restored = restore_split_table(word_tables, h1, h2)
+                    if not restored:
+                        break
+                    p1["html"] = restored
+                else:
+                    trs1 = _TR_RE.findall(h1)
+                    trs2 = _TR_RE.findall(h2)
+                    if not trs1 or not trs2:
+                        break
+                    if _norm_tr_text(trs1[0]) == _norm_tr_text(trs2[0]):
+                        trs2 = trs2[1:]
+                    if trs2:
+                        p1["html"] = _append_html_rows(h1, trs2)
                 p1["has_merged_cells"] = bool(p1.get("has_merged_cells") or p2.get("has_merged_cells"))
                 cur_prov["page_end"] = nxt_prov.get("page_end") or nxt_page
                 _record_extra_bbox()

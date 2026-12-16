@@ -426,6 +426,7 @@ def parse(
         before_blocks,
         pages_meta=unified.get("pages") or [],
         merge_tables=not is_docling_only,
+        docx_path=insp_res.source_path if insp_res.source_path.suffix.lower() == ".docx" else None,
     )
     _emit(
         on_progress,

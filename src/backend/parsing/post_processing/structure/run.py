@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from backend.parsing.post_processing.structure.caption import link_captions
@@ -23,6 +24,7 @@ def normalize_structure(
     pages_meta: list[dict[str, Any]] | None = None,
     *,
     merge_tables: bool = True,
+    docx_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Run structural normalization passes on Unified Schema blocks and renumber sequentially."""
     blocks = dedup_figure_overlaps(blocks)
@@ -32,7 +34,7 @@ def normalize_structure(
     blocks = promote_unique_headers(blocks)
     blocks = dedup_running_furniture(blocks)
     if merge_tables:
-        blocks = merge_multipage_tables(blocks, pages_meta=pages_meta)
+        blocks = merge_multipage_tables(blocks, pages_meta=pages_meta, docx_path=docx_path)
     blocks = merge_formula_numbers(blocks)
     blocks = assign_heading_levels(blocks)
     for idx, blk in enumerate(blocks, start=1):
