@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -524,6 +525,9 @@ def link_docx_comments(
     pdf_p = Path(pdf_path).resolve() if pdf_path else None
     com_entries = _load_word_com_positions(pdf_p)
     used_com: set[int] = set()
+    image_authors = Counter(
+        compact_text(item.author) for item in items if item.image_paths and not item.text.strip()
+    )
 
     fitz_doc = None
     if pdf_p and pdf_p.is_file():
@@ -539,6 +543,25 @@ def link_docx_comments(
             return None
         ct = compact_text(item.text)[:40]
         ca = compact_text(item.author)
+        if not item.text.strip() and item.image_paths:
+            if not ca or image_authors[ca] != 1:
+                return None
+            # Word COM represents an image-only comment with an object placeholder.
+            candidates = [
+                (idx, entry)
+                for idx, entry in enumerate(com_entries)
+                if idx not in used_com
+                and compact_text(entry.get("author") or "") == ca
+                and (entry.get("text") or "").strip() in {"", "/", "\x01", "\ufffc"}
+            ]
+            if len(candidates) != 1:
+                return None
+            ci, ent = candidates[0]
+            anchor = compact_text(ent.get("anchor") or "")
+            if anchor and anchor != compact_text(item.anchor_text):
+                return None
+            used_com.add(ci)
+            return (int(ent["page_no"]), float(ent["x_pt"]), float(ent["y_pt"]))
         for ci, ent in enumerate(com_entries):
             if ci in used_com:
                 continue
@@ -572,17 +595,21 @@ def link_docx_comments(
                     pw, ph = pages_by_no.get(c_pno, (float(pg.rect.width), float(pg.rect.height)))
                     best_rect = (x_pt, y_pt, x_pt + 20.0, y_pt + 12.0)
                     if item.anchor_text:
-                        candidates = [item.anchor_text[:120], item.anchor_text[:60], item.anchor_text[:24]]
-                        for q in candidates:
-                            q_clean = q.strip()
+                        candidates = dict.fromkeys(item.anchor_text[:n].strip() for n in (120, 60, 24))
+                        for q_clean in candidates:
                             if len(q_clean) < 2:
                                 continue
                             try:
                                 hits = pg.search_for(q_clean)
                             except (RuntimeError, ValueError):
                                 hits = []
-                            if not hits:
-                                continue
+                            if not hits and q_clean == item.anchor_text.strip():
+                                # Word may export vertical text as one character per PDF line.
+                                hits = [
+                                    pymupdf.Rect(block[:4])
+                                    for block in pg.get_text("blocks")
+                                    if block[4].splitlines() == list(q_clean) and block[3] - block[1] > block[2] - block[0]
+                                ]
                             near = [
                                 r for r in hits
                                 if abs(float(r.y0) - y_pt) <= 36.0 and abs(float(r.x0) - x_pt) <= 140.0

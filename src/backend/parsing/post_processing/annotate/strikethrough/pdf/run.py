@@ -24,11 +24,12 @@ from backend.parsing.post_processing.annotate.strikethrough.pdf.vision import (
     has_strike_cv,
 )
 from backend.parsing.post_processing.utils import (
-    _UsageTracker,
+    _configured_api_key,
     _create_llm_client,
     _env_float,
     _env_int,
     _run_coro,
+    _UsageTracker,
 )
 
 STRIKE_TARGET_TYPES = {"heading", "paragraph", "list", "table", "caption", "footnote", "code", "formula"}
@@ -62,6 +63,7 @@ async def annotate_pdf_strikethrough_async(
     pages_override: list[dict[str, Any]] | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    allow_vision: bool = True,
     max_concurrency: int | None = None,
     max_retries: int | None = None,
     on_progress: Callable[[str, str, str], None] | None = None,
@@ -79,8 +81,9 @@ async def annotate_pdf_strikethrough_async(
         if isinstance(p, dict) and p.get("page_no") is not None
     }
 
+    use_vision = allow_vision and bool(_configured_api_key(api_key))
     fitz_doc = pymupdf.open(str(pdf_p))
-    pdfium_doc = pdfium.PdfDocument(str(pdf_p))
+    pdfium_doc = pdfium.PdfDocument(str(pdf_p)) if use_vision else None
     vector_cache: dict[int, PageVectorData] = {}
     img_cache: dict[int, Image.Image] = {}
 
@@ -116,13 +119,12 @@ async def annotate_pdf_strikethrough_async(
             res = inspect_block_vector(pdata, pdf_rect, btype)
             if res.route == "clean":
                 continue
-            if res.route == "direct_wrap":
-                if _apply_direct_wrap(blk, res.struck_phrases):
-                    direct_wrapped += 1
-                    continue
-                # Vector detector confirmed strike line(s) on PDF, but PyMuPDF text differed
-                # from OCR text (e.g. Unicode math italics / inline formula) -> escalate to VLM vision.
+            if res.route == "direct_wrap" and _apply_direct_wrap(blk, res.struck_phrases):
+                direct_wrapped += 1
+                continue
 
+            if pdfium_doc is None:
+                continue
             crop = crop_block_image(pdfium_doc, img_cache, page_no, bbox, page_w, page_h)
             if crop is None:
                 continue
@@ -131,7 +133,8 @@ async def annotate_pdf_strikethrough_async(
             vision_queue.append((blk, crop))
     finally:
         fitz_doc.close()
-        pdfium_doc.close()
+        if pdfium_doc is not None:
+            pdfium_doc.close()
 
     vision_annotated = 0
     vision_failed = 0

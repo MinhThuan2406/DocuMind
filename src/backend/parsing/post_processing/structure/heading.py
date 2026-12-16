@@ -60,24 +60,23 @@ def assign_heading_levels(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         b
         for b in blocks
         if b.get("type") == "heading"
+        and b.get("include_in_markdown", True)
         and (b.get("provenance") or {}).get("source_label") != "sheet"
         and (b.get("text") or "").strip()
     ]
     if not headings:
         return blocks
 
-    has_paddle_headings = any(
-        (h.get("provenance") or {}).get("source_backend") == "pdf_paddle" for h in headings
-    )
-    if has_paddle_headings:
+    paddle_headings = [h for h in headings if (h.get("provenance") or {}).get("source_backend") == "pdf_paddle"]
+    if paddle_headings:
         has_sheet_roots = any(
             b.get("type") == "heading" and (b.get("provenance") or {}).get("source_label") == "sheet"
             for b in blocks
         )
         base_offset = 1 if has_sheet_roots else 0
 
-        schemes = [_numbering_scheme((h.get("text") or "").strip()) for h in headings]
-        sizes = [_heading_line_height(h) for h in headings]
+        schemes = [_numbering_scheme((h.get("text") or "").strip()) for h in paddle_headings]
+        sizes = [_heading_line_height(h) for h in paddle_headings]
         ranks = _size_ranks(sizes)
 
         depths: dict[str, int] = {}
@@ -94,13 +93,18 @@ def assign_heading_levels(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             offsets[name] = total
             total += depths[name]
 
+        # Chapters and articles form their own hierarchy, independent of unrelated numbering styles.
+        legal_schemes = [name for name in "編部章節款条項" if name in depths]
+        for index, name in enumerate(legal_schemes):
+            offsets[name] = index
+
         numbered_by_rank: dict[int, list[int]] = defaultdict(list)
-        for h, scheme, size in zip(headings, schemes, sizes, strict=True):
+        for h, scheme, size in zip(paddle_headings, schemes, sizes, strict=True):
             is_doc_title = (h.get("provenance") or {}).get("source_label") == "doc_title"
             if scheme and not is_doc_title:
                 numbered_by_rank[ranks[size]].append(offsets[scheme[0]] + scheme[1])
 
-        for h, scheme, size in zip(headings, schemes, sizes, strict=True):
+        for h, scheme, size in zip(paddle_headings, schemes, sizes, strict=True):
             is_doc_title = (h.get("provenance") or {}).get("source_label") == "doc_title"
             if is_doc_title:
                 lvl = 1 + base_offset
@@ -111,18 +115,25 @@ def assign_heading_levels(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             else:
                 r = ranks[size]
                 lvl = base_offset + 1 + sum(depths[name] for name in order if median(heights[name]) < r)
-            h.setdefault("payload", {})["level"] = max(1, min(lvl, 6))
+            h.setdefault("payload", {})["level"] = lvl
 
     # Rebuild consistent `heading_path` for every block in document order
     stack: list[tuple[int, str]] = []
     for blk in blocks:
         if blk.get("type") == "heading" and blk.get("include_in_markdown", True):
             txt = (blk.get("text") or "").strip()
-            lvl = max(1, min(int((blk.get("payload") or {}).get("level") or 1), 6))
-            while stack and stack[-1][0] >= lvl:
+            rank = int((blk.get("payload") or {}).get("level") or 1)
+            inferred = (blk.get("provenance") or {}).get("source_backend") == "pdf_paddle"
+            if not inferred:
+                rank = max(1, min(rank, 6))
+            while stack and stack[-1][0] >= rank:
                 stack.pop()
             if txt:
-                stack.append((lvl, txt))
+                # Compare inferred ranks before compressing gaps so sibling headings stay siblings.
+                if inferred:
+                    del stack[5:]
+                    blk.setdefault("payload", {})["level"] = len(stack) + 1
+                stack.append((rank, txt))
             blk["heading_path"] = [t for _, t in stack]
         elif blk.get("include_in_markdown", True):
             blk["heading_path"] = [t for _, t in stack]

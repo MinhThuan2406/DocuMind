@@ -101,8 +101,12 @@ def _resolve_model(model: str | None = None) -> str:
     return os.getenv("OPENROUTER_MODEL", "").strip() or _DEFAULT_OPENROUTER_MODEL
 
 
+def _configured_api_key(api_key: str | None = None) -> str:
+    return (api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
+
+
 def _resolve_api_key(api_key: str | None = None) -> str:
-    key = (api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
+    key = _configured_api_key(api_key)
     if not key:
         raise ValueError("Missing `OPENROUTER_API_KEY` in environment or `api_key` argument.")
     return key

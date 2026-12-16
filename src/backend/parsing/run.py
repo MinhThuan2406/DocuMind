@@ -24,6 +24,7 @@ from backend.parsing.post_processing.preview import align_word_preview, pdf_page
 from backend.parsing.post_processing.quality.run import run_quality
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.run import normalize_structure
+from backend.parsing.post_processing.utils import _configured_api_key
 from backend.parsing.pre_processing.inspect.pdf_split import (
     convert_xlsx_to_smart_pdf_with_ranges,
 )
@@ -467,8 +468,11 @@ def parse(
             pdf_path=notes_pdf,
             on_progress=on_progress,
         )
+    use_vlm = do_enrich and bool(_configured_api_key())
     if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
-        st_stats = run_strikethrough(unified_json_path, on_progress=on_progress, usage_out=annotate_usage)
+        st_stats = run_strikethrough(
+            unified_json_path, allow_vision=use_vlm, on_progress=on_progress, usage_out=annotate_usage
+        )
         found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
         if found_cnt:
             _emit(
@@ -492,10 +496,11 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    if do_enrich:
+    if use_vlm:
         enrich(unified_json_path, on_progress=on_progress, usage_out=enrich_usage)
     else:
-        _emit(on_progress, "post", "enrich", "Skipped enrichment (do_enrich=False)")
+        reason = "do_enrich=False" if not do_enrich else "missing OPENROUTER_API_KEY"
+        _emit(on_progress, "post", "enrich", f"Skipped VLM enrichment and vision checks ({reason})")
     enrich_ms = _ms(t0)
 
     _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
