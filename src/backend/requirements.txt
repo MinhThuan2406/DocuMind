@@ -1,4 +1,5 @@
 pillow
+lxml
 openpyxl
 pydantic
 pypdfium2

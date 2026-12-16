@@ -175,7 +175,7 @@ const LazyPageImage = memo(function LazyPageImage({
                   if (isActive) {
                     const bw = bb[2] - bb[0];
                     const bh = bb[3] - bb[1];
-                    const isPointPin = bw <= 44 && bh <= 36;
+                    const isPointPin = cm.provenance?.bbox_source !== "cell" && bw <= 44 && bh <= 36;
                     if (!isPointPin && bw > 0 && bh > 0) {
                       regionBox = bb;
                     } else {

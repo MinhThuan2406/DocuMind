@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+from backend.parsing.pre_processing.inspect.xlsx_cells import CellAnchors, CellRects
 from backend.parsing.pre_processing.inspect.xlsx_layout import prepare_tall_paper_xlsx
 from backend.parsing.pre_processing.normalize import convert_with_libreoffice
 
@@ -195,18 +196,28 @@ def find_whitespace_cuts(
     return effective_w, (slices or [(0.0, effective_h)])
 
 
-def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tuple[int, int]:
+def append_sheet_pages_with_smart_split(
+    src_doc, page_idx: int, out_doc, *, cells: CellRects | None = None, anchors: CellAnchors | None = None
+) -> tuple[int, int]:
     """Append `src_doc[page_idx]` into `out_doc`, trimming blank paper and splitting cleanly."""
     import pymupdf
 
     src_page = src_doc[page_idx]
     content_w, slices = find_whitespace_cuts(src_page)
+    if cells:
+        right = max(rect.x1 for rect in cells.values())
+        bottom = max(rect.y1 for rect in cells.values())
+        content_w = min(src_page.rect.width, max(content_w, right + 2))
+        last_start, last_end = slices[-1]
+        slices[-1] = (last_start, min(src_page.rect.height, max(last_end, bottom + 2)))
     start_page = len(out_doc) + 1
     for y0, y1 in slices:
         slice_h = y1 - y0
         new_page = out_doc.new_page(width=content_w, height=slice_h)
         clip = pymupdf.Rect(0.0, y0, content_w, y1)
         new_page.show_pdf_page(pymupdf.Rect(0.0, 0.0, content_w, slice_h), src_doc, page_idx, clip=clip)
+        if cells and anchors:
+            anchors.project(cells, len(out_doc), clip)
     return start_page, len(out_doc)
 
 
@@ -216,6 +227,7 @@ def convert_xlsx_to_smart_pdf_with_ranges(
     *,
     soffice_path: str | None = None,
     timeout: int = 120,
+    anchors: CellAnchors | None = None,
 ) -> tuple[Path, list[tuple[str, int, int]]]:
     """Export all sheets of an XLSX workbook into a smart-split PDF and return `(dst, [(sheet_name, p0, p1), ...])`."""
     import openpyxl
@@ -238,8 +250,15 @@ def convert_xlsx_to_smart_pdf_with_ranges(
         sdoc = pymupdf.open(tall_pdf)
         odoc = pymupdf.open()
         try:
+            measured = {}
+            if anchors:
+                measured = anchors.measure(
+                    tall_xlsx, sdoc, sheet_names, soffice_path=soffice_path, timeout=timeout
+                )
             for i in range(len(sdoc)):
-                p0, p1 = append_sheet_pages_with_smart_split(sdoc, i, odoc)
+                p0, p1 = append_sheet_pages_with_smart_split(
+                    sdoc, i, odoc, cells=measured.get(i), anchors=anchors
+                )
                 if i < len(sheet_names):
                     sheet_ranges.append((sheet_names[i], p0, p1))
             odoc.save(dst, garbage=3, deflate=True)

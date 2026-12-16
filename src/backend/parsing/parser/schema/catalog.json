@@ -9,6 +9,20 @@
   ],
   "top_level_fields": {
     "schema_version": "string — e.g. '1.0.0'",
+    "quality": {
+      "status": "enum['ok', 'warning', 'error'] — post-processing validation result",
+      "error_count": "integer",
+      "warning_count": "integer — excludes errors",
+      "by_code": "object — finding counts grouped by code",
+      "warnings": [{
+        "code": "string",
+        "severity": "enum['warning', 'error']",
+        "message": "string",
+        "field": "string — JSON field path with zero-based array indices",
+        "block_id": "string | null",
+        "page_no": "integer | null"
+      }]
+    },
     "document": {
       "doc_id": "string — Unique ID or sanitized filename stem",
       "source_file": "string — Input filename (e.g. 'report.pdf', 'report__ChartSheet.pdf')",
@@ -24,14 +38,14 @@
         "page_no": "integer (1-based)",
         "width": "number",
         "height": "number",
-        "unit": "enum['px', 'pt']"
+        "unit": "enum['px', 'pt', 'emu']"
       }
     ],
     "blocks": [
       {
         "id": "string — Stable sequential ID ('b_0001', 'b_0002', ...)",
         "order": "integer — 1-based global reading order",
-        "type": "enum['heading', 'paragraph', 'list', 'table', 'formula', 'code', 'figure', 'caption', 'footnote', 'header', 'footer']",
+        "type": "enum['heading', 'paragraph', 'list', 'table', 'formula', 'code', 'figure', 'caption', 'footnote', 'header', 'footer', 'comment', 'note']",
         "heading_path": "list[string] — Active section/sheet breadcrumb (e.g. ['Sales', '1. Overview'])",
         "text": "string — Primary text for text-native blocks; empty string '' for table/list/formula (stored in payload to avoid duplication)",
         "payload": "object — Type-specific structured content (see `block_types`)",

@@ -21,6 +21,7 @@ from backend.parsing.post_processing.annotate.notes.run import run_notes
 from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
 from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.preview import align_word_preview, pdf_pages
+from backend.parsing.post_processing.quality.run import run_quality
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.run import normalize_structure
 from backend.parsing.pre_processing.inspect.pdf_split import (
@@ -30,6 +31,7 @@ from backend.parsing.pre_processing.inspect.pptx_layout import (
     convert_pptx_with_offslide_expansion,
 )
 from backend.parsing.pre_processing.inspect.run import InspectionResult, inspect
+from backend.parsing.pre_processing.inspect.xlsx_cells import CellAnchors
 from backend.parsing.pre_processing.normalize import normalize
 from backend.parsing.pre_processing.office_com import convert_with_office_com
 from backend.parsing.pre_processing.validate import validate
@@ -61,10 +63,23 @@ def _notes_enabled() -> bool:
     return os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off")
 
 
+def _xlsx_comment_anchors(path: Path) -> CellAnchors:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    refs = set()
+    for block in doc["blocks"]:
+        if block["type"] != "comment":
+            continue
+        payload = block.get("payload") or {}
+        if payload.get("sheet_name") and payload.get("cell_ref"):
+            refs.add((payload["sheet_name"], payload["cell_ref"]))
+    return CellAnchors(refs)
+
+
 def _align_xlsx_preview_pages(
     unified_json_path: Path,
     preview_pdf_path: Path,
     sheet_ranges: list[tuple[str, int, int]],
+    anchors: CellAnchors | None = None,
 ) -> None:
     """Align XLSX block & comment `provenance.page_no` to the actual multi-page smart preview PDF."""
     if not sheet_ranges or not unified_json_path.is_file() or not preview_pdf_path.is_file():
@@ -97,9 +112,10 @@ def _align_xlsx_preview_pages(
             p0, p1 = range_by_sheet[sname]
             prov = blk.setdefault("provenance", {})
 
-            if doc["document"]["parser_backend"] == "xml_docling" and fitz_doc is not None and prov.get("bbox"):
-                prov["sheet_bbox"] = prov["bbox"]
-                prov["bbox"] = None
+            if doc["document"]["parser_backend"] == "xml_docling" and fitz_doc is not None:
+                if prov.get("bbox"):
+                    prov["sheet_bbox"] = prov["bbox"]
+                    prov["bbox"] = None
                 if blk["type"] == "table" and table_counts[sname] == 1:
                     extra = []
                     for number in range(p0, p1 + 1):
@@ -113,6 +129,14 @@ def _align_xlsx_preview_pages(
                                 extra.append({"page_no": number, "bbox": list(bounds)})
                     if extra:
                         prov["extra_bboxes"] = extra
+
+            if blk["type"] == "comment" and anchors:
+                payload = blk["payload"]
+                location = anchors.locations.get((sname, payload.get("cell_ref")))
+                if location and p0 <= location[0] <= p1:
+                    prov.update(page_no=location[0], page_end=None, bbox=location[1], bbox_source="cell")
+                    changed = True
+                    continue
 
             if blk.get("type") == "comment" and p1 > p0 and fitz_doc is not None:
                 # Locate the exact page within [p0..p1] for comments on multi-page sheets
@@ -163,7 +187,7 @@ def _align_xlsx_preview_pages(
     if doc["document"]["parser_backend"] == "xml_docling" and changed:
         tables = {b["id"]: b["provenance"] for b in blocks if b["type"] == "table" and b.get("id")}
         for block in blocks:
-            if block["type"] != "comment":
+            if block["type"] != "comment" or block["provenance"].get("bbox_source") == "cell":
                 continue
             target = tables.get(block["payload"].get("target_block_id"))
             if not target:
@@ -484,8 +508,11 @@ def parse(
             if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
                 shutil.copyfile(dirty_pdf_path, preview_pdf_path)
             else:
-                _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp_res.source_path, preview_pdf_path)
-                _align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)
+                anchors = _xlsx_comment_anchors(unified_json_path)
+                _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(
+                    insp_res.source_path, preview_pdf_path, anchors=anchors
+                )
+                _align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges, anchors)
         elif ext == ".pptx":
             convert_pptx_with_offslide_expansion(
                 insp_res.source_path,
@@ -498,6 +525,14 @@ def parse(
     assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
     _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
 
+    t0 = time.perf_counter()
+    quality = run_quality(unified_json_path, preview_pdf_path if preview_pdf_path.is_file() else None)
+    quality_ms = _ms(t0)
+    _emit(
+        on_progress, "post", "quality",
+        f"Quality check: {quality['error_count']} error(s), {quality['warning_count']} warning(s)",
+    )
+
     total_in = annotate_usage["input_tokens"] + enrich_usage["input_tokens"]
     total_out = annotate_usage["output_tokens"] + enrich_usage["output_tokens"]
     total_thk = annotate_usage["thinking_tokens"] + enrich_usage["thinking_tokens"]
@@ -505,11 +540,12 @@ def parse(
     total_cost = round(float(annotate_usage["cost_usd"]) + float(enrich_usage["cost_usd"]), 6)
 
     metrics: dict[str, Any] = {
+        "quality": quality,
         "total_latency_ms": _ms(t_total),
         "stages": {
             "pre": {"latency_ms": val_ms + norm_ms + insp_ms},
             "core": {"latency_ms": parse_ms + unify_ms},
-            "post": {"latency_ms": structure_ms + annotate_ms + enrich_ms + render_ms},
+            "post": {"latency_ms": structure_ms + annotate_ms + enrich_ms + render_ms + quality_ms},
         },
         "steps": {
             "validate": {"latency_ms": val_ms},
@@ -535,6 +571,7 @@ def parse(
                 "cost_usd": enrich_usage["cost_usd"],
             },
             "render": {"latency_ms": render_ms},
+            "quality": {"latency_ms": quality_ms},
         },
         "tokens": {
             "input": total_in,
