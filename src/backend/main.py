@@ -474,21 +474,43 @@ def get_pdf_page_image(
 
     cache_dir = _PAGE_CACHE_ROOT / doc_id / str(mtime_ns)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = cache_dir / f"p{page_no:04d}_{int(round(clamped_scale * 100))}.webp"
+    cache_path = cache_dir / f"p{page_no:04d}_{int(round(clamped_scale * 100))}_v2.webp"
 
     if not cache_path.exists():
         with _pdfium_lock:
             if not cache_path.exists():
-                doc = pdfium.PdfDocument(str(pdf_path))
+                import pymupdf
+                from PIL import Image
+
+                fdoc = pymupdf.open(str(pdf_path))
                 try:
-                    if page_no > len(doc):
-                        raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(doc)})")
-                    pil_img = doc[page_no - 1].render(scale=clamped_scale).to_pil()
+                    if page_no > len(fdoc):
+                        raise HTTPException(status_code=404, detail=f"Page {page_no} out of range (1..{len(fdoc)})")
+                    page = fdoc[page_no - 1]
+                    has_note_icons = False
+                    while True:
+                        target = next(
+                            (a for a in (page.annots() or ()) if (a.type[1] if a.type else "") in ("Text", "Popup")),
+                            None,
+                        )
+                        if target is None:
+                            break
+                        page.delete_annot(target)
+                        has_note_icons = True
+                    if has_note_icons:
+                        pix = page.get_pixmap(matrix=pymupdf.Matrix(clamped_scale, clamped_scale), alpha=False)
+                        pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                    else:
+                        doc = pdfium.PdfDocument(str(pdf_path))
+                        try:
+                            pil_img = doc[page_no - 1].render(scale=clamped_scale).to_pil()
+                        finally:
+                            doc.close()
                     tmp_path = cache_path.with_suffix(".tmp.webp")
                     pil_img.save(tmp_path, format="WEBP", quality=85, method=4)
                     tmp_path.replace(cache_path)
                 finally:
-                    doc.close()
+                    fdoc.close()
 
     return FileResponse(
         cache_path,

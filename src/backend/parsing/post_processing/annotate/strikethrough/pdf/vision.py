@@ -27,6 +27,15 @@ class StrikeBlockResult(BaseModel):
     has_strikethrough: bool = Field(
         description="True if any text, number, or table cell is visually struck through/crossed out, OR if a table's diagonal split header cell needs normalizing to `Row / Col`"
     )
+    is_whole_block_deleted: bool = Field(
+        default=False,
+        description=(
+            "For non-table text/list/formula blocks: True ONLY when a large diagonal slash, X cross-out, "
+            "or handwritten pen scribble/loop cuts across 2 or more lines to cancel the entire block "
+            "(even if strokes only cross the middle/right side and do not touch every character). "
+            "False for inline/local strikes over specific words/numbers/single lines or for tables."
+        ),
+    )
     annotated_text: str = Field(default="", description="For text/heading/code/footnote/formula: exact text with struck parts wrapped in `~~...~~`")
     annotated_items: list[str] = Field(default_factory=list, description="For list blocks: each item text with struck parts wrapped in `~~...~~`")
     annotated_table_html: str = Field(
@@ -38,17 +47,17 @@ class StrikeBlockResult(BaseModel):
 _VISION_STRIKE_PROMPT = (
     "You are a precision document auditor. Inspect the cropped document region and compare it with the extracted content.\n"
     "- Detect ANY visual strikethrough or deletion mark over text, numbers, or table cells — including single/double horizontal lines, "
-    "diagonal slashes, large X cross-outs, and handwritten pen scribbles/zigzags/multi-stroke cancellation marks in any ink color (black, red, blue, purple, etc.).\n"
-    "- Distinguish inline vs block-level deletion:\n"
-    "  * Local/horizontal strike over specific words, numbers, or a single line -> wrap ONLY those struck spans in `~~...~~`.\n"
-    "  * Large cross-out mark (X, diagonal slash, or handwritten scribble) spanning multiple lines of a paragraph/block -> it cancels the whole block, so wrap the entire paragraph (or each line if multiline) in `~~...~~`.\n"
+    "diagonal slashes, large X cross-outs, and handwritten pen scribbles/zigzags/loops/multi-stroke cancellation marks in any ink color (black, red, blue, purple, etc.).\n"
+    "- CRITICAL — Distinguish inline vs whole-block deletion (for non-table blocks):\n"
+    "  * WHOLE-BLOCK DELETION (`is_whole_block_deleted=true`): Any diagonal slash, large X, or handwritten pen scribble/loop that cuts across 2 or more lines of a paragraph/block cancels the ENTIRE block — even if the pen strokes only cross the middle/right side and leave some edge characters untouched. Set `has_strikethrough=true` and `is_whole_block_deleted=true` (do NOT only wrap the few words that happen to touch the ink line).\n"
+    "  * INLINE DELETION (`is_whole_block_deleted=false`): Horizontal strike line(s) drawn specifically through particular words, numbers, or a single line -> wrap ONLY those exact struck spans in `~~...~~`.\n"
     "- IMPORTANT for tables with a diagonal split header (a corner header cell divided by a diagonal line separating row and column titles): "
     "do NOT wrap it in `<del>`; instead normalize that cell's text to `RowLabel / ColLabel` (if not already separated by `/`) and set `has_strikethrough=true`.\n"
     "- If NO text/cell is struck through and no split header needs normalizing, set `has_strikethrough=false`.\n"
     "- Otherwise, set `has_strikethrough=true` and preserve ALL original text/structure verbatim while applying ONLY the required annotations:\n"
     "  * For text/heading/footnote/code/formula: wrap struck spans in `~~...~~` in `annotated_text`.\n"
     "  * For list: return each item in `annotated_items` with struck spans wrapped in `~~...~~`.\n"
-    "  * For table: return `annotated_table_html` preserving `<table>`, `<tr>`, `<th>`, `<td>`, `rowspan`, `colspan`, wrapping struck text in `<del>...</del>`."
+    "  * For table: keep `is_whole_block_deleted=false` and return `annotated_table_html` preserving `<table>`, `<tr>`, `<th>`, `<td>`, `rowspan`, `colspan`, wrapping struck text in `<del>...</del>`."
 )
 
 
@@ -211,6 +220,13 @@ _DUP_TH_CLOSE_RE = re.compile(r"</th>\s*</th>", re.IGNORECASE)
 _FORMULA_STRIKE_RE = re.compile(r"~~(.+?)~~", re.DOTALL)
 
 
+def _wrap_whole_text_strike(text: str) -> str:
+    """Wrap every non-empty line of `text` in `~~...~~` without altering characters."""
+    lines = text.splitlines()
+    out = [f"~~{ln.strip()}~~" if ln.strip() and not (ln.strip().startswith("~~") and ln.strip().endswith("~~")) else ln for ln in lines]
+    return "\n".join(out).strip()
+
+
 def _normalize_formula_strike(latex: str) -> str:
     """Convert Markdown `~~...~~` markers in LaTeX to KaTeX-valid `\\xcancel{...}`."""
     return _FORMULA_STRIKE_RE.sub(lambda m: r"\xcancel{" + m.group(1).strip() + "}", latex).strip()
@@ -312,6 +328,33 @@ async def annotate_block_with_vlm_async(
     res = StrikeBlockResult.model_validate_json(resp.text)
     if not res.has_strikethrough:
         return False
+
+    if res.is_whole_block_deleted and btype != "table":
+        if btype == "list":
+            old_items = payload.get("items") or []
+            if old_items:
+                new_items = []
+                for old in old_items:
+                    if isinstance(old, dict):
+                        entry = dict(old)
+                        entry["text"] = _wrap_whole_text_strike(str(old.get("text") or ""))
+                        new_items.append(entry)
+                    else:
+                        new_items.append({"text": _wrap_whole_text_strike(str(old)), "level": 0})
+                payload["items"] = new_items
+                block["payload"] = payload
+                return True
+        elif btype == "formula":
+            orig_latex = (payload.get("latex") or block.get("text") or "").strip()
+            if orig_latex:
+                payload["latex"] = orig_latex if orig_latex.startswith(r"\xcancel{") else r"\xcancel{" + orig_latex + "}"
+                block["payload"] = payload
+                return True
+        else:
+            orig_text = (block.get("text") or "").strip()
+            if orig_text:
+                block["text"] = _wrap_whole_text_strike(orig_text)
+                return True
 
     if btype == "table" and res.annotated_table_html.strip():
         annotated_html = _sanitize_annotated_table_html(res.annotated_table_html)

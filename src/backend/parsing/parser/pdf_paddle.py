@@ -112,10 +112,42 @@ def _send_pdf_chunk(
     raise last_exc
 
 
+def _strip_sticky_note_icons(pdf_bytes: bytes) -> bytes:
+    """Remove PDF Sticky Note (`Text`) and `Popup` icon annotations from an in-memory copy before OCR.
+
+    Keeps `StrikeOut`, `Ink`, `Highlight`, `Underline` intact and never touches the original PDF on disk.
+    """
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        return pdf_bytes
+    removed = False
+    try:
+        for page in doc:
+            while True:
+                target = next(
+                    (a for a in (page.annots() or ()) if (a.type[1] if a.type else "") in ("Text", "Popup")),
+                    None,
+                )
+                if target is None:
+                    break
+                page.delete_annot(target)
+                removed = True
+        if not removed:
+            return pdf_bytes
+        return doc.tobytes(deflate=True)
+    except Exception:
+        return pdf_bytes
+    finally:
+        doc.close()
+
+
 def _chunk_large_pdf(src: Path, max_bytes: int = _MAX_UPLOAD_BYTES) -> list[tuple[int, bytes]]:
     """Return `(start_page_idx, pdf_bytes)` chunks; keeps a single chunk when file <= `max_bytes`."""
     if src.stat().st_size <= max_bytes:
-        return [(0, src.read_bytes())]
+        return [(0, _strip_sticky_note_icons(src.read_bytes()))]
 
     doc = pdfium.PdfDocument(str(src))
     try:
@@ -130,7 +162,7 @@ def _chunk_large_pdf(src: Path, max_bytes: int = _MAX_UPLOAD_BYTES) -> list[tupl
             buf = io.BytesIO()
             sub.save(buf)
             sub.close()
-            chunks.append((start, buf.getvalue()))
+            chunks.append((start, _strip_sticky_note_icons(buf.getvalue())))
         return chunks
     finally:
         doc.close()
