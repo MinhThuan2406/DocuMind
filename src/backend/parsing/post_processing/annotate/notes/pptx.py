@@ -20,6 +20,8 @@ from backend.parsing.post_processing.annotate.notes.schema import (
     CommentReply,
     SpeakerNoteItem,
     clean_ws,
+    compact_text,
+    searchable_block_text,
 )
 
 _P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -491,6 +493,19 @@ def extract_pptx_notes_and_comments(
     return comments, notes
 
 
+def _selected_text_target(blocks: list[dict[str, Any]], item: CommentItem) -> int | None:
+    selection = compact_text(item.anchor_text)
+    if item.page_no is None or len(selection) < 3 or selection == compact_text(item.host_text):
+        return None
+    matches = [
+        i for i, block in enumerate(blocks)
+        if (block.get("provenance") or {}).get("page_no") == item.page_no
+        and block["type"] not in {"header", "footer", "note", "comment"}
+        and selection in compact_text(searchable_block_text(block))
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def link_pptx_notes_and_comments(
     doc: dict[str, Any],
     pptx_path: str | Path,
@@ -527,6 +542,7 @@ def link_pptx_notes_and_comments(
             pno = item.page_no
             tgt_idx: int | None = None
             res_bbox: list[float] | None = None
+            selection_bbox = None
 
             # Slide-level comment (`<pc:sldMkLst>`): applies to the entire slide, not a single block
             if item.source_label == "pptx_slide_comment":
@@ -584,7 +600,7 @@ def link_pptx_notes_and_comments(
                                 cx = (h_scaled[0] + h_scaled[2]) / 2.0
                                 cy = (h_scaled[1] + h_scaled[3]) / 2.0
                                 if scaled[0] - 12 <= cx <= scaled[2] + 12 and scaled[1] - 12 <= cy <= scaled[3] + 12:
-                                    res_bbox = h_scaled
+                                    selection_bbox = h_scaled
                                     break
 
             # Priority 2 (Paddle/PDF fallback): PyMuPDF text search within slide `pno`
@@ -606,7 +622,12 @@ def link_pptx_notes_and_comments(
                     restrict_page=pno,
                 )
 
-            linked.append((item, tgt_idx, pno, res_bbox))
+            selected = _selected_text_target(blocks, item)
+            if selected is not None and selected != tgt_idx:
+                tgt_idx = selected
+                res_bbox = (blocks[selected].get("provenance") or {}).get("bbox")
+
+            linked.append((item, tgt_idx, pno, selection_bbox or res_bbox))
     finally:
         if fitz_doc is not None:
             fitz_doc.close()

@@ -164,6 +164,10 @@ def _links(block: dict, payload: dict, loc: Location, index: dict) -> None:
         ):
             loc.add("invalid_block_ref", f"payload.{key}", "Expected a different existing target block.")
         elif key == "target_block_id" and block.get("type") == "comment":
+            sheet = payload.get("sheet_name")
+            path = linked.get("heading_path")
+            if _string(sheet) and isinstance(path, list) and path and path[0] != sheet:
+                loc.add("comment_sheet_mismatch", f"payload.{key}", "Comment and target belong to different sheets.")
             reverse = linked.get("payload")
             backrefs = reverse.get("comment_ids") if isinstance(reverse, dict) else None
             if not isinstance(backrefs, list) or loc.block_id not in backrefs:

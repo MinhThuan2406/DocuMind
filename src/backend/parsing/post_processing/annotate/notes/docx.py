@@ -662,8 +662,9 @@ def link_docx_comments(
             if tgt_idx is not None:
                 last_idx = tgt_idx
                 t_pno = (blocks[tgt_idx].get("provenance") or {}).get("page_no")
-                if t_pno is not None:
+                if res_page is None and t_pno is not None:
                     res_page = int(t_pno)
+                if res_page is not None:
                     last_page = max(last_page, res_page)
             elif res_page is None and pages_by_no and has_pdf_bboxes:
                 res_page = last_page

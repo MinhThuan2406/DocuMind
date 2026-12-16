@@ -76,6 +76,8 @@ class CommentItem:
     sheet_name: str = ""
     cell_ref: str = ""
     row_idx: int | None = None
+    cell_value: str = ""
+    section_text: str = ""
     replies: list[CommentReply] = field(default_factory=list)
     image_paths: list[str] = field(default_factory=list)
     source_backend: str = ""

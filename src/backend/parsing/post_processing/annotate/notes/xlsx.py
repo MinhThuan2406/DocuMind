@@ -100,12 +100,14 @@ def _load_persons(zf: zipfile.ZipFile) -> dict[str, str]:
     return persons
 
 
-def _load_sheet_cells(zf: zipfile.ZipFile, sheet_path: str, shared: list[str]) -> dict[str, str]:
-    """Read `{cell_ref: display_text}` from a worksheet XML."""
+def _load_sheet_cells(
+    zf: zipfile.ZipFile, sheet_path: str, shared: list[str]
+) -> tuple[dict[str, str], list[tuple[int, int, str]]]:
+    """Read cell text and horizontal merged labels in reverse row and column order."""
     try:
         root = ET.fromstring(zf.read(sheet_path))
     except ET.ParseError:
-        return {}
+        return {}, []
     cells: dict[str, str] = {}
     for c in root.iter(f"{{{_SS_NS}}}c"):
         ref = (c.attrib.get("r") or "").upper()
@@ -128,7 +130,21 @@ def _load_sheet_cells(zf: zipfile.ZipFile, sheet_path: str, shared: list[str]) -
                 val = clean_ws(v_el.text)
         if val:
             cells[ref] = val
-    return cells
+    sections = []
+    for merge in root.iter(f"{{{_SS_NS}}}mergeCell"):
+        start, _, end = merge.get("ref", "").partition(":")
+        first, last = _parse_cell_ref(start), _parse_cell_ref(end)
+        if first and last and first[1] < last[1] and start in cells:
+            sections.append((first[2], first[1], cells[start]))
+    return cells, sorted(sections, reverse=True)
+
+
+def _section_label(ref: str, sections: list[tuple[int, int, str]]) -> str:
+    cell = _parse_cell_ref(ref)
+    if cell is None:
+        return ""
+    _, column, row = cell
+    return next((text for r, c, text in sections if r <= row and c <= column), "")
 
 
 def _cell_context(ref: str, cells: dict[str, str]) -> tuple[str, str, str, int | None]:
@@ -225,7 +241,7 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
                 if not threaded_targets and not legacy_targets:
                     continue
 
-                cells = _load_sheet_cells(zf, sheet_path, shared)
+                cells, sections = _load_sheet_cells(zf, sheet_path, shared)
                 threaded_refs: set[str] = set()
 
                 # 1. Threaded Comments (Office 365 purple triangle)
@@ -286,6 +302,8 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
                             sheet_name=sheet_name,
                             cell_ref=ref,
                             row_idx=r_idx,
+                            cell_value=cval,
+                            section_text=_section_label(ref, sections),
                             source_backend="xml_xlsx_comments",
                             source_label="xlsx_comment",
                             source_id=f"xlsx_{sheet_name}_{ref}",
@@ -345,6 +363,8 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
                                 sheet_name=sheet_name,
                                 cell_ref=ref,
                                 row_idx=r_idx,
+                                cell_value=cval,
+                                section_text=_section_label(ref, sections),
                                 source_backend="xml_xlsx_comments",
                                 source_label="xlsx_note",
                                 source_id=f"xlsx_{sheet_name}_{ref}_note",
@@ -356,13 +376,33 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
     return items
 
 
+def _section_target(blocks: list[dict[str, Any]], item: CommentItem) -> int | None:
+    label = compact_text(item.section_text)
+    if not label:
+        return None
+    matches = [
+        i for i, block in enumerate(blocks)
+        if compact_text(block.get("text", "")) == label
+    ]
+    if len(matches) != 1:
+        return None
+    start = matches[0]
+    if compact_text(item.cell_value) != label:
+        for i in range(start + 1, len(blocks)):
+            if blocks[i]["type"] in {"figure", "formula"}:
+                return i
+            if blocks[i]["type"] != "caption":
+                break
+    return start
+
+
 def link_xlsx_comments(
     doc: dict[str, Any],
     xlsx_path: str | Path,
     *,
     pdf_path: str | Path | None = None,
 ) -> list[tuple[CommentItem, int | None, int | None, list[float] | None]]:
-    """Extract and link XLSX comments/notes to the matching sheet's `table` block (handles empty cells)."""
+    """Extract and link XLSX comments/notes to the source sheet, including sheets without tables."""
     items = extract_xlsx_comments(xlsx_path)
     if not items:
         return []
@@ -374,18 +414,13 @@ def link_xlsx_comments(
         if isinstance(p, dict) and p.get("page_no") is not None
     }
 
-    # Index table blocks by sheet name
-    tables_by_sheet: dict[str, list[int]] = {}
-    all_tables: list[int] = []
-    doc_sheet = ((doc.get("document") or {}).get("sheet_name") or "").strip()
-    for idx, blk in enumerate(blocks):
-        if blk.get("type") != "table":
-            continue
-        all_tables.append(idx)
-        hpath = blk.get("heading_path") or []
-        sname = (hpath[0] if hpath else doc_sheet or "").strip()
-        if sname:
-            tables_by_sheet.setdefault(compact_text(sname), []).append(idx)
+    by_sheet: dict[str, list[int]] = {}
+    doc_sheet = (doc.get("document") or {}).get("sheet_name")
+    for idx, block in enumerate(blocks):
+        path = block.get("heading_path") or []
+        sheet = path[0] if path else doc_sheet
+        if sheet:
+            by_sheet.setdefault(sheet, []).append(idx)
 
     pdf_p = Path(pdf_path).resolve() if pdf_path else None
     fitz_doc = None
@@ -400,41 +435,41 @@ def link_xlsx_comments(
     results: list[tuple[CommentItem, int | None, int | None, list[float] | None]] = []
     try:
         for item in items:
-            sheet_tables = tables_by_sheet.get(compact_text(item.sheet_name), []) or all_tables
-            tgt_idx: int | None = None
-            res_page: int | None = None
-            res_bbox: list[float] | None = None
+            indices = by_sheet.get(item.sheet_name, [])
+            local = [blocks[i] for i in indices]
+            tables = [i for i, block in enumerate(local) if block["type"] == "table"]
+            target = None
+            res_page = None
+            res_bbox = None
 
-            if len(sheet_tables) == 1:
-                tgt_idx = sheet_tables[0]
-            elif len(sheet_tables) > 1:
-                sheet_pages = sorted({
-                    int((blocks[i].get("provenance") or {})["page_no"])
-                    for i in sheet_tables
-                    if (blocks[i].get("provenance") or {}).get("page_no") is not None
+            if len(tables) == 1:
+                target = tables[0]
+            elif fitz_doc is not None:
+                candidates = [local[i] for i in tables] if tables else local
+                pages = sorted({
+                    prov["page_no"] for block in candidates
+                    if (prov := block.get("provenance")) and prov.get("page_no")
                 })
-                if fitz_doc is not None and sheet_pages and item.host_text:
-                    found = find_text_rect_in_pdf(
-                        fitz_doc,
-                        item.host_text.split(" "),
-                        restrict_pages=sheet_pages,
-                    )
-                    if found is not None:
-                        f_pno, f_rect, pdf_w, pdf_h = found
-                        pw, ph = pages_by_no.get(f_pno, (pdf_w, pdf_h))
-                        scaled = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
-                        tgt_idx = match_block_by_bbox(blocks, f_pno, scaled, allowed_types={"table"})
-                        res_page = f_pno
-                        res_bbox = scaled
-                if tgt_idx is None:
-                    tgt_idx = sheet_tables[0]
+                probes = item.host_text.split() if tables else [item.cell_value]
+                found = find_text_rect_in_pdf(fitz_doc, probes, restrict_pages=pages)
+                if found:
+                    page, rect, pdf_w, pdf_h = found
+                    pw, ph = pages_by_no.get(page, (pdf_w, pdf_h))
+                    box = scale_pdf_rect_to_page(rect, pdf_w, pdf_h, pw, ph)
+                    target = match_block_by_bbox(local, page, box, allowed_types={"table"} if tables else None)
+                    if target is not None:
+                        res_page, res_bbox = page, box
 
-            if tgt_idx is not None:
-                t_prov = blocks[tgt_idx].get("provenance") or {}
-                if res_page is None and t_prov.get("page_no") is not None:
-                    res_page = int(t_prov["page_no"])
-
-            results.append((item, tgt_idx, res_page, res_bbox))
+            if target is None:
+                target = tables[0] if tables else _section_target(local, item)
+            if target is None:
+                target = next(
+                    (i for i, b in enumerate(local) if (b.get("provenance") or {}).get("source_label") == "sheet"),
+                    None,
+                )
+            if target is not None and res_page is None:
+                res_page = (local[target].get("provenance") or {}).get("page_no")
+            results.append((item, indices[target] if target is not None else None, res_page, res_bbox))
     finally:
         if fitz_doc is not None:
             fitz_doc.close()

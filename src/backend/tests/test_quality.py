@@ -90,6 +90,16 @@ class QualityTests(TestCase):
         sheet["heading_path"] = ["Title"]
         self.assertEqual(self.report(slide, note, sheet)["status"], "ok")
 
+    def test_comment_cannot_reference_another_sheet(self):
+        target = block(kind="heading", level=1, comment_ids=["b_0002"])
+        target["text"] = "Costs"
+        target["heading_path"] = ["Costs"]
+        comment = block(2, "comment", target_block_id=target["id"], sheet_name="Sales", cell_ref="B2")
+        comment["heading_path"] = ["Costs"]
+        self.assertEqual(self.report(target, comment)["by_code"], {"comment_sheet_mismatch": 1})
+        comment["payload"]["sheet_name"] = "Costs"
+        self.assertEqual(self.report(target, comment)["status"], "ok")
+
     def test_comment_links_and_table_anchor(self):
         target = block(comment_ids=["b_0002"])
         comment = block(2, "comment", target_block_id=target["id"], cell_ref="B2")

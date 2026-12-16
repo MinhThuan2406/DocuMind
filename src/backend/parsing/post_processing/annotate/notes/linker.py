@@ -77,9 +77,11 @@ def match_block_by_bbox(
         if allowed_types is not None and btype not in allowed_types:
             continue
         prov = blk.get("provenance") or {}
-        if prov.get("page_no") != page_no:
-            continue
-        bb = prov.get("bbox")
+        region = next(
+            (r for r in (prov, *prov.get("extra_bboxes", [])) if r.get("page_no") == page_no),
+            None,
+        )
+        bb = region.get("bbox") if region else None
         if not bb or len(bb) < 4:
             continue
 
