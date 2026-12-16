@@ -157,6 +157,32 @@ def _cell_context(ref: str, cells: dict[str, str]) -> tuple[str, str, str, int |
     return cell_val, col_header, row_label, row_idx
 
 
+def _extract_legacy_note_text(cm_el: ET.Element) -> str:
+    """Extract text from an XLSX legacy `<comment>`, preserving `<rPr><strike/></rPr>` as `~~...~~`."""
+    text_el = cm_el.find(f"{{{_SS_NS}}}text")
+    if text_el is None:
+        return "".join(t.text for t in cm_el.iter() if _tag_local(t.tag) == "t" and t.text).strip()
+
+    runs = text_el.findall(f"{{{_SS_NS}}}r")
+    if not runs:
+        return "".join(t.text for t in text_el.iter() if _tag_local(t.tag) == "t" and t.text).strip()
+
+    parts: list[str] = []
+    for run in runs:
+        t_el = run.find(f"{{{_SS_NS}}}t")
+        rt = t_el.text if (t_el is not None and t_el.text) else ""
+        if not rt:
+            continue
+        rpr = run.find(f"{{{_SS_NS}}}rPr")
+        strike_el = rpr.find(f"{{{_SS_NS}}}strike") if rpr is not None else None
+        is_struck = (
+            strike_el is not None
+            and (strike_el.attrib.get("val", "1").strip().lower() not in ("0", "false"))
+        )
+        parts.append(f"~~{rt}~~" if (is_struck and rt.strip()) else rt)
+    return "".join(parts).strip()
+
+
 def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
     """Extract Threaded Comments & Legacy Cell Notes (deduplicating Excel 365 mirror notes) from `.xlsx`."""
     src = Path(xlsx_path)
@@ -299,8 +325,7 @@ def extract_xlsx_comments(xlsx_path: str | Path) -> list[CommentItem]:
                             continue
                         a_idx = int(cm.attrib.get("authorId", "0") or 0)
                         author = authors[a_idx] if 0 <= a_idx < len(authors) else ""
-                        txt_parts = [t.text for t in cm.iter() if _tag_local(t.tag) == "t" and t.text]
-                        raw_txt = "".join(txt_parts).strip()
+                        raw_txt = _extract_legacy_note_text(cm)
                         if not raw_txt or raw_txt.lower().startswith(_THREADED_MIRROR_PREFIX):
                             continue
                         cval, col_h, row_l, r_idx = _cell_context(ref, cells)

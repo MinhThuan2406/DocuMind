@@ -21,7 +21,8 @@ from backend.parsing.post_processing.annotate.strikethrough.run import run_strik
 from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.run import normalize_structure
-from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf
+from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf_with_ranges
+from backend.parsing.pre_processing.inspect.pptx_layout import convert_pptx_with_offslide_expansion
 from backend.parsing.pre_processing.inspect.run import InspectionResult, inspect
 from backend.parsing.pre_processing.normalize import normalize
 from backend.parsing.pre_processing.office_com import convert_with_office_com
@@ -48,6 +49,88 @@ def _emit(cb: ProgressCallback | None, stage: str, action: str, message: str) ->
 
 def _ms(start: float) -> int:
     return round((time.perf_counter() - start) * 1000)
+
+
+def _align_xlsx_preview_pages(
+    unified_json_path: Path,
+    preview_pdf_path: Path,
+    sheet_ranges: list[tuple[str, int, int]],
+) -> None:
+    """Align XLSX block & comment `provenance.page_no` to the actual multi-page smart preview PDF."""
+    if not sheet_ranges or not unified_json_path.is_file() or not preview_pdf_path.is_file():
+        return
+    range_by_sheet = {sname: (p0, p1) for sname, p0, p1 in sheet_ranges}
+    doc = json.loads(unified_json_path.read_text(encoding="utf-8"))
+    blocks = doc.get("blocks") or []
+    if not blocks:
+        return
+
+    fitz_doc = None
+    try:
+        import pymupdf
+
+        fitz_doc = pymupdf.open(str(preview_pdf_path))
+    except Exception:
+        fitz_doc = None
+
+    changed = False
+    try:
+        for blk in blocks:
+            hpath = blk.get("heading_path") or []
+            sname = hpath[0] if hpath else ""
+            if sname not in range_by_sheet:
+                continue
+            p0, p1 = range_by_sheet[sname]
+            prov = blk.setdefault("provenance", {})
+
+            if blk.get("type") == "comment" and p1 > p0 and fitz_doc is not None:
+                # Locate the exact page within [p0..p1] for comments on multi-page sheets
+                payload = blk.get("payload") or {}
+                anchor = str(payload.get("anchor_text") or "")
+                # Try searching cell value (after ': ') or row/col token inside the sheet's page range
+                queries: list[str] = []
+                if ": " in anchor:
+                    val_part = anchor.split(": ", 1)[1].strip()
+                    if len(val_part) >= 2:
+                        queries.append(val_part[:60])
+                if "(" in anchor and ")" in anchor:
+                    inner = anchor.split("(", 1)[1].split(")", 1)[0]
+                    for piece in reversed(inner.split("·")):
+                        pt = piece.strip()
+                        if len(pt) >= 2:
+                            queries.append(pt[:60])
+
+                matched_page: int | None = None
+                for q in queries:
+                    for pno in range(p0, p1 + 1):
+                        if 1 <= pno <= len(fitz_doc):
+                            try:
+                                if fitz_doc[pno - 1].search_for(q):
+                                    matched_page = pno
+                                    break
+                            except Exception:
+                                pass
+                    if matched_page is not None:
+                        break
+
+                new_pno = matched_page if matched_page is not None else p0
+                if prov.get("page_no") != new_pno:
+                    prov["page_no"] = new_pno
+                    changed = True
+            else:
+                if prov.get("page_no") != p0:
+                    prov["page_no"] = p0
+                    changed = True
+                new_end = p1 if p1 > p0 else None
+                if prov.get("page_end") != new_end:
+                    prov["page_end"] = new_end
+                    changed = True
+    finally:
+        if fitz_doc is not None:
+            fitz_doc.close()
+
+    if changed:
+        unified_json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _merge_xlsx_sheets(
@@ -336,8 +419,6 @@ def parse(
 
     _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
     t0 = time.perf_counter()
-    index_md_path = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
-    preview_md_path = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
     preview_pdf_path = doc_dir / f"{stem}.pdf"
     dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
     clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
@@ -347,9 +428,18 @@ def parse(
             if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
                 shutil.copyfile(dirty_pdf_path, preview_pdf_path)
             else:
-                convert_xlsx_to_smart_pdf(insp_res.source_path, preview_pdf_path)
-        elif ext in (".docx", ".pptx"):
+                _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp_res.source_path, preview_pdf_path)
+                _align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)
+        elif ext == ".pptx":
+            convert_pptx_with_offslide_expansion(
+                insp_res.source_path,
+                preview_pdf_path,
+                lambda s, d: convert_with_office_com(s, d, "pdf"),
+            )
+        elif ext == ".docx":
             convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
+    index_md_path = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
+    preview_md_path = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
     render_ms = _ms(t0)
     assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
     _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")

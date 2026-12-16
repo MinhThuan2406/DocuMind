@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 import xml.etree.ElementTree as ET
 import zipfile
@@ -129,15 +130,22 @@ def _extract_slide_shapes(
     slide_path: str,
     sw: float,
     sh: float,
+    *,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    canvas_w: float | None = None,
+    canvas_h: float | None = None,
 ) -> dict[str, tuple[tuple[float, float, float, float], str, str]]:
-    """Return `{shape_id: (norm_box_0_to_1, shape_text)}` using exact DrawingML recursive `<p:grpSp>` transforms."""
+    """Return `{shape_id: (norm_box_0_to_1, shape_text, raw_text)}` using exact DrawingML `<p:grpSp>` transforms."""
     try:
         root = ET.fromstring(zf.read(slide_path))
     except ET.ParseError:
         return {}
 
     sp_tree = root.find(f".//{{{_P_NS}}}spTree")
-    if sp_tree is None or sw <= 0 or sh <= 0:
+    eff_w = float(canvas_w) if canvas_w and canvas_w > 0 else sw
+    eff_h = float(canvas_h) if canvas_h and canvas_h > 0 else sh
+    if sp_tree is None or eff_w <= 0 or eff_h <= 0:
         return {}
 
     shapes: dict[str, tuple[tuple[float, float, float, float], str, str]] = {}
@@ -182,10 +190,10 @@ def _extract_slide_shapes(
             cx *= sx
             cy *= sy
         return (
-            max(0.0, min(1.0, x / sw)),
-            max(0.0, min(1.0, y / sh)),
-            max(0.0, min(1.0, (x + cx) / sw)),
-            max(0.0, min(1.0, (y + cy) / sh)),
+            max(0.0, min(1.0, (x + dx) / eff_w)),
+            max(0.0, min(1.0, (y + dy) / eff_h)),
+            max(0.0, min(1.0, (x + cx + dx) / eff_w)),
+            max(0.0, min(1.0, (y + cy + dy) / eff_h)),
         )
 
     def _walk(node: ET.Element, stack: list[tuple[float, float, float, float, float, float]]) -> None:
@@ -304,7 +312,35 @@ def _extract_speaker_note(zf: zipfile.ZipFile, slide_rels: dict[str, tuple[str, 
     return "\n".join(lines).strip()
 
 
-def extract_pptx_notes_and_comments(pptx_path: str | Path) -> tuple[list[CommentItem], list[SpeakerNoteItem]]:
+def _load_pptx_canvas_meta(pdf_path: str | Path | None) -> dict[int, tuple[float, float, float, float]]:
+    """Load optional `.pptx_canvas.json` sidecar `{page_no: (dx, dy, new_sw, new_sh)}` for off-slide expanded pages."""
+    if not pdf_path:
+        return {}
+    sidecar = Path(pdf_path).resolve().with_suffix(".pptx_canvas.json")
+    if not sidecar.is_file():
+        return {}
+    try:
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+        out: dict[int, tuple[float, float, float, float]] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    out[int(k)] = (
+                        float(v.get("dx", 0.0)),
+                        float(v.get("dy", 0.0)),
+                        float(v.get("new_sw", 0.0)),
+                        float(v.get("new_sh", 0.0)),
+                    )
+        return out
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def extract_pptx_notes_and_comments(
+    pptx_path: str | Path,
+    *,
+    canvas_meta: dict[int, tuple[float, float, float, float]] | None = None,
+) -> tuple[list[CommentItem], list[SpeakerNoteItem]]:
     """Extract all Modern/Classic comments (with slide & shape/pos geometry) and Speaker Notes from `.pptx`."""
     src = Path(pptx_path)
     if not src.exists() or src.suffix.lower() != ".pptx":
@@ -335,7 +371,10 @@ def extract_pptx_notes_and_comments(pptx_path: str | Path) -> tuple[list[Comment
                 if not comment_targets:
                     continue
 
-                shapes = _extract_slide_shapes(zf, slide_path, sw, sh)
+                c_dx, c_dy, c_w, c_h = (canvas_meta or {}).get(page_no, (0.0, 0.0, sw, sh))
+                eff_w = c_w if c_w > 0 else sw
+                eff_h = c_h if c_h > 0 else sh
+                shapes = _extract_slide_shapes(zf, slide_path, sw, sh, dx=c_dx, dy=c_dy, canvas_w=eff_w, canvas_h=eff_h)
                 # Classic PPTX `<p:pos x="..." y="..."/>` uses 1/8 pt units (1 pt = 12700 EMU -> 1/8 pt = 1587.5 EMU)
                 sw_eighth_pt = sw / 1587.5 if sw > 0 else 1.0
                 sh_eighth_pt = sh / 1587.5 if sh > 0 else 1.0
@@ -379,9 +418,9 @@ def extract_pptx_notes_and_comments(pptx_path: str | Path) -> tuple[list[Comment
                                     py = float(el.attrib["y"])
                                     # Modern `p188:pos` uses EMU (values > 20000); Classic `p:pos` uses 1/8 pt
                                     if px > sw_eighth_pt * 2 or py > sh_eighth_pt * 2:
-                                        nx, ny = px / sw, py / sh
+                                        nx, ny = (px + c_dx) / eff_w, (py + c_dy) / eff_h
                                     else:
-                                        nx, ny = px / sw_eighth_pt, py / sh_eighth_pt
+                                        nx, ny = (px * 1587.5 + c_dx) / eff_w, (py * 1587.5 + c_dy) / eff_h
                                     nx = max(0.0, min(1.0, nx))
                                     ny = max(0.0, min(1.0, ny))
                                     pos_norm = (nx, ny, min(1.0, nx + 0.02), min(1.0, ny + 0.02))
@@ -459,7 +498,8 @@ def link_pptx_notes_and_comments(
     pdf_path: str | Path | None = None,
 ) -> tuple[list[tuple[CommentItem, int | None, int | None, list[float] | None]], list[SpeakerNoteItem]]:
     """Extract and link PPTX comments & speaker notes to slide blocks (spatial on PDF, text on Docling)."""
-    comments, notes = extract_pptx_notes_and_comments(pptx_path)
+    canvas_meta = _load_pptx_canvas_meta(pdf_path)
+    comments, notes = extract_pptx_notes_and_comments(pptx_path, canvas_meta=canvas_meta)
     if not comments and not notes:
         return [], []
 

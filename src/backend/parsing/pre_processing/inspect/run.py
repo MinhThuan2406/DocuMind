@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from backend.parsing.pre_processing.inspect.pdf_split import append_sheet_pages_with_smart_split
+from backend.parsing.pre_processing.inspect.pptx_layout import convert_pptx_with_offslide_expansion
 from backend.parsing.pre_processing.inspect.xlsx_layout import (
     isolate_xlsx_sheet_preserving_drawings,
     prepare_tall_paper_xlsx,
@@ -191,7 +192,17 @@ def inspect_xlsx_sheet_red_flags(path: str | Path) -> dict[str, tuple[str, ...]]
                 rels_path = f"xl/worksheets/_rels/sheet{idx}.xml.rels"
                 if rels_path in names:
                     rels_data = zf.read(rels_path)
-                    if b"drawing" in rels_data and "drawings" not in sheet_flags[name]:
+                    try:
+                        rels_root = ET.fromstring(rels_data)
+                        rel_types = [
+                            (el.attrib.get("Type") or "").lower()
+                            for el in rels_root
+                            if el.tag.endswith("Relationship")
+                        ]
+                    except ET.ParseError:
+                        rel_types = []
+                    # Match real OOXML drawings (`/relationships/drawing`), NOT Legacy Note popups (`/relationships/vmlDrawing`)
+                    if any(rt.endswith("/relationships/drawing") for rt in rel_types) and "drawings" not in sheet_flags[name]:
                         sheet_flags[name].append("drawings")
                     if b"diagram" in rels_data:
                         sheet_flags[name].append("smartart")
@@ -340,7 +351,14 @@ def inspect(
         flags = inspect_office_red_flags(src)
         if flags:
             dst = out_dir / f"{src.stem}.pdf"
-            convert_with_office_com(src, dst, "pdf", timeout=timeout)
+            if ext == ".pptx":
+                convert_pptx_with_offslide_expansion(
+                    src,
+                    dst,
+                    lambda s, d: convert_with_office_com(s, d, "pdf", timeout=timeout),
+                )
+            else:
+                convert_with_office_com(src, dst, "pdf", timeout=timeout)
             return InspectionResult(src, dst, "pdf", converted=True, method="office_com", red_flags=flags)
 
     if ext == ".xlsx":

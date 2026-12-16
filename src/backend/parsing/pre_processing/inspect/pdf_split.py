@@ -210,17 +210,25 @@ def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tupl
     return start_page, len(out_doc)
 
 
-def convert_xlsx_to_smart_pdf(
+def convert_xlsx_to_smart_pdf_with_ranges(
     src: Path,
     dst: Path,
     *,
     soffice_path: str | None = None,
     timeout: int = 120,
-) -> Path:
-    """Export all sheets of an XLSX workbook into a single PDF using tall paper + smart splitting."""
+) -> tuple[Path, list[tuple[str, int, int]]]:
+    """Export all sheets of an XLSX workbook into a smart-split PDF and return `(dst, [(sheet_name, p0, p1), ...])`."""
+    import openpyxl
     import pymupdf
 
+    wb = openpyxl.load_workbook(src, read_only=True, data_only=True)
+    try:
+        sheet_names = [ws.title for ws in wb.worksheets if ws.sheet_state == "visible"]
+    finally:
+        wb.close()
+
     dst.parent.mkdir(parents=True, exist_ok=True)
+    sheet_ranges: list[tuple[str, int, int]] = []
     with tempfile.TemporaryDirectory(prefix="xlsx_preview_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         tall_xlsx = tmp_root / f"{src.stem}__tall.xlsx"
@@ -231,9 +239,28 @@ def convert_xlsx_to_smart_pdf(
         odoc = pymupdf.open()
         try:
             for i in range(len(sdoc)):
-                append_sheet_pages_with_smart_split(sdoc, i, odoc)
+                p0, p1 = append_sheet_pages_with_smart_split(sdoc, i, odoc)
+                if i < len(sheet_names):
+                    sheet_ranges.append((sheet_names[i], p0, p1))
             odoc.save(dst, garbage=3, deflate=True)
         finally:
             sdoc.close()
             odoc.close()
-    return dst
+    return dst, sheet_ranges
+
+
+def convert_xlsx_to_smart_pdf(
+    src: Path,
+    dst: Path,
+    *,
+    soffice_path: str | None = None,
+    timeout: int = 120,
+) -> Path:
+    """Export all sheets of an XLSX workbook into a single PDF using tall paper + smart splitting."""
+    out_path, _ = convert_xlsx_to_smart_pdf_with_ranges(
+        src,
+        dst,
+        soffice_path=soffice_path,
+        timeout=timeout,
+    )
+    return out_path
