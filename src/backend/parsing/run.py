@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,10 +20,15 @@ from backend.parsing.parser.xml_docling import parse_with_docling
 from backend.parsing.post_processing.annotate.notes.run import run_notes
 from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
 from backend.parsing.post_processing.enrich.run import enrich
+from backend.parsing.post_processing.preview import align_word_preview, pdf_pages
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.run import normalize_structure
-from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf_with_ranges
-from backend.parsing.pre_processing.inspect.pptx_layout import convert_pptx_with_offslide_expansion
+from backend.parsing.pre_processing.inspect.pdf_split import (
+    convert_xlsx_to_smart_pdf_with_ranges,
+)
+from backend.parsing.pre_processing.inspect.pptx_layout import (
+    convert_pptx_with_offslide_expansion,
+)
 from backend.parsing.pre_processing.inspect.run import InspectionResult, inspect
 from backend.parsing.pre_processing.normalize import normalize
 from backend.parsing.pre_processing.office_com import convert_with_office_com
@@ -51,6 +57,10 @@ def _ms(start: float) -> int:
     return round((time.perf_counter() - start) * 1000)
 
 
+def _notes_enabled() -> bool:
+    return os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off")
+
+
 def _align_xlsx_preview_pages(
     unified_json_path: Path,
     preview_pdf_path: Path,
@@ -62,19 +72,23 @@ def _align_xlsx_preview_pages(
     range_by_sheet = {sname: (p0, p1) for sname, p0, p1 in sheet_ranges}
     doc = json.loads(unified_json_path.read_text(encoding="utf-8"))
     blocks = doc.get("blocks") or []
-    if not blocks:
-        return
-
     fitz_doc = None
     try:
         import pymupdf
 
         fitz_doc = pymupdf.open(str(preview_pdf_path))
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         fitz_doc = None
 
-    changed = False
+    table_counts = Counter(
+        blk["heading_path"][0] for blk in blocks if blk["type"] == "table" and blk.get("heading_path")
+    )
+    changed = fitz_doc is not None
     try:
+        if fitz_doc is not None:
+            doc["document"]["num_pages"] = len(fitz_doc)
+            if doc["document"]["parser_backend"] == "xml_docling":
+                doc["pages"] = pdf_pages(fitz_doc)
         for blk in blocks:
             hpath = blk.get("heading_path") or []
             sname = hpath[0] if hpath else ""
@@ -82,6 +96,23 @@ def _align_xlsx_preview_pages(
                 continue
             p0, p1 = range_by_sheet[sname]
             prov = blk.setdefault("provenance", {})
+
+            if doc["document"]["parser_backend"] == "xml_docling" and fitz_doc is not None and prov.get("bbox"):
+                prov["sheet_bbox"] = prov["bbox"]
+                prov["bbox"] = None
+                if blk["type"] == "table" and table_counts[sname] == 1:
+                    extra = []
+                    for number in range(p0, p1 + 1):
+                        bounds = pymupdf.Rect()
+                        for word in fitz_doc[number - 1].get_text("words"):
+                            bounds |= pymupdf.Rect(word[:4])
+                        if not bounds.is_empty:
+                            if number == p0:
+                                prov["bbox"] = list(bounds)
+                            else:
+                                extra.append({"page_no": number, "bbox": list(bounds)})
+                    if extra:
+                        prov["extra_bboxes"] = extra
 
             if blk.get("type") == "comment" and p1 > p0 and fitz_doc is not None:
                 # Locate the exact page within [p0..p1] for comments on multi-page sheets
@@ -108,8 +139,8 @@ def _align_xlsx_preview_pages(
                                 if fitz_doc[pno - 1].search_for(q):
                                     matched_page = pno
                                     break
-                            except Exception:
-                                pass
+                            except (RuntimeError, ValueError):
+                                continue
                     if matched_page is not None:
                         break
 
@@ -128,6 +159,20 @@ def _align_xlsx_preview_pages(
     finally:
         if fitz_doc is not None:
             fitz_doc.close()
+
+    if doc["document"]["parser_backend"] == "xml_docling" and changed:
+        tables = {b["id"]: b["provenance"] for b in blocks if b["type"] == "table" and b.get("id")}
+        for block in blocks:
+            if block["type"] != "comment":
+                continue
+            target = tables.get(block["payload"].get("target_block_id"))
+            if not target:
+                continue
+            prov = block["provenance"]
+            for region in [target, *target.get("extra_bboxes", [])]:
+                if region["page_no"] == prov["page_no"] and region.get("bbox"):
+                    prov.update(bbox=region["bbox"], bbox_source="table")
+                    break
 
     if changed:
         unified_json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -153,6 +198,7 @@ def _merge_xlsx_sheets(
             doc_res.data,
             source_file=insp.source_path.name,
             source_format="xlsx",
+            separate_notes=_notes_enabled(),
             red_flags=insp.red_flags,
             output_dir=doc_dir,
         )
@@ -339,6 +385,7 @@ def parse(
             doc_res.data,
             source_file=insp_res.source_path.name,
             source_format=insp_res.target_format,
+            separate_notes=_notes_enabled(),
             red_flags=insp_res.red_flags,
             output_dir=doc_dir,
         )
@@ -355,13 +402,19 @@ def parse(
         pages_meta=unified.get("pages") or [],
         merge_tables=not is_docling_only,
     )
-    structure_ms = _ms(t0)
     _emit(
         on_progress,
         "post",
         "structure",
         f"Normalized structure ({len(before_blocks)} → {len(unified['blocks'])} blocks)",
     )
+
+    preview_pdf_path = doc_dir / f"{stem}.pdf"
+    word_preview = is_docling_only and insp_res.target_format == "docx"
+    if word_preview:
+        _emit(on_progress, "post", "structure", "Preparing Word preview and comment positions...")
+        convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
+    structure_ms = _ms(t0)
 
     unified_json_path = doc_dir / f"{stem}.json"
     unified_json_path.write_text(json.dumps(unified, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -376,9 +429,11 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    if os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off"):
+    if _notes_enabled():
         notes_pdf: Path | None = None
-        if insp_res.target_format == "pdf" and insp_res.output_path.exists():
+        if word_preview:
+            notes_pdf = preview_pdf_path
+        elif insp_res.target_format == "pdf" and insp_res.output_path.exists():
             notes_pdf = insp_res.output_path
         elif (doc_dir / f"{stem}_dirty.pdf").exists():
             notes_pdf = doc_dir / f"{stem}_dirty.pdf"
@@ -399,6 +454,8 @@ def parse(
                 f"Annotated strikethrough in {found_cnt} block(s) "
                 f"(xml={st_stats['xml_updated']}, vec={st_stats['direct_wrapped']}, vlm={st_stats['vision_annotated']})",
             )
+    if word_preview:
+        align_word_preview(unified_json_path, preview_pdf_path)
     annotate_ms = _ms(t0)
 
     enrich_usage: dict[str, Any] = {
@@ -419,7 +476,6 @@ def parse(
 
     _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
     t0 = time.perf_counter()
-    preview_pdf_path = doc_dir / f"{stem}.pdf"
     dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
     clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
     if not preview_pdf_path.exists():
@@ -436,8 +492,6 @@ def parse(
                 preview_pdf_path,
                 lambda s, d: convert_with_office_com(s, d, "pdf"),
             )
-        elif ext == ".docx":
-            convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
     index_md_path = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
     preview_md_path = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
     render_ms = _ms(t0)

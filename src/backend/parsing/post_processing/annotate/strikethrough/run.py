@@ -7,8 +7,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from backend.parsing.post_processing.annotate.strikethrough.pdf.run import annotate_pdf_strikethrough
-from backend.parsing.post_processing.annotate.strikethrough.xml import DEL_END, DEL_START
+from backend.parsing.post_processing.annotate.strikethrough.pdf.run import (
+    annotate_pdf_strikethrough,
+)
+from backend.parsing.post_processing.annotate.strikethrough.xml import (
+    DEL_END,
+    DEL_START,
+)
 
 _DEL_RE = re.compile(re.escape(DEL_START) + r"(.*?)" + re.escape(DEL_END), re.DOTALL)
 
@@ -95,7 +100,7 @@ def run_strikethrough(
     pdf_stats = {"scanned": 0, "direct_wrapped": 0, "vision_annotated": 0}
 
     resolved_pdf = _resolve_strikethrough_pdf(src, pdf_path)
-    if resolved_pdf is not None:
+    if resolved_pdf is not None and doc.get("document", {}).get("parser_backend") != "xml_docling":
         pdf_stats = annotate_pdf_strikethrough(doc, resolved_pdf, **kwargs)
 
     src.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")

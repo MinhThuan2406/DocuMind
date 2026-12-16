@@ -120,6 +120,8 @@ def _extract_and_strip_comment_markers(blocks: list[dict[str, Any]]) -> dict[str
         return _CM_MARKER_RE.sub("", val)
 
     for idx, blk in enumerate(blocks):
+        if blk.get("heading_path"):
+            blk["heading_path"] = [_CM_MARKER_RE.sub("", title) for title in blk["heading_path"]]
         if isinstance(blk.get("text"), str) and "⟦CM:" in blk["text"]:
             blk["text"] = _scan_strip(blk["text"], idx)
         payload = blk.get("payload")
@@ -520,16 +522,16 @@ def link_docx_comments(
     )
 
     pdf_p = Path(pdf_path).resolve() if pdf_path else None
-    com_entries = _load_word_com_positions(pdf_p) if has_pdf_bboxes else []
+    com_entries = _load_word_com_positions(pdf_p)
     used_com: set[int] = set()
 
     fitz_doc = None
-    if has_pdf_bboxes and pdf_p and pdf_p.is_file():
+    if pdf_p and pdf_p.is_file():
         try:
             import pymupdf
 
             fitz_doc = pymupdf.open(str(pdf_p))
-        except Exception:
+        except (ImportError, OSError, RuntimeError, ValueError):
             fitz_doc = None
 
     def _find_com_pos(item: CommentItem) -> tuple[int, float, float] | None:
@@ -562,50 +564,50 @@ def link_docx_comments(
                 tgt_idx = sentinel_map[item.comment_id]
 
             # Priority 1: Exact Word COM (page_no, x_pt, y_pt) -> refine to anchor rect on same page -> Paddle bbox
-            if tgt_idx is None:
-                com_pos = _find_com_pos(item)
-                if com_pos is not None and fitz_doc is not None:
-                    c_pno, x_pt, y_pt = com_pos
-                    if 1 <= c_pno <= len(fitz_doc):
-                        pg = fitz_doc[c_pno - 1]
-                        pw, ph = pages_by_no.get(c_pno, (float(pg.rect.width), float(pg.rect.height)))
-                        best_rect = (x_pt, y_pt, x_pt + 20.0, y_pt + 12.0)
-                        if item.anchor_text:
-                            candidates = [item.anchor_text[:120], item.anchor_text[:60], item.anchor_text[:24]]
-                            for q in candidates:
-                                q_clean = q.strip()
-                                if len(q_clean) < 2:
-                                    continue
-                                try:
-                                    hits = pg.search_for(q_clean)
-                                except Exception:
-                                    hits = []
-                                if not hits:
-                                    continue
-                                near = [
-                                    r for r in hits
-                                    if abs(float(r.y0) - y_pt) <= 36.0 and abs(float(r.x0) - x_pt) <= 140.0
-                                ]
-                                if near:
-                                    r0 = min(
-                                        near,
-                                        key=lambda r: abs(float(r.y0) - y_pt) * 2.0 + abs(float(r.x0) - x_pt),
-                                    )
-                                    best_rect = (float(r0.x0), float(r0.y0), float(r0.x1), float(r0.y1))
-                                    break
-                        scaled = scale_pdf_rect_to_page(
-                            best_rect,
-                            float(pg.rect.width),
-                            float(pg.rect.height),
-                            pw,
-                            ph,
-                        )
+            com_pos = _find_com_pos(item)
+            if com_pos is not None and fitz_doc is not None:
+                c_pno, x_pt, y_pt = com_pos
+                if 1 <= c_pno <= len(fitz_doc):
+                    pg = fitz_doc[c_pno - 1]
+                    pw, ph = pages_by_no.get(c_pno, (float(pg.rect.width), float(pg.rect.height)))
+                    best_rect = (x_pt, y_pt, x_pt + 20.0, y_pt + 12.0)
+                    if item.anchor_text:
+                        candidates = [item.anchor_text[:120], item.anchor_text[:60], item.anchor_text[:24]]
+                        for q in candidates:
+                            q_clean = q.strip()
+                            if len(q_clean) < 2:
+                                continue
+                            try:
+                                hits = pg.search_for(q_clean)
+                            except (RuntimeError, ValueError):
+                                hits = []
+                            if not hits:
+                                continue
+                            near = [
+                                r for r in hits
+                                if abs(float(r.y0) - y_pt) <= 36.0 and abs(float(r.x0) - x_pt) <= 140.0
+                            ]
+                            if near:
+                                r0 = min(
+                                    near,
+                                    key=lambda r: abs(float(r.y0) - y_pt) * 2.0 + abs(float(r.x0) - x_pt),
+                                )
+                                best_rect = (float(r0.x0), float(r0.y0), float(r0.x1), float(r0.y1))
+                                break
+                    scaled = scale_pdf_rect_to_page(
+                        best_rect,
+                        float(pg.rect.width),
+                        float(pg.rect.height),
+                        pw,
+                        ph,
+                    )
+                    if tgt_idx is None and has_pdf_bboxes:
                         tgt_idx = match_block_by_bbox(blocks, c_pno, scaled)
-                        res_page = c_pno
-                        res_bbox = scaled
+                    res_page = c_pno
+                    res_bbox = scaled
 
             # Priority 2: PyMuPDF digital PDF text search -> Paddle bbox
-            if tgt_idx is None and fitz_doc is not None:
+            if tgt_idx is None and res_page is None and fitz_doc is not None and has_pdf_bboxes:
                 found = find_text_rect_in_pdf(
                     fitz_doc,
                     [item.host_text, item.anchor_text],
@@ -636,7 +638,7 @@ def link_docx_comments(
                 if t_pno is not None:
                     res_page = int(t_pno)
                     last_page = max(last_page, res_page)
-            elif res_page is None and pages_by_no:
+            elif res_page is None and pages_by_no and has_pdf_bboxes:
                 res_page = last_page
 
             results.append((item, tgt_idx, res_page, res_bbox))

@@ -518,7 +518,7 @@ def link_pptx_notes_and_comments(
             import pymupdf
 
             fitz_doc = pymupdf.open(str(pdf_p))
-        except Exception:
+        except (ImportError, OSError, RuntimeError, ValueError):
             fitz_doc = None
 
     linked: list[tuple[CommentItem, int | None, int | None, list[float] | None]] = []
@@ -542,8 +542,12 @@ def link_pptx_notes_and_comments(
                 linked.append((item, None, pno, res_bbox))
                 continue
 
-            # Priority 1 (Paddle/PDF): DrawingML normalized shape/pos box -> scaled page bbox
-            if has_bboxes and pno is not None and item.norm_box is not None:
+            native = doc.get("document", {}).get("parser_backend") == "xml_docling"
+            if native and item.anchor_text:
+                tgt_idx = match_block_by_text(
+                    blocks, host_text=item.host_text, anchor_text=item.anchor_text, restrict_page=pno
+                )
+            if tgt_idx is None and has_bboxes and pno is not None and item.norm_box is not None:
                 pw, ph = pages_by_no.get(pno, (None, None))
                 if pw and ph:
                     scaled = [
@@ -565,7 +569,7 @@ def link_pptx_notes_and_comments(
                         pg = fitz_doc[pno - 1]
                         try:
                             hits = pg.search_for(item.anchor_text[:80])
-                        except Exception:
+                        except (RuntimeError, ValueError):
                             hits = []
                         if hits:
                             pdf_w, pdf_h = float(pg.rect.width), float(pg.rect.height)
@@ -594,7 +598,7 @@ def link_pptx_notes_and_comments(
                     res_bbox = scaled
 
             # Priority 3 (Docling primary / Paddle fallback): Text match restricted to slide `pno`
-            if tgt_idx is None and item.anchor_text:
+            if not native and tgt_idx is None and item.anchor_text:
                 tgt_idx = match_block_by_text(
                     blocks,
                     host_text=item.host_text,

@@ -18,6 +18,7 @@ from backend.parsing.parser.unify.utils import (
 )
 from backend.parsing.post_processing.render.formula import sanitize_latex
 
+
 def _docling_table_to_html_md(table_item: dict[str, Any]) -> tuple[str, str, bool]:
     """Build semantic HTML (preserving `<th>`, `rowspan`, `colspan`) & Markdown from Docling `data.table_cells`."""
     data = table_item.get("data") or {}
@@ -105,6 +106,37 @@ def _save_data_uri(uri: str, out_dir: Path, stem: str) -> str:
     return f"imgs/{fname}"
 
 
+def _promote_slide_titles(blocks: list[dict[str, Any]], slides: dict[int, dict[str, Any]]) -> None:
+    by_slide: dict[int, list[dict[str, Any]]] = {}
+    for block in blocks:
+        page = block["provenance"]["page_no"]
+        if page in slides:
+            by_slide.setdefault(page, []).append(block)
+
+    for page, items in by_slide.items():
+        if any(item["type"] == "heading" for item in items):
+            continue
+        width, height = slides[page]["width"], slides[page]["height"]
+        bottom = 0
+        title_height = height
+        for level, block in enumerate(items[:2], 1):
+            box = block["provenance"]["bbox"]
+            text = block["text"]
+            if block["type"] != "paragraph" or not box or not (text.startswith("**") and text.endswith("**")):
+                break
+            left, top, right, end = box
+            if not (bottom <= top < end <= height * 0.2 and right - left >= width * 0.5):
+                break
+            if abs(left - items[0]["provenance"]["bbox"][0]) > width * 0.05 or end - top > title_height:
+                break
+            title = text[2:-2].strip("*").strip()
+            if not title:
+                break
+            block.update(type="heading", text=title, payload={"level": level})
+            title_height = end - top
+            bottom = end
+
+
 def from_docling(
     raw: dict[str, Any] | str | Path,
     *,
@@ -113,10 +145,19 @@ def from_docling(
     sheet_name: str | None = None,
     red_flags: list[str] | tuple[str, ...] = (),
     output_dir: str | Path | None = None,
+    separate_notes: bool = False,
 ) -> dict[str, Any]:
     """Convert Docling `export_to_dict()` JSON into Unified Schema v1.0.0."""
     doc = json.loads(Path(raw).read_text(encoding="utf-8")) if isinstance(raw, (str, Path)) else raw
     out_dir = Path(output_dir).resolve() if output_dir is not None else None
+
+    slides = {}
+    if source_format == "pptx":
+        for page in (doc.get("pages") or {}).values():
+            size = page.get("size") or {}
+            if page.get("page_no") and size.get("width") and size.get("height"):
+                number = page["page_no"]
+                slides[number] = {"page_no": number, "width": size["width"], "height": size["height"], "unit": "emu"}
 
     ref_map: dict[str, dict[str, Any]] = {}
     for bucket in ("texts", "tables", "pictures", "groups"):
@@ -135,7 +176,9 @@ def from_docling(
         bbox_obj = p0.get("bbox")
         bbox = None
         if isinstance(bbox_obj, dict):
-            bbox = [bbox_obj.get("l", 0), bbox_obj.get("t", 0), bbox_obj.get("r", 0), bbox_obj.get("b", 0)]
+            left, top, right, bottom = (bbox_obj.get(k, 0) for k in ("l", "t", "r", "b"))
+            if right > left and bottom != top:
+                bbox = [left, top, right, bottom]
         return {
             "page_no": p0.get("page_no"),
             "page_end": None,
@@ -334,6 +377,12 @@ def from_docling(
             visited.add(ref)
             lbl = item.get("label", "")
 
+            if separate_notes:
+                if source_format in {"docx", "xlsx"} and lbl == "comment_section":
+                    continue
+                if source_format == "pptx" and item.get("content_layer") == "notes":
+                    continue
+
             if ref.startswith("#/groups/"):
                 if lbl == "list":
                     list_items, is_ordered = _collect_list(item, depth=0)
@@ -389,6 +438,8 @@ def from_docling(
                 }, _prov(item)))
 
     _walk(doc.get("body") or {})
+    if slides:
+        _promote_slide_titles(blocks, slides)
     doc_name = source_file or doc.get("name") or "document"
     return {
         "schema_version": SCHEMA_VERSION,
@@ -402,7 +453,7 @@ def from_docling(
             "languages": [],
             "red_flags": list(red_flags),
         },
-        "pages": [],
+        "pages": list(slides.values()),
         "blocks": blocks,
     }
 
