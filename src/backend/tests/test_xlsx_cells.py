@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -15,6 +17,7 @@ from backend.parsing.pre_processing.inspect.xlsx_cells import (
     _mark_cells,
     _match_cells,
 )
+from backend.parsing.pre_processing.normalize import convert_with_libreoffice
 from backend.parsing.run import _align_xlsx_preview_pages, _xlsx_comment_anchors
 
 
@@ -24,6 +27,29 @@ class ExcelCellTests(TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.key = ("Budget", "C8")
+
+    def test_calc_pdf_limits_parallelism_only_in_child_process(self):
+        def export(cmd, *, env, **kwargs):
+            self.assertEqual(env["MAX_CONCURRENCY"], "1")
+            self.assertEqual(env["PATH"], os.environ["PATH"])
+            self.assertEqual(os.environ["MAX_CONCURRENCY"], "4")
+            output = Path(cmd[cmd.index("--outdir") + 1])
+            (output / "sample.pdf").write_bytes(b"pdf")
+            return CompletedProcess(cmd, 0)
+
+        with patch.dict(os.environ, MAX_CONCURRENCY="4"), patch("subprocess.run", side_effect=export):
+            convert_with_libreoffice(
+                self.root / "sample.XLSX", self.root / "sample.pdf", "pdf", soffice_path="soffice"
+            )
+
+    def test_other_conversions_inherit_normal_environment(self):
+        for source, target in [("sample.docx", "pdf"), ("sample.xlsx", "html")]:
+            with self.subTest(source=source), patch("subprocess.run", side_effect=TimeoutError) as run:
+                with self.assertRaises(TimeoutError):
+                    convert_with_libreoffice(
+                        self.root / source, self.root / f"sample.{target}", target, soffice_path="soffice"
+                    )
+                self.assertIsNone(run.call_args.kwargs.get("env"))
 
     def test_only_copy_marks_empty_and_merged_cells(self):
         src, dst = self.root / "input.xlsx", self.root / "probe.xlsx"

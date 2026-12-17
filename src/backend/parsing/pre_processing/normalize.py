@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import shutil
 import subprocess
 import tempfile
@@ -232,8 +233,13 @@ def convert_with_libreoffice(
             tmp_out_dir,
             str(src),
         ]
+        env = None
+        if src.suffix.lower() == ".xlsx" and target_format == "pdf":
+            # Parallel Calc import can lose explicit line breaks in shared strings.
+            env = {**os.environ, "MAX_CONCURRENCY": "1"}
         proc = subprocess.run(
             cmd,
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
