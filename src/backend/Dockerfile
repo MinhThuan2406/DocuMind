@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice-nogui \
     fonts-liberation \
     fonts-dejavu-core \
+    tesseract-ocr-jpn \
     fonts-noto-cjk \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 1000 appuser \

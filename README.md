@@ -86,6 +86,7 @@ Sau khi container lên xanh:
   pip install -r backend/requirements.txt
   uvicorn backend.main:app --reload --port 8000
   ```
+- **Kiểm tra lại tên tiếng Nhật trên PDF scan** dùng dữ liệu Tesseract cục bộ. Docker đã khai báo gói `tesseract-ocr-jpn`. Khi chạy local, đặt [jpn.traineddata](https://github.com/tesseract-ocr/tessdata_fast/blob/main/jpn.traineddata) trong thư mục `share/tessdata` của môi trường Python hoặc đặt `TESSDATA_PREFIX` trỏ đến thư mục chứa tệp. Nếu thiếu dữ liệu, backend giữ nguyên tên trong bảng và đoạn văn. Hai bước kiểm tra này không gửi ảnh ra ngoài.
 
 ---
 

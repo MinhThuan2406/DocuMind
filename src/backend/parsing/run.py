@@ -24,6 +24,7 @@ from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.preview import align_word_preview, pdf_pages
 from backend.parsing.post_processing.quality.run import run_quality
 from backend.parsing.post_processing.render.run import render
+from backend.parsing.post_processing.structure.japanese_scan import restore_japanese_scan
 from backend.parsing.post_processing.structure.office_math import restore_office_math
 from backend.parsing.post_processing.structure.office_text import restore_office_text
 from backend.parsing.post_processing.structure.run import normalize_structure
@@ -419,6 +420,8 @@ def parse(
             pdf_path=insp_res.output_path,
             output_dir=doc_dir,
         )
+        if is_native_pdf:
+            restore_japanese_scan(unified, insp_res.output_path)
         unify_ms = _ms(t0)
         _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL")
     else:
