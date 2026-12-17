@@ -93,7 +93,10 @@ class ExcelCellTests(TestCase):
             self.assertGreaterEqual(out[1].rect.height, 95)
             out.save(preview)
         _align_xlsx_preview_pages(path, preview, [("Budget", 1, 2)], anchors)
-        table, exact, fallback = [b["provenance"] for b in json.loads(path.read_text())["blocks"]]
+        blocks = json.loads(path.read_text())["blocks"]
+        self.assertEqual([b["payload"]["cell_ref"] for b in blocks[1:]], ["A4", "C8"])
+        self.assertEqual([b["order"] for b in blocks], [1, 2, 3])
+        table, fallback, exact = [b["provenance"] for b in blocks]
         self.assertEqual((exact["page_no"], exact["bbox_source"]), (2, "cell"))
         self.assertEqual(exact["bbox"], [90, 80, 120, 95])
         self.assertEqual(exact["sheet_bbox"], [1, 1, 3, 9])

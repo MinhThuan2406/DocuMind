@@ -277,6 +277,21 @@ def _merge_paddle_reading_order_band(res_list: list[dict[str, Any]]) -> list[dic
     return result
 
 
+def _restore_section_titles(items: list[dict[str, Any]]) -> None:
+    numerals = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII")
+    sections = []
+    for idx, item in enumerate(items):
+        if item.get("block_label") not in {"paragraph_title", "figure_title"}:
+            continue
+        match = re.match(r"^([IVX]+)[.)]\s+", (item.get("block_content") or "").strip())
+        if match and match[1] in numerals:
+            sections.append((idx, numerals.index(match[1])))
+    for (prev, a), (idx, b), (nxt, c) in zip(sections, sections[1:], sections[2:]):
+        if (a + 1 == b == c - 1 and items[idx]["block_label"] == "figure_title"
+                and items[prev]["block_label"] == items[nxt]["block_label"] == "paragraph_title"):
+            items[idx] = {**items[idx], "block_label": "paragraph_title"}
+
+
 def _fix_multicolumn_zigzag(
     res_list: list[dict[str, Any]],
     page_w: float | None = None,
@@ -306,6 +321,16 @@ def _fix_multicolumn_zigzag(
     median_h = heights[len(heights) // 2]
 
     min_gutter = max(20.0, 0.025 * pw)
+    # A narrow gutter needs repeated paragraph evidence on both sides.
+    prose = [
+        bb for block, bb in zip(res_list, bboxes)
+        if bb and block.get("block_label") == "text" and bb[2] - bb[0] >= 0.30 * pw
+    ]
+    left = [bb for bb in prose if bb[2] <= pw / 2]
+    right = [bb for bb in prose if bb[0] >= pw / 2]
+    two_columns = len(left) >= 2 and len(right) >= 2
+    if two_columns:
+        min_gutter = max(5.0, 0.01 * pw)
     macro_y_gap = max(2.5 * median_h, 0.04 * ph)
 
     # 1. Partition into macro horizontal bands across large clean vertical whitespace gaps
@@ -420,6 +445,8 @@ def _fix_multicolumn_zigzag(
                 elif bj[2] + min_gutter <= bi[0]:
                     gutters.append((bj[2], bi[0]))
 
+        if two_columns:
+            gutters = [(x, y) for x, y in gutters if x <= pw / 2 <= y]
         if not gutters:
             continue
 
@@ -428,7 +455,7 @@ def _fix_multicolumn_zigzag(
         for k in range(bs, be):
             bk = bboxes[k]
             is_bridge = bk is None or any(bk[0] < gx1 - 2.0 and bk[2] > gx2 + 2.0 for gx1, gx2 in gutters)
-            if is_bridge:
+            if is_bridge or (two_columns and items[k].get("block_label") in {"header", "footer"}):
                 _reorder_subslice(seg_start, k)
                 seg_start = k + 1
         _reorder_subslice(seg_start, be)
@@ -531,6 +558,7 @@ def from_paddle(
                     page_h=page_h,
                 )
             )
+            _restore_section_titles(res_list)
             for blk in res_list:
                 lbl = (blk.get("block_label") or "text").strip()
                 content = _normalize_text((blk.get("block_content") or "").strip())

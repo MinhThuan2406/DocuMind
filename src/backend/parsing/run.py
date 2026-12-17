@@ -9,6 +9,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,23 @@ def _xlsx_comment_anchors(path: Path) -> CellAnchors:
         if payload.get("sheet_name") and payload.get("cell_ref"):
             refs.add((payload["sheet_name"], payload["cell_ref"]))
     return CellAnchors(refs)
+
+
+def _order_sheet_comments(blocks: list[dict[str, Any]]) -> None:
+    def target(block):
+        if block.get("type") == "comment":
+            return (block.get("payload") or {}).get("target_block_id")
+        return None
+
+    ordered = []
+    for key, group in groupby(blocks, target):
+        batch = list(group)
+        if key and len(batch) > 1 and all(b["provenance"].get("page_no") for b in batch):
+            batch.sort(key=lambda b: b["provenance"]["page_no"])
+        ordered.extend(batch)
+    blocks[:] = ordered
+    for order, block in enumerate(blocks, 1):
+        block["order"] = order
 
 
 def _align_xlsx_preview_pages(
@@ -201,6 +219,7 @@ def _align_xlsx_preview_pages(
                     break
 
     if changed:
+        _order_sheet_comments(blocks)
         unified_json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
