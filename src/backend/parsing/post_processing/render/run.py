@@ -59,7 +59,13 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
         if raw_code.strip():
             rendered = f"```{lang}\n{raw_code.rstrip()}\n```"
     elif btype == "figure":
-        rendered = render_figure(payload, enrichment, mode)
+        if payload.get("latex"):
+            equation = "$" + sanitize_latex(payload["latex"]) + "$"
+            rendered = f"{text} {equation}".strip()
+            if mode == "preview" and payload.get("image_path"):
+                rendered += "\n\n" + render_figure(payload, None, mode)
+        else:
+            rendered = render_figure(payload, enrichment, mode)
     elif btype == "footnote":
         if text:
             if mode == "index":

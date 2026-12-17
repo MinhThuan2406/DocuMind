@@ -242,7 +242,7 @@ def _get_xlsx_strike_xf_ids(styles_bytes: bytes) -> tuple[set[str], set[str]]:
     return always_xfs, single_diag_xfs
 
 
-def _inject_xlsx(src: Path, dst: Path) -> bool:
+def _inject_xlsx(src: Path, dst: Path, *, single_diagonal: bool = True) -> bool:
     ET.register_namespace("", _SS_NS)
     any_changed = False
 
@@ -291,7 +291,7 @@ def _inject_xlsx(src: Path, dst: Path) -> bool:
                         style_id = cell.attrib.get("s")
                         cell_ref = cell.attrib.get("r", "")
                         is_always = style_id in strike_xfs
-                        is_single_diag = style_id in single_diag_xfs
+                        is_single_diag = single_diagonal and style_id in single_diag_xfs
                         is_split_header = is_single_diag and cell_ref == "A1"
                         if not (is_always or is_single_diag):
                             continue
@@ -407,7 +407,7 @@ def _inject_pptx(src: Path, dst: Path) -> bool:
 
 
 @contextmanager
-def prepare_office_with_strike_markers(src: Path) -> Iterator[Path]:
+def prepare_office_with_strike_markers(src: Path, *, single_diagonal: bool = True) -> Iterator[Path]:
     """Yield a temporary Office file with `⟦DEL⟧...⟦/DEL⟧` injected on struck text, or `src` if none."""
     if not _has_strike_in_zip(src):
         yield src
@@ -419,7 +419,7 @@ def prepare_office_with_strike_markers(src: Path) -> Iterator[Path]:
         if suffix == ".docx":
             changed = _inject_docx(src, tmp_path)
         elif suffix == ".xlsx":
-            changed = _inject_xlsx(src, tmp_path)
+            changed = _inject_xlsx(src, tmp_path, single_diagonal=single_diagonal)
         elif suffix == ".pptx":
             changed = _inject_pptx(src, tmp_path)
         else:

@@ -10,6 +10,7 @@ from typing import Any
 from backend.parsing.post_processing.annotate.strikethrough.pdf.run import (
     annotate_pdf_strikethrough,
 )
+from backend.parsing.post_processing.annotate.strikethrough.source import project_strikes
 from backend.parsing.post_processing.annotate.strikethrough.xml import (
     DEL_END,
     DEL_START,
@@ -90,6 +91,7 @@ def run_strikethrough(
     unified_json_path: str | Path,
     *,
     pdf_path: str | Path | None = None,
+    source_path: Path | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Run both XML marker normalization and PDF strikethrough annotation (`<stem>_dirty.pdf` or `<stem>.pdf`)."""
@@ -102,6 +104,12 @@ def run_strikethrough(
     resolved_pdf = _resolve_strikethrough_pdf(src, pdf_path)
     if resolved_pdf is not None and doc.get("document", {}).get("parser_backend") != "xml_docling":
         pdf_stats = annotate_pdf_strikethrough(doc, resolved_pdf, **kwargs)
+        if source_path:
+            count = project_strikes(source_path, doc["blocks"])
+            if source_path.suffix.lower() == ".pdf":
+                pdf_stats["direct_wrapped"] += count
+            else:
+                xml_updated += count
 
     src.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"xml_updated": xml_updated, **pdf_stats}

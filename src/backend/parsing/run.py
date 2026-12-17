@@ -23,6 +23,7 @@ from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.preview import align_word_preview, pdf_pages
 from backend.parsing.post_processing.quality.run import run_quality
 from backend.parsing.post_processing.render.run import render
+from backend.parsing.post_processing.structure.office_math import restore_office_math
 from backend.parsing.post_processing.structure.run import normalize_structure
 from backend.parsing.post_processing.utils import _configured_api_key
 from backend.parsing.pre_processing.inspect.pdf_split import (
@@ -428,6 +429,9 @@ def parse(
         merge_tables=not is_docling_only,
         docx_path=insp_res.source_path if insp_res.source_path.suffix.lower() == ".docx" else None,
     )
+    strike_enabled = os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off")
+    if not is_docling_only:
+        restore_office_math(unified, insp_res.source_path, insp_res.output_path, strike=strike_enabled)
     _emit(
         on_progress,
         "post",
@@ -470,9 +474,10 @@ def parse(
             on_progress=on_progress,
         )
     use_vlm = do_enrich and bool(_configured_api_key())
-    if os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off"):
+    if strike_enabled:
         st_stats = run_strikethrough(
-            unified_json_path, allow_vision=use_vlm, on_progress=on_progress, usage_out=annotate_usage
+            unified_json_path, source_path=insp_res.source_path, allow_vision=use_vlm,
+            on_progress=on_progress, usage_out=annotate_usage,
         )
         found_cnt = st_stats["xml_updated"] + st_stats["direct_wrapped"] + st_stats["vision_annotated"]
         if found_cnt:
