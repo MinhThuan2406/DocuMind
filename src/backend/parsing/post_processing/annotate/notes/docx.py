@@ -471,9 +471,12 @@ def extract_docx_comments(
             continue
         rcid = _root_cid(cid)
         if rcid in items_by_id:
-            if ent["text"]:
+            if ent["text"] or ent["image_paths"]:
                 items_by_id[rcid].replies.append(
-                    CommentReply(author=ent["author"], date=ent["date"], text=ent["text"])
+                    CommentReply(
+                        author=ent["author"], date=ent["date"], text=ent["text"],
+                        image_paths=ent["image_paths"],
+                    )
                 )
             if ent["image_paths"]:
                 items_by_id[rcid].image_paths.extend(ent["image_paths"])

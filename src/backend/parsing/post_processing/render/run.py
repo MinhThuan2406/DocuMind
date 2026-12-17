@@ -107,6 +107,8 @@ def render_block(blk: dict[str, Any], mode: RenderMode = "preview") -> str:
             if not isinstance(rep, dict):
                 continue
             r_txt = (rep.get("text") or "").strip()
+            if not r_txt and rep.get("image_paths"):
+                r_txt = "[Image reply]"
             if not r_txt:
                 continue
             r_author = (rep.get("author") or "").strip()

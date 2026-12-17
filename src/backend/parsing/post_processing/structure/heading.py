@@ -119,7 +119,18 @@ def assign_heading_levels(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     # Rebuild consistent `heading_path` for every block in document order
     stack: list[tuple[int, str]] = []
+    end_page = None
     for blk in blocks:
+        prov = blk.get("provenance") or {}
+        page = prov.get("page_no")
+        if end_page is not None and page and page > end_page:
+            stack.clear()
+            blk.setdefault("provenance", {})["section_start"] = True
+            end_page = None
+        if blk.get("type") == "footer" and re.fullmatch(
+            r"Page\s+([1-9]\d*)\s*(?:/|of)\s*\1", (blk.get("text") or "").strip(), re.I
+        ):
+            end_page = page
         if blk.get("type") == "heading" and blk.get("include_in_markdown", True):
             txt = (blk.get("text") or "").strip()
             rank = int((blk.get("payload") or {}).get("level") or 1)

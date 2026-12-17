@@ -104,6 +104,10 @@ def promote_unique_headers(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]
     `Case: ...`) as `header` (`include_in_markdown=False`). Any meaningful `header` whose
     normalized text appears on only 1 page is promoted to `heading`.
     """
+    titles = {
+        ((b.get("provenance") or {}).get("page_no"), "".join(b["text"].split()))
+        for b in blocks if b.get("type") == "heading" and b.get("text")
+    }
     pages_per_key: dict[str, set[int]] = {}
     for blk in blocks:
         if blk.get("type") != "header":
@@ -126,7 +130,10 @@ def promote_unique_headers(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]
         if _is_noise_furniture(txt):
             continue
         key = _norm_furniture_key(txt)
-        if len(pages_per_key.get(key, ())) < 2:
+        page = (blk.get("provenance") or {}).get("page_no")
+        if (page, "".join(txt.split())) in titles:
+            blk.setdefault("provenance", {})["duplicate_header"] = True
+        elif len(pages_per_key.get(key, ())) < 2:
             blk["type"] = "heading"
             blk["payload"] = {"level": 2}
             blk["include_in_markdown"] = True
@@ -148,7 +155,7 @@ def dedup_running_furniture(blocks: list[dict[str, Any]]) -> list[dict[str, Any]
         if btype not in ("header", "footer"):
             continue
         txt = (blk.get("text") or "").strip()
-        if _is_noise_furniture(txt):
+        if _is_noise_furniture(txt) or (blk.get("provenance") or {}).get("duplicate_header"):
             blk["include_in_markdown"] = False
             continue
         key = _norm_furniture_key(txt)

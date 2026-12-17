@@ -495,7 +495,19 @@ def extract_pptx_notes_and_comments(
 
 def _selected_text_target(blocks: list[dict[str, Any]], item: CommentItem) -> int | None:
     selection = compact_text(item.anchor_text)
-    if item.page_no is None or len(selection) < 3 or selection == compact_text(item.host_text):
+    if item.page_no is None or len(selection) < 3:
+        return None
+    if selection == compact_text(item.host_text):
+        if item.norm_box is None:
+            return None
+        matches = [
+            i for i, block in enumerate(blocks)
+            if (block.get("provenance") or {}).get("page_no") == item.page_no
+            and block["type"] not in {"footer", "note", "comment"}
+            and selection == compact_text(block.get("text") or "")
+        ]
+        if len(matches) == 1 and blocks[matches[0]]["type"] == "header":
+            return matches[0]
         return None
     matches = [
         i for i, block in enumerate(blocks)

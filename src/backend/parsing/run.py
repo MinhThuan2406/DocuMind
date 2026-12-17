@@ -25,6 +25,7 @@ from backend.parsing.post_processing.preview import align_word_preview, pdf_page
 from backend.parsing.post_processing.quality.run import run_quality
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.office_math import restore_office_math
+from backend.parsing.post_processing.structure.office_text import restore_office_text
 from backend.parsing.post_processing.structure.run import normalize_structure
 from backend.parsing.post_processing.utils import _configured_api_key
 from backend.parsing.pre_processing.inspect.pdf_split import (
@@ -450,6 +451,7 @@ def parse(
     )
     strike_enabled = os.getenv("ENABLE_STRIKETHROUGH", "1").strip().lower() not in ("0", "false", "off")
     if not is_docling_only:
+        restore_office_text(unified["blocks"], insp_res.source_path)
         restore_office_math(unified, insp_res.source_path, insp_res.output_path, strike=strike_enabled)
     _emit(
         on_progress,

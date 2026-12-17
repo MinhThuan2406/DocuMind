@@ -44,6 +44,28 @@ def _unrotate_bbox(
     return [x1, y1, x2, y2]
 
 
+def _render_figure_page(page: Any) -> Any:
+    from pypdfium2 import raw
+
+    hidden = []
+    try:
+        for i in range(raw.FPDFPage_GetAnnotCount(page)):
+            annot = raw.FPDFPage_GetAnnot(page, i)
+            if not annot:
+                continue
+            if raw.FPDFAnnot_GetSubtype(annot) == raw.FPDF_ANNOT_TEXT:
+                flags = raw.FPDFAnnot_GetFlags(annot)
+                hidden.append((annot, flags))
+                raw.FPDFAnnot_SetFlags(annot, flags | raw.FPDF_ANNOT_FLAG_HIDDEN)
+            else:
+                raw.FPDFPage_CloseAnnot(annot)
+        return page.render(scale=2.0).to_pil().convert("RGB")
+    finally:
+        for annot, flags in hidden:
+            raw.FPDFAnnot_SetFlags(annot, flags)
+            raw.FPDFPage_CloseAnnot(annot)
+
+
 def _crop_pdf_figure(
     pdf_doc: Any,
     page_cache: dict[int, Any],
@@ -64,7 +86,7 @@ def _crop_pdf_figure(
     if page_idx < 0 or page_idx >= len(pdf_doc):
         return ""
     if page_idx not in page_cache:
-        page_cache[page_idx] = pdf_doc[page_idx].render(scale=2.0).to_pil().convert("RGB")
+        page_cache[page_idx] = _render_figure_page(pdf_doc[page_idx])
     pil_img = page_cache[page_idx]
     a = angle % 360
     if a == 90:

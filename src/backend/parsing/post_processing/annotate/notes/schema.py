@@ -50,6 +50,7 @@ class CommentReply:
     author: str
     date: str
     text: str
+    image_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -113,7 +114,10 @@ def build_comment_block(
         "anchor_text": item.anchor_text[:140] if item.anchor_text else "",
         "target_block_id": target_block_id,
         "replies": [
-            {"author": r.author, "date": r.date, "text": r.text}
+            {
+                "author": r.author, "date": r.date, "text": r.text,
+                **({"image_paths": r.image_paths} if r.image_paths else {}),
+            }
             for r in item.replies
         ],
     }

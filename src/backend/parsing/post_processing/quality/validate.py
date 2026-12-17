@@ -279,6 +279,8 @@ def validate_document(doc: dict, asset_root: Path, *, preview_count: int | None 
             continue
         bid = block.get("id")
         prov = block.get("provenance")
+        if isinstance(prov, dict) and prov.get("section_start"):
+            headings.clear()
         page = prov.get("page_no") if isinstance(prov, dict) else None
         loc = Location(
             findings, f"blocks[{i}]", bid if _string(bid) else None, page if _positive(page) else None
