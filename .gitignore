@@ -17,6 +17,7 @@ dist-ssr/
 
 .DS_Store
 Thumbs.db
+desktop.ini
 .vscode/
 .idea/
 ~$*
@@ -28,6 +29,9 @@ diagrams/
 docs/
 feat/
 /outputs/
+debug/
+logs/
+*.log
 
 data/inputs/runs/*
 !data/inputs/runs/.gitkeep
@@ -38,7 +42,3 @@ data/inputs/demo/smoke
 data/outputs/runs/*
 !data/outputs/runs/.gitkeep
 data/outputs/baselines/
-
-debug/
-logs/
-*.log
