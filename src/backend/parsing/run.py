@@ -46,8 +46,8 @@ class ParsePipelineResult:
     source_path: Path
     output_dir: Path
     unified_json_path: Path
-    index_md_path: Path
-    preview_md_path: Path
+    index_md_path: Path | None = None
+    preview_md_path: Path | None = None
     red_flags: tuple[str, ...] = ()
     metrics: dict[str, Any] = field(default_factory=dict)
 
@@ -301,6 +301,7 @@ def parse(
     *,
     outputs_root: str | Path = "outputs",
     do_enrich: bool = True,
+    do_render: bool = True,
     show_page_markers: bool = True,
     on_progress: ProgressCallback | None = None,
 ) -> ParsePipelineResult:
@@ -311,7 +312,7 @@ def parse(
     # 1. Pre-parser: validate input -> normalize format -> inspect red flags into outputs/<stem>/
     _emit(on_progress, "pre", "validate", f"Validating {src_name}...")
     t0 = time.perf_counter()
-    validate(input_path)
+    source_sha256 = validate(input_path)
     val_ms = _ms(t0)
 
     _emit(on_progress, "pre", "normalize", f"Normalizing {src_name}...")
@@ -387,7 +388,8 @@ def parse(
         unify_ms = _ms(t0)
         _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
 
-    # 3. Post-parser: Structure -> Annotate (strikethrough) -> VLM enrichment -> Render both Markdown modes
+    # 3. Post-parser: Structure -> Annotate (xlsx, notes, strikethrough) -> VLM enrichment -> Render both Markdown modes
+    unified.setdefault("document", {})["source_sha256"] = source_sha256
     _emit(on_progress, "post", "structure", "Normalizing structure (overlaps, headers, tables, footnotes)...")
     t0 = time.perf_counter()
     before_blocks = unified.get("blocks") or []
@@ -460,38 +462,47 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
-    if do_enrich:
+    enable_enrich_env = os.getenv("ENABLE_ENRICH", "1").strip().lower() not in ("0", "false", "off")
+    if do_enrich and enable_enrich_env:
         enrich(unified_json_path, on_progress=on_progress, usage_out=enrich_usage)
     else:
-        _emit(on_progress, "post", "enrich", "Skipped enrichment (do_enrich=False)")
+        reason = "do_enrich=False" if not do_enrich else "ENABLE_ENRICH=0"
+        _emit(on_progress, "post", "enrich", f"Skipped enrichment ({reason})")
     enrich_ms = _ms(t0)
 
-    _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
-    t0 = time.perf_counter()
-    preview_pdf_path = doc_dir / f"{stem}.pdf"
-    dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
-    clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
-    if not preview_pdf_path.exists():
-        ext = insp_res.source_path.suffix.lower()
-        if ext == ".xlsx":
-            if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
-                shutil.copyfile(dirty_pdf_path, preview_pdf_path)
-            else:
-                _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp_res.source_path, preview_pdf_path)
-                _align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)
-        elif ext == ".pptx":
-            convert_pptx_with_offslide_expansion(
-                insp_res.source_path,
-                preview_pdf_path,
-                lambda s, d: convert_with_office_com(s, d, "pdf"),
-            )
-        elif ext == ".docx":
-            convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
-    index_md_path = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
-    preview_md_path = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
-    render_ms = _ms(t0)
-    assert isinstance(index_md_path, Path) and isinstance(preview_md_path, Path)
-    _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
+    index_md_path: Path | None = None
+    preview_md_path: Path | None = None
+    render_ms = 0
+    if do_render:
+        _emit(on_progress, "post", "render", "Rendering index.md and preview.md...")
+        t0 = time.perf_counter()
+        preview_pdf_path = doc_dir / f"{stem}.pdf"
+        dirty_pdf_path = doc_dir / f"{stem}_dirty.pdf"
+        clean_xlsx_path = doc_dir / f"{stem}_clean.xlsx"
+        if not preview_pdf_path.exists():
+            ext = insp_res.source_path.suffix.lower()
+            if ext == ".xlsx":
+                if dirty_pdf_path.exists() and not clean_xlsx_path.exists():
+                    shutil.copyfile(dirty_pdf_path, preview_pdf_path)
+                else:
+                    _, sheet_ranges = convert_xlsx_to_smart_pdf_with_ranges(insp_res.source_path, preview_pdf_path)
+                    _align_xlsx_preview_pages(unified_json_path, preview_pdf_path, sheet_ranges)
+            elif ext == ".pptx":
+                convert_pptx_with_offslide_expansion(
+                    insp_res.source_path,
+                    preview_pdf_path,
+                    lambda s, d: convert_with_office_com(s, d, "pdf"),
+                )
+            elif ext == ".docx":
+                convert_with_office_com(insp_res.source_path, preview_pdf_path, "pdf")
+        idx_out = render(unified_json_path, mode="index", show_page_markers=show_page_markers)
+        prv_out = render(unified_json_path, mode="preview", show_page_markers=show_page_markers)
+        render_ms = _ms(t0)
+        assert isinstance(idx_out, Path) and isinstance(prv_out, Path)
+        index_md_path, preview_md_path = idx_out, prv_out
+        _emit(on_progress, "post", "render", f"Rendered {index_md_path.name} and {preview_md_path.name}")
+    else:
+        _emit(on_progress, "post", "render", "Skipped render (do_render=False)")
 
     total_in = annotate_usage["input_tokens"] + enrich_usage["input_tokens"]
     total_out = annotate_usage["output_tokens"] + enrich_usage["output_tokens"]

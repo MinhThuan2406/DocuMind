@@ -10,6 +10,7 @@ workbook-level & block-level annotations (anchored by `provenance.location`):
 from __future__ import annotations
 
 import json
+import logging
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -42,6 +43,8 @@ from backend.parsing.post_processing.annotate.xlsx.table_roles import (
     classify_table_row_roles,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def run_xlsx_annotate(
     unified_json_path: str | Path,
@@ -73,7 +76,10 @@ def run_xlsx_annotate(
             p_data = extract_xlsx_pivots(zin)
             row_signals = build_sheet_row_signals(zin)
             c_data = extract_xlsx_controls_and_visio(zin)
-    except Exception:
+    except Exception as exc:
+        logger.warning("XLSX annotate failed for %s: %s", src.name, exc, exc_info=True)
+        if on_progress is not None:
+            on_progress("post", "annotate", f"Warning: XLSX annotate skipped ({exc})")
         return {"blocks_annotated": 0, "formulas": 0, "hidden_sheets": 0, "pivots": 0, "controls": 0}
 
     # 1. Attach block-level annotations via `provenance.location` (SheetLocation A1 range)
