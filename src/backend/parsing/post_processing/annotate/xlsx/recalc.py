@@ -20,6 +20,8 @@ import zipfile
 from typing import Any
 
 from backend.parsing.post_processing.annotate.xlsx.location import (
+    col_idx_to_letters,
+    format_a1_range,
     parse_a1_range,
     parse_a1_ref,
 )
@@ -213,8 +215,81 @@ def _date_to_excel_serial(d: _dt.date, date_system: str) -> int:
 # ---------------------------------------------------------------------------
 
 
+_STRUCT_REF_RE = re.compile(
+    r"(?P<tname>[A-Za-z_][A-Za-z0-9_.]*)?"
+    r"\[\s*(?:"
+    r"\[\s*#(?P<spec>All|Data|Headers|Totals|This Row)\s*\]\s*,\s*\[\s*(?P<scol>[^\]]+)\s*\]"
+    r"|(?P<at>@)?(?P<col>[^\[\]]+)"
+    r")\s*\]"
+)
+
+
+def _rewrite_structured_refs(
+    expr: str,
+    *,
+    sheet: str,
+    cur_col: int,
+    cur_row: int,
+    tables_by_name: dict[str, dict[str, Any]],
+    tables_by_sheet: dict[str, list[dict[str, Any]]],
+) -> str:
+    """Rewrite Excel Structured Table refs (`[@Q1]`, `SalesTable[Total]`, `SalesTable[[#Totals],[Total]]`) to A1."""
+    if "[" not in expr or "]" not in expr:
+        return expr
+
+    def _find_table(tname: str | None) -> dict[str, Any] | None:
+        if tname:
+            return tables_by_name.get(tname.lower())
+        for tb in tables_by_sheet.get(sheet, []):
+            c0, r0, c1, r1 = tb["bounds"]
+            if c0 <= cur_col <= c1 and r0 <= cur_row <= r1:
+                return tb
+        return None
+
+    def _repl(m: re.Match[str]) -> str:
+        tname = m.group("tname")
+        spec = (m.group("spec") or "").lower()
+        col_name = (m.group("scol") or m.group("col") or "").strip()
+        is_at = bool(m.group("at")) or spec == "this row"
+        # Don't touch external workbook refs like `[1]Sheet1!A1`
+        if not tname and col_name.isdigit():
+            return m.group(0)
+        tb = _find_table(tname)
+        if tb is None:
+            return m.group(0)
+        col_map: dict[str, int] = tb["col_map"]
+        c_idx = col_map.get(col_name.lower())
+        if c_idx is None:
+            return m.group(0)
+
+        _, r0, _, r1 = tb["bounds"]
+        hdr_rows = tb["header_rows"]
+        tot_rows = tb["totals_rows"]
+        data_top = min(r1, r0 + hdr_rows)
+        data_bot = max(data_top, r1 - tot_rows)
+        t_sheet = tb["sheet"]
+        prefix = f"'{t_sheet}'!" if t_sheet != sheet else ""
+
+        if is_at:
+            return f"{prefix}{col_idx_to_letters(c_idx)}{cur_row}"
+        if spec == "headers":
+            return f"{prefix}{format_a1_range(c_idx, r0, c_idx, max(r0, data_top - 1))}"
+        if spec == "totals" and tot_rows > 0:
+            return f"{prefix}{format_a1_range(c_idx, data_bot + 1, c_idx, r1)}"
+        if spec == "all":
+            return f"{prefix}{format_a1_range(c_idx, r0, c_idx, r1)}"
+        # Default `[Col]` or `[[#Data],[Col]]`
+        return f"{prefix}{format_a1_range(c_idx, data_top, c_idx, data_bot)}"
+
+    # Skip string literals while rewriting
+    parts = re.split(r'("(?:""|[^"])*")', expr)
+    for i in range(0, len(parts), 2):
+        parts[i] = _STRUCT_REF_RE.sub(_repl, parts[i])
+    return "".join(parts)
+
+
 class WorkbookEvaluator:
-    """Memoized, cycle-safe evaluator over raw OOXML values and formulas."""
+    """Memoized, cycle-safe evaluator over raw OOXML values, formulas, structured tables, and dynamic arrays."""
 
     def __init__(
         self,
@@ -222,16 +297,39 @@ class WorkbookEvaluator:
         formulas_by_sheet: dict[str, dict[tuple[int, int], str]],
         defined_names: dict[tuple[str | None, str], str],
         date_system: str = "1900",
+        native_tables_by_sheet: dict[str, list[dict[str, Any]]] | None = None,
     ) -> None:
         self.raw_values = raw_values
         self.formulas_by_sheet = formulas_by_sheet
         self.defined_names = defined_names
         self.date_system = date_system
         self._cache: dict[tuple[str, int, int], Any] = {}
+        self._spill_cache: dict[tuple[str, int, int], Any] = {}
         self._visiting: set[tuple[str, int, int]] = set()
         self._sheet_lookup = {s.lower(): s for s in raw_values}
         for s in formulas_by_sheet:
             self._sheet_lookup.setdefault(s.lower(), s)
+
+        self._tables_by_name: dict[str, dict[str, Any]] = {}
+        self._tables_by_sheet: dict[str, list[dict[str, Any]]] = {}
+        for sname, tlist in (native_tables_by_sheet or {}).items():
+            for tb in tlist:
+                b = parse_a1_range(tb.get("address") or "")
+                if b is None:
+                    continue
+                cols = tb.get("columns") or []
+                col_map = {str(cn).strip().lower(): b[0] + idx for idx, cn in enumerate(cols) if cn}
+                entry = {
+                    "sheet": sname,
+                    "name": tb.get("name") or "",
+                    "bounds": b,
+                    "header_rows": int(tb.get("header_rows") or 1),
+                    "totals_rows": int(tb.get("totals_rows") or 0),
+                    "col_map": col_map,
+                }
+                if entry["name"]:
+                    self._tables_by_name[entry["name"].lower()] = entry
+                self._tables_by_sheet.setdefault(sname, []).append(entry)
 
     def _resolve_sheet(self, name: str) -> str:
         clean = name.strip()
@@ -262,14 +360,35 @@ class WorkbookEvaluator:
                 raise err
             self._visiting.add(key)
             try:
-                res = self.eval_formula(sheet, f_map[(col, row)])
+                raw_expr = f_map[(col, row)]
+                rewritten = _rewrite_structured_refs(
+                    raw_expr,
+                    sheet=sheet,
+                    cur_col=col,
+                    cur_row=row,
+                    tables_by_name=self._tables_by_name,
+                    tables_by_sheet=self._tables_by_sheet,
+                )
+                res = self.eval_formula(sheet, rewritten)
                 self._cache[key] = res
+                # Populate spill cells if formula evaluates to a 2D dynamic array
+                if isinstance(res, list) and res and isinstance(res[0], list):
+                    for dr, r_vals in enumerate(res):
+                        for dc, val in enumerate(r_vals):
+                            if dr == 0 and dc == 0:
+                                continue
+                            self._spill_cache[(sheet, col + dc, row + dr)] = val
                 return res
             except (_ExcelError, _UnsupportedFormula) as exc:
                 self._cache[key] = exc
                 raise
             finally:
                 self._visiting.discard(key)
+
+        if key in self._spill_cache:
+            val = self._spill_cache[key]
+            self._cache[key] = val
+            return val
 
         val = (self.raw_values.get(sheet) or {}).get((col, row))
         self._cache[key] = val
@@ -309,7 +428,18 @@ class _ExprParser:
         while self.peek()[0] == "OP" and self.peek()[1] in ("=", "<>", "<", "<=", ">", ">="):
             op = self.consume()[1]
             right = self.parse_concat()
-            left = self._compare(left, op, right)
+            if isinstance(left, list) and not isinstance(right, list):
+                left = [
+                    [self._compare(v, op, right) for v in row] if isinstance(row, list) else self._compare(row, op, right)
+                    for row in left
+                ]
+            elif isinstance(right, list) and not isinstance(left, list):
+                left = [
+                    [self._compare(left, op, v) for v in row] if isinstance(row, list) else self._compare(left, op, row)
+                    for row in right
+                ]
+            else:
+                left = self._compare(left, op, right)
         return left
 
     def _compare(self, a: Any, op: str, b: Any) -> bool:
@@ -776,6 +906,79 @@ class _ExprParser:
         if fn == "COLUMNS":
             return float(len(args[0][0])) if isinstance(args[0], list) and args[0] and isinstance(args[0][0], list) else 1.0
 
+        # --- Dynamic Array Functions (Spill) ---
+        if fn == "TRANSPOSE":
+            mat = args[0]
+            if not isinstance(mat, list) or not mat:
+                return [[mat]]
+            rows = [r if isinstance(r, list) else [r] for r in mat]
+            ncols = max(len(r) for r in rows)
+            return [[rows[r][c] if c < len(rows[r]) else None for r in range(len(rows))] for c in range(ncols)]
+
+        if fn == "UNIQUE":
+            mat = args[0]
+            if not isinstance(mat, list) or not mat:
+                return [[mat]]
+            rows = [r if isinstance(r, list) else [r] for r in mat]
+            seen_keys: set[tuple[Any, ...]] = set()
+            out_rows: list[list[Any]] = []
+            for r in rows:
+                key = tuple(_to_str(x).lower() if isinstance(x, str) else x for x in r)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    out_rows.append(list(r))
+            return out_rows
+
+        if fn == "SORT":
+            mat = args[0]
+            sort_idx = max(1, int(_to_number(args[1]))) - 1 if len(args) >= 2 and args[1] is not None else 0
+            sort_order = int(_to_number(args[2])) if len(args) >= 3 and args[2] is not None else 1
+            if not isinstance(mat, list) or not mat:
+                return [[mat]]
+            rows = [list(r) if isinstance(r, list) else [r] for r in mat]
+
+            def _sort_key(row: list[Any]) -> tuple[int, Any]:
+                v = row[sort_idx] if sort_idx < len(row) else None
+                if v is None or v == "":
+                    return (2, "")
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return (0, float(v))
+                return (1, _to_str(v).lower())
+
+            return sorted(rows, key=_sort_key, reverse=(sort_order < 0))
+
+        if fn == "FILTER":
+            mat = args[0]
+            inc = args[1]
+            if_empty = args[2] if len(args) >= 3 else None
+            if not isinstance(mat, list) or not mat:
+                raise _ExcelError("#VALUE!")
+            rows = [list(r) if isinstance(r, list) else [r] for r in mat]
+            flags = [_to_bool(x) for x in _flatten([inc])]
+            kept = [r for r, ok in zip(rows, flags) if ok]
+            if not kept:
+                if len(args) >= 3:
+                    return if_empty
+                raise _ExcelError("#CALC!")
+            return kept
+
+        if fn == "SEQUENCE":
+            r_cnt = max(1, int(_to_number(args[0])))
+            c_cnt = max(1, int(_to_number(args[1]))) if len(args) >= 2 and args[1] is not None else 1
+            start = _to_number(args[2]) if len(args) >= 3 and args[2] is not None else 1.0
+            step = _to_number(args[3]) if len(args) >= 4 and args[3] is not None else 1.0
+            if r_cnt * c_cnt > 10_000:
+                raise _UnsupportedFormula("sequence_too_large")
+            val = start
+            mat_out: list[list[float]] = []
+            for _ in range(r_cnt):
+                row_out: list[float] = []
+                for _ in range(c_cnt):
+                    row_out.append(val)
+                    val += step
+                mat_out.append(row_out)
+            return mat_out
+
         # --- Text ---
         if fn in ("CONCAT", "CONCATENATE"):
             return "".join(_to_str(x) for x in _flatten(args))
@@ -976,6 +1179,8 @@ def _values_match(cached_raw: str, computed: Any) -> bool:
 def recalculate_and_audit_formulas(
     zin: zipfile.ZipFile,
     formula_data: dict[str, Any],
+    *,
+    native_tables_by_sheet: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, int]:
     """Mutate `formula_data['by_sheet']` records in-place with `computed_value` and `recalc_status`."""
     by_sheet: dict[str, list[dict[str, Any]]] = formula_data.get("by_sheet") or {}
@@ -1004,7 +1209,13 @@ def recalculate_and_audit_formulas(
         scope = dn["sheet"].lower() if dn.get("sheet") else None
         dn_index[(scope, dn["name"].upper())] = dn["expression"]
 
-    evaluator = WorkbookEvaluator(raw_values, formulas_index, dn_index, date_system=date_system)
+    evaluator = WorkbookEvaluator(
+        raw_values,
+        formulas_index,
+        dn_index,
+        date_system=date_system,
+        native_tables_by_sheet=native_tables_by_sheet,
+    )
 
     counts = {
         "recalculated_count": 0,
@@ -1022,14 +1233,21 @@ def recalculate_and_audit_formulas(
                 continue
             try:
                 computed = evaluator.get_cell(sname, p[0], p[1])
-                fmt_val = _format_computed(computed)
+                if isinstance(computed, list) and computed and isinstance(computed[0], list):
+                    rec["spill_values"] = [[_format_computed(v) for v in row] for row in computed[:50]]
+                    top_left = computed[0][0] if computed[0] else None
+                    fmt_val = _format_computed(top_left)
+                    compare_target = top_left
+                else:
+                    fmt_val = _format_computed(computed)
+                    compare_target = computed
                 rec["computed_value"] = fmt_val
                 counts["recalculated_count"] += 1
                 cached = rec.get("cached_value")
                 if cached is None:
                     rec["recalc_status"] = "filled_missing_cache"
                     counts["filled_missing_cache_count"] += 1
-                elif _values_match(str(cached), computed):
+                elif _values_match(str(cached), compare_target):
                     rec["recalc_status"] = "match"
                     counts["match_count"] += 1
                 else:

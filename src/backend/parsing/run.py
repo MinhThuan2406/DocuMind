@@ -14,7 +14,11 @@ from typing import Any
 from backend.parsing.parser.pdf_paddle import parse_with_paddle
 from backend.parsing.parser.unify.docling import from_docling
 from backend.parsing.parser.unify.paddle import from_paddle
-from backend.parsing.parser.unify.utils import SCHEMA_VERSION
+from backend.parsing.parser.unify.utils import (
+    SCHEMA_VERSION,
+    attach_docx_block_locations,
+    attach_pptx_slide_locations,
+)
 from backend.parsing.parser.xml_docling import parse_with_docling
 from backend.parsing.post_processing.annotate.notes.run import run_notes
 from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
@@ -358,6 +362,11 @@ def parse(
             pdf_path=insp_res.output_path,
             output_dir=doc_dir,
         )
+        src_ext = insp_res.source_path.suffix.lower()
+        if src_ext == ".pptx":
+            attach_pptx_slide_locations(unified, insp_res.source_path)
+        elif src_ext == ".docx":
+            attach_docx_block_locations(unified, insp_res.source_path)
         unify_ms = _ms(t0)
         _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from PaddleOCR-VL")
     else:
@@ -373,6 +382,8 @@ def parse(
             red_flags=insp_res.red_flags,
             output_dir=doc_dir,
         )
+        if insp_res.target_format == "pptx":
+            attach_pptx_slide_locations(unified, insp_res.source_path)
         unify_ms = _ms(t0)
         _emit(on_progress, "core", "unify", f"Unified {len(unified.get('blocks') or [])} blocks from Docling")
 

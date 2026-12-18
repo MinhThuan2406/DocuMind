@@ -15,6 +15,7 @@ from backend.parsing.parser.unify.utils import (
     _make_block,
     _normalize_text,
     _update_heading_path,
+    make_docx_location,
 )
 from backend.parsing.post_processing.render.formula import sanitize_latex
 from backend.parsing.post_processing.annotate.xlsx.location import (
@@ -433,6 +434,13 @@ def from_docling(
                 }, _prov(item)))
 
     _walk(doc.get("body") or {})
+    if source_format == "docx":
+        docx_idx = 0
+        for blk in blocks:
+            if blk.get("type") in ("header", "footer"):
+                continue
+            blk.setdefault("provenance", {})["location"] = make_docx_location(docx_idx)
+            docx_idx += 1
     doc_name = source_file or doc.get("name") or "document"
     return {
         "schema_version": SCHEMA_VERSION,

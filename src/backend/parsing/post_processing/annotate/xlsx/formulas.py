@@ -332,3 +332,52 @@ def formulas_in_range(
         if p is not None and c0 <= p[0] <= c1 and r0 <= p[1] <= r1:
             matched.append(rec)
     return matched
+
+
+def summarize_table_formulas(
+    formulas: list[dict[str, Any]],
+    *,
+    max_items: int = 12,
+) -> list[str]:
+    """Build concise, human/RAG-readable formula & cache-audit notes for a table block."""
+    if not formulas:
+        return []
+
+    notes: list[str] = []
+    # 1. Always surface stale_cache and formula errors first
+    for rec in formulas:
+        status = rec.get("recalc_status")
+        cell = rec.get("cell") or ""
+        expr = rec.get("formula") or ""
+        if status == "stale_cache":
+            notes.append(
+                f"{cell} ({expr}): stale cache (cached={rec.get('cached_value')}, computed={rec.get('computed_value')})"
+            )
+        elif status == "error" or rec.get("error"):
+            err = rec.get("error") or rec.get("computed_value") or "#ERROR!"
+            notes.append(f"{cell} ({expr}): error {err}")
+
+    # 2. Group normal formulas by column + normalized pattern (replacing row digits with '#')
+    col_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in formulas:
+        if rec.get("recalc_status") in ("stale_cache", "error") or rec.get("error"):
+            continue
+        cell = rec.get("cell") or ""
+        m = re.match(r"^([A-Z]+)(\d+)$", cell)
+        col_let = m.group(1) if m else ""
+        pat = re.sub(r"\d+", "#", rec.get("formula") or "")
+        col_groups.setdefault((col_let, pat), []).append(rec)
+
+    for (col_let, _), grp in col_groups.items():
+        if len(notes) >= max_items:
+            break
+        if len(grp) == 1:
+            r0 = grp[0]
+            val_part = f" = {r0['computed_value']}" if r0.get("computed_value") is not None else ""
+            notes.append(f"{r0['cell']}: `{r0['formula']}`{val_part}")
+        else:
+            first_c = grp[0]["cell"]
+            last_c = grp[-1]["cell"]
+            notes.append(f"{first_c}..{last_c} ({len(grp)} cells in col {col_let}): e.g. `{grp[0]['formula']}`")
+
+    return notes[:max_items]

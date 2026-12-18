@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
+from backend.parsing.post_processing.annotate.xlsx.formulas import _extract_refs
 from backend.parsing.post_processing.annotate.xlsx.location import parse_a1_range
 
 _SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -92,14 +93,20 @@ def extract_xlsx_metadata(zin: zipfile.ZipFile) -> dict[str, Any]:
                 f2 = (dv.findtext(f"{{{_SS_NS}}}formula2") or "").strip()
                 formulas = [f for f in (f1, f2) if f]
                 if sqref:
-                    validations.append(
-                        {
-                            "ranges": sqref,
-                            "type": dv.attrib.get("type"),
-                            "operator": dv.attrib.get("operator"),
-                            "formulas": formulas,
-                        }
-                    )
+                    refs: list[str] = []
+                    for f_expr in formulas:
+                        for r_tok in _extract_refs(f_expr):
+                            if r_tok not in refs:
+                                refs.append(r_tok)
+                    rec_dv: dict[str, Any] = {
+                        "ranges": sqref,
+                        "type": dv.attrib.get("type"),
+                        "operator": dv.attrib.get("operator"),
+                        "formulas": formulas,
+                    }
+                    if refs:
+                        rec_dv["refs"] = refs
+                    validations.append(rec_dv)
 
         # 3. Conditional Formatting
         cond_formats: list[dict[str, Any]] = []
@@ -108,13 +115,19 @@ def extract_xlsx_metadata(zin: zipfile.ZipFile) -> dict[str, Any]:
             rules: list[dict[str, Any]] = []
             for r_el in cf.findall(f"{{{_SS_NS}}}cfRule"):
                 r_formulas = [(f.text or "").strip() for f in r_el.findall(f"{{{_SS_NS}}}formula") if (f.text or "").strip()]
-                rules.append(
-                    {
-                        "type": r_el.attrib.get("type"),
-                        "operator": r_el.attrib.get("operator"),
-                        "formulas": r_formulas,
-                    }
-                )
+                r_refs: list[str] = []
+                for f_expr in r_formulas:
+                    for r_tok in _extract_refs(f_expr):
+                        if r_tok not in r_refs:
+                            r_refs.append(r_tok)
+                rule_rec: dict[str, Any] = {
+                    "type": r_el.attrib.get("type"),
+                    "operator": r_el.attrib.get("operator"),
+                    "formulas": r_formulas,
+                }
+                if r_refs:
+                    rule_rec["refs"] = r_refs
+                rules.append(rule_rec)
             if sqref and rules:
                 cond_formats.append({"ranges": sqref, "rules": rules})
 

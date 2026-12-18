@@ -319,6 +319,19 @@ def _render_table_preview(payload: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _append_xlsx_formula_notes(rendered: str, payload: dict[str, Any]) -> str:
+    ann = payload.get("xlsx_annotations")
+    if not isinstance(ann, dict):
+        return rendered
+    f_notes = ann.get("formula_notes")
+    if not f_notes or not isinstance(f_notes, list):
+        return rendered
+    note_line = "*Formulas:* " + "; ".join(str(n) for n in f_notes)
+    return f"{rendered}\n\n{note_line}" if rendered else note_line
+
+
 def render_table(payload: dict[str, Any], enrichment: dict[str, Any] | None, mode: RenderMode) -> str:
     """Render a Unified JSON `table` block for `index` or `preview` mode."""
-    return _render_table_indexing(payload, enrichment) if mode == "index" else _render_table_preview(payload)
+    if mode == "index":
+        return _append_xlsx_formula_notes(_render_table_indexing(payload, enrichment), payload)
+    return _render_table_preview(payload)

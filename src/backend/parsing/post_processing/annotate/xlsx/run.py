@@ -22,6 +22,7 @@ from backend.parsing.post_processing.annotate.xlsx.controls import (
 from backend.parsing.post_processing.annotate.xlsx.formulas import (
     extract_xlsx_formulas,
     formulas_in_range,
+    summarize_table_formulas,
 )
 from backend.parsing.post_processing.annotate.xlsx.hidden import (
     extract_xlsx_hidden_and_outline,
@@ -61,9 +62,14 @@ def run_xlsx_annotate(
     try:
         with zipfile.ZipFile(src, "r") as zin:
             f_data = extract_xlsx_formulas(zin)
-            recalculate_and_audit_formulas(zin, f_data)
-            h_data = extract_xlsx_hidden_and_outline(zin)
             m_data = extract_xlsx_metadata(zin)
+            native_tables_by_sheet = {
+                s: d["native_tables"]
+                for s, d in m_data["by_sheet"].items()
+                if d.get("native_tables")
+            }
+            recalculate_and_audit_formulas(zin, f_data, native_tables_by_sheet=native_tables_by_sheet)
+            h_data = extract_xlsx_hidden_and_outline(zin)
             p_data = extract_xlsx_pivots(zin)
             row_signals = build_sheet_row_signals(zin)
             c_data = extract_xlsx_controls_and_visio(zin)
@@ -85,10 +91,13 @@ def run_xlsx_annotate(
         btype = str(blk.get("type") or "")
         ann: dict[str, Any] = {}
 
-        # Mức 1: Formulas, Hidden rows/cols, Structural metadata
+        # Mức 1: Formulas, Formula Notes, Hidden rows/cols, Structural metadata
         blk_formulas = formulas_in_range(f_data["by_sheet"].get(sheet) or [], addr)
         if blk_formulas:
             ann["formulas"] = blk_formulas
+            f_notes = summarize_table_formulas(blk_formulas)
+            if f_notes:
+                ann["formula_notes"] = f_notes
 
         blk_hidden = hidden_info_in_range(h_data["by_sheet"].get(sheet), addr)
         if blk_hidden:

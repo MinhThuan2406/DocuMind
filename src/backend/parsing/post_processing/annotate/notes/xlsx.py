@@ -19,6 +19,7 @@ from backend.parsing.post_processing.annotate.notes.schema import (
     CommentReply,
     clean_ws,
     compact_text,
+    searchable_block_text,
 )
 from backend.parsing.post_processing.annotate.xlsx.location import parse_a1_range, parse_a1_ref
 
@@ -361,51 +362,67 @@ def _match_block_by_sheet_location(
     blocks: list[dict[str, Any]],
     sheet_name: str,
     cell_ref: str,
-) -> int | None:
-    """Match an Excel comment `(sheet_name, cell_ref)` to the best block on that sheet via `provenance.location`."""
+    *,
+    host_text: str = "",
+) -> tuple[int | None, int | None]:
+    """Strictly match `(sheet_name, cell_ref)` to a block whose `provenance.location` contains it.
+
+    Returns `(target_block_idx, sheet_page_no)`. Never guesses a nearest block outside `cell_ref`:
+    if no block strictly contains `cell_ref`, returns `(None, sheet_page_no)` so the comment stays
+    on the right sheet/page with its own exact A1 `SheetLocation` and `target_block_id=None`.
+    """
     parsed = parse_a1_ref(cell_ref)
     if parsed is None or not sheet_name:
-        return None
+        return None, None
     col, row = parsed
     target_sheet_key = compact_text(sheet_name)
+    host_cmp = compact_text(host_text.split(" ")[0]) if host_text.strip() else ""
 
-    containing: list[tuple[tuple[int, int], int]] = []
-    nearest: list[tuple[tuple[int, int, int], int]] = []
+    containing: list[tuple[tuple[int, int, int], int]] = []
+    sheet_page: int | None = None
 
     for idx, blk in enumerate(blocks):
         btype = str(blk.get("type") or "")
         if btype == "comment":
             continue
         prov = blk.get("provenance") or {}
+        hpath = blk.get("heading_path") or []
+        blk_sheet = ""
+        loc = prov.get("location")
+        if isinstance(loc, dict) and loc.get("kind") == "sheet":
+            blk_sheet = str(loc.get("sheet") or "")
+        elif hpath:
+            blk_sheet = str(hpath[0] or "")
+        if compact_text(blk_sheet) != target_sheet_key:
+            continue
+
+        if sheet_page is None and prov.get("page_no") is not None:
+            sheet_page = int(prov["page_no"])
+
         if prov.get("source_label") == "sheet":
             continue
-        loc = prov.get("location")
         if not isinstance(loc, dict) or loc.get("kind") != "sheet":
-            continue
-        if compact_text(str(loc.get("sheet") or "")) != target_sheet_key:
             continue
         bounds = parse_a1_range(str(loc.get("address") or ""))
         if bounds is None:
             continue
 
         c0, r0, c1, r1 = bounds
-        area = (c1 - c0 + 1) * (r1 - r0 + 1)
-        type_prio = 0 if btype in ("table", "figure", "formula") else 1
+        if not (c0 <= col <= c1 and r0 <= row <= r1):
+            continue
 
-        if c0 <= col <= c1 and r0 <= row <= r1:
-            containing.append(((area, type_prio), idx))
-        else:
-            dx = max(0, c0 - col, col - c1)
-            dy = max(0, r0 - row, row - r1)
-            nearest.append(((dx + dy, type_prio, area), idx))
+        area = (c1 - c0 + 1) * (r1 - r0 + 1)
+        # If the cell holds text present inside a containing table, prefer that table over an overlapping figure
+        text_hit = 0 if (btype == "table" and len(host_cmp) >= 2 and host_cmp in compact_text(searchable_block_text(blk))) else 1
+        type_prio = 0 if btype in ("table", "figure", "formula") else 1
+        containing.append(((text_hit, area, type_prio), idx))
 
     if containing:
         containing.sort(key=lambda t: t[0])
-        return containing[0][1]
-    if nearest:
-        nearest.sort(key=lambda t: t[0])
-        return nearest[0][1]
-    return None
+        tgt_idx = containing[0][1]
+        t_pno = (blocks[tgt_idx].get("provenance") or {}).get("page_no")
+        return tgt_idx, (int(t_pno) if t_pno is not None else sheet_page)
+    return None, sheet_page
 
 
 def link_xlsx_comments(
@@ -414,7 +431,7 @@ def link_xlsx_comments(
     *,
     pdf_path: str | Path | None = None,
 ) -> list[tuple[CommentItem, int | None, int | None, list[float] | None]]:
-    """Extract and link XLSX comments/notes to the matching sheet block using `provenance.location` first."""
+    """Extract and strictly link XLSX comments/notes via `provenance.location` (no nearest-block guessing)."""
     items = extract_xlsx_comments(xlsx_path)
     if not items:
         return []
@@ -425,19 +442,6 @@ def link_xlsx_comments(
         for p in (doc.get("pages") or [])
         if isinstance(p, dict) and p.get("page_no") is not None
     }
-
-    # Index table blocks by sheet name (fallback when blocks lack `provenance.location`)
-    tables_by_sheet: dict[str, list[int]] = {}
-    all_tables: list[int] = []
-    doc_sheet = ((doc.get("document") or {}).get("sheet_name") or "").strip()
-    for idx, blk in enumerate(blocks):
-        if blk.get("type") != "table":
-            continue
-        all_tables.append(idx)
-        hpath = blk.get("heading_path") or []
-        sname = (hpath[0] if hpath else doc_sheet or "").strip()
-        if sname:
-            tables_by_sheet.setdefault(compact_text(sname), []).append(idx)
 
     pdf_p = Path(pdf_path).resolve() if pdf_path else None
     fitz_doc = None
@@ -452,15 +456,18 @@ def link_xlsx_comments(
     results: list[tuple[CommentItem, int | None, int | None, list[float] | None]] = []
     try:
         for item in items:
-            tgt_idx: int | None = _match_block_by_sheet_location(blocks, item.sheet_name, item.cell_ref)
-            res_page: int | None = None
+            tgt_idx, res_page = _match_block_by_sheet_location(
+                blocks,
+                item.sheet_name,
+                item.cell_ref,
+                host_text=item.host_text,
+            )
             res_bbox: list[float] | None = None
 
             if tgt_idx is not None:
                 t_prov = blocks[tgt_idx].get("provenance") or {}
-                if t_prov.get("page_no") is not None:
+                if res_page is None and t_prov.get("page_no") is not None:
                     res_page = int(t_prov["page_no"])
-                # Optionally refine hover bbox to the exact text rect on the matched page
                 if fitz_doc is not None and res_page is not None and item.host_text:
                     found = find_text_rect_in_pdf(
                         fitz_doc,
@@ -473,36 +480,6 @@ def link_xlsx_comments(
                         res_bbox = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
                 if res_bbox is None and isinstance(t_prov.get("bbox"), list):
                     res_bbox = list(t_prov["bbox"])
-            else:
-                sheet_tables = tables_by_sheet.get(compact_text(item.sheet_name), []) or all_tables
-                if len(sheet_tables) == 1:
-                    tgt_idx = sheet_tables[0]
-                elif len(sheet_tables) > 1:
-                    sheet_pages = sorted({
-                        int((blocks[i].get("provenance") or {})["page_no"])
-                        for i in sheet_tables
-                        if (blocks[i].get("provenance") or {}).get("page_no") is not None
-                    })
-                    if fitz_doc is not None and sheet_pages and item.host_text:
-                        found = find_text_rect_in_pdf(
-                            fitz_doc,
-                            item.host_text.split(" "),
-                            restrict_pages=sheet_pages,
-                        )
-                        if found is not None:
-                            f_pno, f_rect, pdf_w, pdf_h = found
-                            pw, ph = pages_by_no.get(f_pno, (pdf_w, pdf_h))
-                            scaled = scale_pdf_rect_to_page(f_rect, pdf_w, pdf_h, pw, ph)
-                            tgt_idx = match_block_by_bbox(blocks, f_pno, scaled, allowed_types={"table"})
-                            res_page = f_pno
-                            res_bbox = scaled
-                    if tgt_idx is None:
-                        tgt_idx = sheet_tables[0]
-
-                if tgt_idx is not None:
-                    t_prov = blocks[tgt_idx].get("provenance") or {}
-                    if res_page is None and t_prov.get("page_no") is not None:
-                        res_page = int(t_prov["page_no"])
 
             results.append((item, tgt_idx, res_page, res_bbox))
     finally:

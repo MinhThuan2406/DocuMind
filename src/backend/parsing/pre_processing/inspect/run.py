@@ -242,7 +242,8 @@ def _split_and_convert_xlsx(
 
     wb = openpyxl.load_workbook(src)
     all_sheets = list(wb.sheetnames)
-    dirty_sheets = [s for s in all_sheets if s in sheet_flags]
+    visible_sheets = [ws.title for ws in wb.worksheets if ws.sheet_state == "visible"]
+    dirty_sheets = [s for s in visible_sheets if s in sheet_flags]
     clean_sheets = [s for s in all_sheets if s not in sheet_flags]
     wb.close()
 
@@ -269,8 +270,8 @@ def _split_and_convert_xlsx(
             )
             src_doc = pymupdf.open(combined_pdf)
             try:
-                if len(src_doc) == len(all_sheets):
-                    sheet_to_idx = {name: i for i, name in enumerate(all_sheets)}
+                if len(src_doc) == len(visible_sheets):
+                    sheet_to_idx = {name: i for i, name in enumerate(visible_sheets)}
                     for sname in dirty_sheets:
                         p0, p1, content_w, slices = append_sheet_pages_with_smart_split_info(
                             src_doc, sheet_to_idx[sname], out_doc
@@ -297,7 +298,7 @@ def _split_and_convert_xlsx(
                 )
                 probe_doc = pymupdf.open(probe_pdf)
                 try:
-                    if len(probe_doc) == len(all_sheets):
+                    if len(probe_doc) == len(visible_sheets):
                         for sname, s_idx, p0, content_w, slices in dirty_slice_meta:
                             col_x, row_y = extract_tall_page_axes(probe_doc[s_idx])
                             if col_x and row_y:

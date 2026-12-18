@@ -18,6 +18,7 @@ from backend.parsing.parser.unify.utils import (
     _make_block,
     _normalize_text,
     _update_heading_path,
+    make_pdf_location,
 )
 from backend.parsing.post_processing.render.formula import sanitize_latex
 
@@ -535,14 +536,19 @@ def from_paddle(
                 lbl = (blk.get("block_label") or "text").strip()
                 content = _normalize_text((blk.get("block_content") or "").strip())
                 raw_bbox = blk.get("block_bbox")
-                prov = {
+                unrot_bbox = _unrotate_bbox(raw_bbox, angle, orig_w, orig_h)
+                prov: dict[str, Any] = {
                     "page_no": page_no,
                     "page_end": None,
-                    "bbox": _unrotate_bbox(raw_bbox, angle, orig_w, orig_h),
+                    "bbox": unrot_bbox,
                     "source_backend": "pdf_paddle",
                     "source_label": lbl,
                     "source_id": str(blk.get("block_id", "")),
                 }
+                if not synthetic_pages and unrot_bbox and orig_w and orig_h:
+                    pdf_loc = make_pdf_location(page_no, unrot_bbox, orig_w, orig_h, unit="pixels")
+                    if pdf_loc is not None:
+                        prov["location"] = pdf_loc
 
                 if lbl in _PADDLE_HEADING_MAP:
                     lvl = _PADDLE_HEADING_MAP[lbl]

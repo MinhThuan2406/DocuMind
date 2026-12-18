@@ -15,6 +15,7 @@ Two complementary deterministic strategies:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ from typing import Any
 _SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_XDR_NS = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
 _HYPERLINK_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
 
 _PROBE_URI_PREFIX = "https://documind.local/"
@@ -300,7 +302,74 @@ def _insert_hyperlinks_element(ws_root: ET.Element, hl_el: ET.Element) -> None:
     ws_root.insert(insert_at, hl_el)
 
 
-def _sheet_used_bounds_and_hidden(ws_root: ET.Element) -> tuple[int, int, set[int], set[int], dict[int, int]]:
+def _drawing_max_bounds(zin: zipfile.ZipFile | None, sheet_path: str | None) -> tuple[int, int]:
+    """Return `(max_col, max_row)` covered by any native charts/pictures/shapes anchored on `sheet_path`."""
+    if zin is None or not sheet_path:
+        return 0, 0
+    names = set(zin.namelist())
+    sheet_name = Path(sheet_path).name
+    rels_path = f"xl/worksheets/_rels/{sheet_name}.rels"
+    if rels_path not in names:
+        return 0, 0
+
+    max_c = 0
+    max_r = 0
+    try:
+        rels_root = ET.fromstring(zin.read(rels_path))
+    except Exception:
+        return 0, 0
+
+    for rel in rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship"):
+        rtype = (rel.attrib.get("Type") or "").lower()
+        target = (rel.attrib.get("Target") or "").strip()
+        if not rtype.endswith("/relationships/drawing") or not target:
+            continue
+        norm = target.lstrip("/")
+        if norm.startswith("../"):
+            norm = "xl/" + norm[3:]
+        elif not norm.startswith("xl/"):
+            norm = "xl/worksheets/" + norm
+        if norm not in names:
+            continue
+        try:
+            d_root = ET.fromstring(zin.read(norm))
+        except Exception:
+            continue
+
+        for anc in d_root.findall(f"{{{_XDR_NS}}}twoCellAnchor"):
+            frm = anc.find(f"{{{_XDR_NS}}}from")
+            to = anc.find(f"{{{_XDR_NS}}}to")
+            if frm is None or to is None:
+                continue
+            c0 = int(frm.findtext(f"{{{_XDR_NS}}}col") or "0") + 1
+            r0 = int(frm.findtext(f"{{{_XDR_NS}}}row") or "0") + 1
+            c1 = int(to.findtext(f"{{{_XDR_NS}}}col") or "0") + 1
+            r1 = int(to.findtext(f"{{{_XDR_NS}}}row") or "0") + 1
+            max_c = max(max_c, c0, c1)
+            max_r = max(max_r, r0, r1)
+
+        for anc in d_root.findall(f"{{{_XDR_NS}}}oneCellAnchor"):
+            frm = anc.find(f"{{{_XDR_NS}}}from")
+            ext = anc.find(f"{{{_XDR_NS}}}ext")
+            if frm is None:
+                continue
+            c0 = int(frm.findtext(f"{{{_XDR_NS}}}col") or "0") + 1
+            r0 = int(frm.findtext(f"{{{_XDR_NS}}}row") or "0") + 1
+            cx = int(ext.attrib.get("cx") or "0") if ext is not None else 0
+            cy = int(ext.attrib.get("cy") or "0") if ext is not None else 0
+            span_c = max(1, math.ceil(cx / 609600.0)) + 1
+            span_r = max(1, math.ceil(cy / 190500.0)) + 1
+            max_c = max(max_c, c0 + span_c - 1)
+            max_r = max(max_r, r0 + span_r - 1)
+    return max_c, max_r
+
+
+def _sheet_used_bounds_and_hidden(
+    ws_root: ET.Element,
+    *,
+    zin: zipfile.ZipFile | None = None,
+    sheet_path: str | None = None,
+) -> tuple[int, int, set[int], set[int], dict[int, int]]:
     """Return `(max_col, max_row, hidden_cols, hidden_rows, row_anchor_col)` for a worksheet."""
     hidden_cols: set[int] = set()
     cols_el = ws_root.find(f"{{{_SS_NS}}}cols")
@@ -357,6 +426,11 @@ def _sheet_used_bounds_and_hidden(ws_root: ET.Element) -> tuple[int, int, set[in
                 if has_val and (c_idx, r_idx) not in vert_merged_cells and r_idx not in row_anchor_col:
                     row_anchor_col[r_idx] = c_idx
 
+    # Include bounds of native charts, pictures, and shapes anchored beyond the last text cell
+    d_col, d_row = _drawing_max_bounds(zin, sheet_path)
+    max_col = max(max_col, d_col)
+    max_row = max(max_row, d_row)
+
     # Only fall back to `<dimension>` if sheetData & mergeCells had no coordinates (avoids 1,048,576-row phantom dims)
     if max_col == 0 or max_row == 0:
         dim_el = ws_root.find(f"{{{_SS_NS}}}dimension")
@@ -394,7 +468,9 @@ def prepare_probe_tall_xlsx(tall_xlsx: Path, probe_xlsx: Path) -> None:
             if sd is None:
                 continue
 
-            max_col, max_row, hidden_cols, hidden_rows, row_anchor_col = _sheet_used_bounds_and_hidden(ws_root)
+            max_col, max_row, hidden_cols, hidden_rows, row_anchor_col = _sheet_used_bounds_and_hidden(
+                ws_root, zin=zin, sheet_path=sheet_path
+            )
             visible_cols = [c for c in range(1, max_col + 1) if c not in hidden_cols]
             visible_rows = [r for r in range(1, max_row + 1) if r not in hidden_rows]
             if not visible_cols or not visible_rows:
