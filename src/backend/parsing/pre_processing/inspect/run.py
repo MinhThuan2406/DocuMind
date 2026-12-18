@@ -21,11 +21,17 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from backend.parsing.pre_processing.inspect.pdf_split import append_sheet_pages_with_smart_split
+from backend.parsing.pre_processing.inspect.pdf_split import append_sheet_pages_with_smart_split_info
 from backend.parsing.pre_processing.inspect.pptx_layout import convert_pptx_with_offslide_expansion
 from backend.parsing.pre_processing.inspect.xlsx_layout import (
     isolate_xlsx_sheet_preserving_drawings,
     prepare_tall_paper_xlsx,
+)
+from backend.parsing.post_processing.annotate.xlsx.location import (
+    SheetPageGrid,
+    extract_tall_page_axes,
+    prepare_probe_tall_xlsx,
+    slice_sheet_axes,
 )
 from backend.parsing.pre_processing.normalize import (
     CANONICAL_EXTS,
@@ -47,6 +53,7 @@ class InspectionResult:
     extra_outputs: tuple[Path, ...] = ()
     sheet_order: tuple[str, ...] = ()
     sheet_page_ranges: tuple[tuple[str, int, int], ...] = ()
+    sheet_page_grids: tuple[SheetPageGrid, ...] = ()
 
 
 def prepare_doc_output_dir(input_path: str | Path, outputs_root: str | Path = "outputs") -> Path:
@@ -242,6 +249,7 @@ def _split_and_convert_xlsx(
     merged_pdf = out_dir / f"{src.stem}_dirty.pdf"
     merged_pdf.parent.mkdir(parents=True, exist_ok=True)
     sheet_page_ranges: list[tuple[str, int, int]] = []
+    sheet_page_grids: list[SheetPageGrid] = []
 
     with tempfile.TemporaryDirectory(prefix="xlsx_split_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -249,6 +257,7 @@ def _split_and_convert_xlsx(
         tall_xlsx = tmp_root / f"{src.stem}__tall.xlsx"
         combined_pdf = tmp_root / f"{src.stem}__tall.pdf"
         out_doc = pymupdf.open()
+        dirty_slice_meta: list[tuple[str, int, int, float, list[tuple[float, float]]]] = []
         try:
             prepare_tall_paper_xlsx(src, tall_xlsx)
             convert_with_libreoffice(
@@ -263,13 +272,42 @@ def _split_and_convert_xlsx(
                 if len(src_doc) == len(all_sheets):
                     sheet_to_idx = {name: i for i, name in enumerate(all_sheets)}
                     for sname in dirty_sheets:
-                        p0, p1 = append_sheet_pages_with_smart_split(src_doc, sheet_to_idx[sname], out_doc)
+                        p0, p1, content_w, slices = append_sheet_pages_with_smart_split_info(
+                            src_doc, sheet_to_idx[sname], out_doc
+                        )
                         sheet_page_ranges.append((sname, p0, p1))
+                        dirty_slice_meta.append((sname, sheet_to_idx[sname], p0, content_w, slices))
                     used_tall_single_pass = True
             finally:
                 src_doc.close()
         except Exception:
             used_tall_single_pass = False
+
+        if used_tall_single_pass and dirty_slice_meta:
+            try:
+                probe_xlsx = tmp_root / f"{src.stem}__probe.xlsx"
+                probe_pdf = tmp_root / f"{src.stem}__probe.pdf"
+                prepare_probe_tall_xlsx(tall_xlsx, probe_xlsx)
+                convert_with_libreoffice(
+                    probe_xlsx,
+                    probe_pdf,
+                    "pdf",
+                    soffice_path=soffice_path,
+                    timeout=timeout,
+                )
+                probe_doc = pymupdf.open(probe_pdf)
+                try:
+                    if len(probe_doc) == len(all_sheets):
+                        for sname, s_idx, p0, content_w, slices in dirty_slice_meta:
+                            col_x, row_y = extract_tall_page_axes(probe_doc[s_idx])
+                            if col_x and row_y:
+                                sheet_page_grids.extend(
+                                    slice_sheet_axes(sname, col_x, row_y, slices, start_page=p0, content_w=content_w)
+                                )
+                finally:
+                    probe_doc.close()
+            except Exception:
+                sheet_page_grids.clear()
 
         if not used_tall_single_pass:
             out_doc.close()
@@ -313,6 +351,7 @@ def _split_and_convert_xlsx(
             extra_outputs=(merged_pdf,),
             sheet_order=tuple(all_sheets),
             sheet_page_ranges=tuple(sheet_page_ranges),
+            sheet_page_grids=tuple(sheet_page_grids),
         )
 
     return InspectionResult(
@@ -325,6 +364,7 @@ def _split_and_convert_xlsx(
         extra_outputs=(),
         sheet_order=tuple(all_sheets),
         sheet_page_ranges=tuple(sheet_page_ranges),
+        sheet_page_grids=tuple(sheet_page_grids),
     )
 
 

@@ -16,6 +16,7 @@ from typing import Any
 
 from backend.parsing.post_processing.annotate.notes.docx import prepare_docx_with_comment_markers
 from backend.parsing.post_processing.annotate.strikethrough.xml import prepare_office_with_strike_markers
+from backend.parsing.post_processing.annotate.xlsx.location import prepare_xlsx_with_cell_markers
 
 _converter_lock = threading.Lock()
 _converter: Any = None
@@ -77,6 +78,8 @@ def parse_with_docling(input_path: str | Path) -> DoclingParseResult:
             docling_src = stack.enter_context(prepare_office_with_strike_markers(docling_src))
         if enable_notes:
             docling_src = stack.enter_context(prepare_docx_with_comment_markers(docling_src))
+        if src.suffix.lower() == ".xlsx":
+            docling_src = stack.enter_context(prepare_xlsx_with_cell_markers(docling_src))
         doc = converter.convert(str(docling_src)).document
     data = doc.export_to_dict()
 

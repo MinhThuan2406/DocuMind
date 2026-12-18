@@ -403,11 +403,27 @@ def _ensure_page_setup(ws_root: ET.Element) -> ET.Element:
     return page_setup
 
 
+def _strip_print_areas(wb_root: ET.Element) -> bool:
+    """Remove `_xlnm.Print_Area` defined names so LibreOffice exports all cells on every sheet."""
+    dn_container = wb_root.find(f"{{{_SS_NS}}}definedNames")
+    if dn_container is None:
+        return False
+    removed = False
+    for dn in list(dn_container.findall(f"{{{_SS_NS}}}definedName")):
+        if (dn.attrib.get("name") or "").strip().lower() == "_xlnm.print_area":
+            dn_container.remove(dn)
+            removed = True
+    if removed and len(dn_container) == 0:
+        wb_root.remove(dn_container)
+    return removed
+
+
 def isolate_xlsx_sheet_preserving_drawings(src: Path, dst: Path, target_sheet: str) -> None:
     """Create a copy of `src` with all sheets except `target_sheet` hidden and A3 Landscape fitToWidth=1 set."""
     _register_ss_namespaces()
     with zipfile.ZipFile(src, "r") as zin:
         wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+        _strip_print_areas(wb_root)
         target_rid: str | None = None
         target_idx = 0
         for idx, sh in enumerate(wb_root.findall(f".//{{{_SS_NS}}}sheet")):
@@ -459,7 +475,11 @@ def prepare_tall_paper_xlsx(src: Path, dst: Path) -> None:
         visible_xfs, wrapped_xfs = _load_style_flags(zin)
         for item in zin.infolist():
             data = zin.read(item.filename)
-            if item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
+            if item.filename == "xl/workbook.xml":
+                wb_root = ET.fromstring(data)
+                if _strip_print_areas(wb_root):
+                    data = ET.tostring(wb_root, encoding="utf-8", xml_declaration=True)
+            elif item.filename.startswith("xl/worksheets/sheet") and item.filename.endswith(".xml"):
                 ws_root = ET.fromstring(data)
                 compact_worksheet_xml(
                     ws_root,

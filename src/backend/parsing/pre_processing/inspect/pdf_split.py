@@ -195,8 +195,12 @@ def find_whitespace_cuts(
     return effective_w, (slices or [(0.0, effective_h)])
 
 
-def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tuple[int, int]:
-    """Append `src_doc[page_idx]` into `out_doc`, trimming blank paper and splitting cleanly."""
+def append_sheet_pages_with_smart_split_info(
+    src_doc,
+    page_idx: int,
+    out_doc,
+) -> tuple[int, int, float, list[tuple[float, float]]]:
+    """Append `src_doc[page_idx]` into `out_doc` and return `(start_page, end_page, content_w, slices)`."""
     import pymupdf
 
     src_page = src_doc[page_idx]
@@ -205,9 +209,15 @@ def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tupl
     for y0, y1 in slices:
         slice_h = y1 - y0
         new_page = out_doc.new_page(width=content_w, height=slice_h)
-        clip = pymupdf.Rect(0.0, y0, content_w, y1)
+        clip = pymupdf.Rect(0.0, y0, content_w, slice_h + y0)
         new_page.show_pdf_page(pymupdf.Rect(0.0, 0.0, content_w, slice_h), src_doc, page_idx, clip=clip)
-    return start_page, len(out_doc)
+    return start_page, len(out_doc), content_w, slices
+
+
+def append_sheet_pages_with_smart_split(src_doc, page_idx: int, out_doc) -> tuple[int, int]:
+    """Append `src_doc[page_idx]` into `out_doc`, trimming blank paper and splitting cleanly."""
+    start_page, end_page, _, _ = append_sheet_pages_with_smart_split_info(src_doc, page_idx, out_doc)
+    return start_page, end_page
 
 
 def convert_xlsx_to_smart_pdf_with_ranges(

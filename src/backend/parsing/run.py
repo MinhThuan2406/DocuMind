@@ -18,12 +18,18 @@ from backend.parsing.parser.unify.utils import SCHEMA_VERSION
 from backend.parsing.parser.xml_docling import parse_with_docling
 from backend.parsing.post_processing.annotate.notes.run import run_notes
 from backend.parsing.post_processing.annotate.strikethrough.run import run_strikethrough
+from backend.parsing.post_processing.annotate.xlsx.run import run_xlsx_annotate
 from backend.parsing.post_processing.enrich.run import enrich
 from backend.parsing.post_processing.render.run import render
 from backend.parsing.post_processing.structure.run import normalize_structure
 from backend.parsing.pre_processing.inspect.pdf_split import convert_xlsx_to_smart_pdf_with_ranges
 from backend.parsing.pre_processing.inspect.pptx_layout import convert_pptx_with_offslide_expansion
 from backend.parsing.pre_processing.inspect.run import InspectionResult, inspect
+from backend.parsing.post_processing.annotate.xlsx.location import (
+    load_xlsx_sheet_occupancy,
+    project_bbox_to_sheet_location,
+    snap_sheet_location_to_xml,
+)
 from backend.parsing.pre_processing.normalize import normalize
 from backend.parsing.pre_processing.office_com import convert_with_office_com
 from backend.parsing.pre_processing.validate import validate
@@ -188,17 +194,42 @@ def _merge_xlsx_sheets(
             synthetic_pages=True,
         )
         dirty_pages = list(u_dirty.get("pages") or [])
+        grid_by_page = {g.page_no: g for g in insp.sheet_page_grids}
+        occ_by_sheet = load_xlsx_sheet_occupancy(insp.source_path) if grid_by_page else {}
+        paddle_page_dims: dict[int, tuple[float | None, float | None]] = {
+            int(pm["page_no"]): (pm.get("width"), pm.get("height"))
+            for pm in dirty_pages
+            if pm.get("page_no") is not None
+        }
         page_to_sheet: dict[int, str] = {}
         for sname, p0, p1 in insp.sheet_page_ranges:
             for pno in range(p0, p1 + 1):
                 page_to_sheet[pno] = sname
 
         for blk in u_dirty.get("blocks") or []:
-            pno = int((blk.get("provenance") or {}).get("page_no") or 1)
+            prov = blk.get("provenance") or {}
+            pno = int(prov.get("page_no") or 1)
             sname = page_to_sheet.get(pno) or insp.sheet_page_ranges[0][0]
             hpath = list(blk.get("heading_path") or [])
             if not hpath or hpath[0] != sname:
                 blk["heading_path"] = [sname, *hpath]
+            grid = grid_by_page.get(pno)
+            if grid is not None and prov.get("bbox"):
+                pw, ph = paddle_page_dims.get(pno, (None, None))
+                loc = project_bbox_to_sheet_location(
+                    prov.get("bbox"),
+                    grid,
+                    paddle_page_w=pw,
+                    paddle_page_h=ph,
+                )
+                if loc is not None:
+                    loc = snap_sheet_location_to_xml(
+                        loc,
+                        occ_by_sheet.get(sname),
+                        block_type=str(blk.get("type") or ""),
+                    )
+                if loc is not None:
+                    prov["location"] = loc
             blocks_by_sheet.setdefault(sname, []).append(blk)
 
         for sname, p0, _ in insp.sheet_page_ranges:
@@ -376,6 +407,13 @@ def parse(
         "cost_usd": 0.0,
     }
     t0 = time.perf_counter()
+    if os.getenv("ENABLE_XLSX_ANNOTATE", "1").strip().lower() not in ("0", "false", "off"):
+        if insp_res.source_path.suffix.lower() == ".xlsx":
+            run_xlsx_annotate(
+                unified_json_path,
+                source_path=insp_res.source_path,
+                on_progress=on_progress,
+            )
     if os.getenv("ENABLE_NOTES", "1").strip().lower() not in ("0", "false", "off"):
         notes_pdf: Path | None = None
         if insp_res.target_format == "pdf" and insp_res.output_path.exists():
